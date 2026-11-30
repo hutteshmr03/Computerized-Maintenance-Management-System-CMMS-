@@ -648,4 +648,162 @@ def test_breakdown_register_downtime_precision_and_rca(client):
     assert client.get("/api/reports/downtime", headers=manager).status_code == 200
 
 
+def test_four_trigger_pm_engine_calendar_and_escalation(client):
+    """Verify SCR-022 to SCR-025 4-Trigger PM Engine (Calendar, Running Hours, Condition, Event), Calendar & Escalation."""
+    from datetime import date, timedelta
+
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "Precision Rotary Compressor PM-Test", "location_id": loc_id, "criticality": "A"},
+    ).json()
+    asset_id = asset["id"]
+
+    # RBAC: auditor cannot create a PM plan
+    forb = client.post(
+        "/api/plans",
+        headers=auditor,
+        json={"asset_id": asset_id, "title": "Unauthorized PM", "trigger_type": "calendar", "frequency_preset": "weekly"},
+    )
+    assert forb.status_code == 403
+
+    # 1. Trigger 1: Calendar PM plan (overdue due date yesterday -> triggers WO + URS-021 Escalation)
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    p_cal = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": asset_id,
+            "din_type": "servicing",
+            "title": "Weekly Oil Separator Check",
+            "trigger_type": "calendar",
+            "frequency_preset": "weekly",
+            "next_due_date": yesterday,
+            "checklist_template": ["Drain condensate", "Inspect separator gauge"],
+        },
+    )
+    assert p_cal.status_code == 201, p_cal.text
+    cal_plan = p_cal.json()
+    assert cal_plan["interval_days"] == 7
+    assert cal_plan["is_overdue"] is True
+
+    eval_cal = client.post("/api/plans/evaluate-triggers", headers=manager, json={"asset_id": asset_id})
+    assert eval_cal.status_code == 200, eval_cal.text
+    eval_data = eval_cal.json()
+    assert any(g["plan_code"] == cal_plan["code"] and g["trigger_type"] == "calendar" for g in eval_data["generated_wos"])
+    assert any(e["plan_code"] == cal_plan["code"] for e in eval_data["escalated_pms"])
+
+    # 2. Trigger 2: Running Hours counter PM plan
+    p_hr = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": asset_id,
+            "din_type": "servicing",
+            "title": "100h Rotor Bearing Grease",
+            "trigger_type": "running_hours",
+            "interval_hours": 100,
+            "checklist_template": ["Grease drive-end bearing"],
+        },
+    )
+    assert p_hr.status_code == 201, p_hr.text
+    hr_plan = p_hr.json()
+
+    meter_res = client.post(
+        f"/api/assets/{asset_id}/running-hours",
+        headers=manager,
+        json={"delta_hours": 120, "notes": "Two 60h production runs"},
+    )
+    assert meter_res.status_code == 200, meter_res.text
+    mdata = meter_res.json()
+    assert mdata["running_hours"] == 120.0
+    assert mdata["auto_wo_created"] is True
+    assert any(g["plan_code"] == hr_plan["code"] and g["trigger_type"] == "running_hours" for g in mdata["generated_wos"])
+
+    # 3. Trigger 3: Condition Threshold PM plan
+    p_cond = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": asset_id,
+            "din_type": "inspection",
+            "title": "Vibration Alignment Check",
+            "trigger_type": "condition",
+            "condition_metric": "vibration",
+            "condition_operator": ">=",
+            "condition_threshold": 5.0,
+            "checklist_template": ["Laser align coupling"],
+        },
+    )
+    assert p_cond.status_code == 201, p_cond.text
+    cond_plan = p_cond.json()
+
+    cond_res = client.post(
+        "/api/condition/readings",
+        headers=manager,
+        json={
+            "asset_id": asset_id,
+            "metric": "vibration",
+            "value": 5.8,
+            "unit": "mm/s",
+            "threshold_warning": 4.5,
+            "threshold_critical": 7.1,
+        },
+    )
+    assert cond_res.status_code == 201, cond_res.text
+    cdata = cond_res.json()
+    assert cdata["auto_wo_created"] is True
+    assert any(g["plan_code"] == cond_plan["code"] and g["trigger_type"] == "condition" for g in cdata["generated_pm_wos"])
+
+    # 4. Trigger 4: Event-driven PM plan
+    p_evt = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": asset_id,
+            "din_type": "inspection",
+            "title": "Line Changeover Die Cleaning",
+            "trigger_type": "event",
+            "event_trigger": "changeover",
+            "checklist_template": ["Clean manifold", "Verify torque settings"],
+        },
+    )
+    assert p_evt.status_code == 201, p_evt.text
+    evt_plan = p_evt.json()
+
+    eval_evt = client.post(
+        "/api/plans/evaluate-triggers",
+        headers=manager,
+        json={"event_trigger": "changeover", "asset_id": asset_id, "include_escalation": False},
+    )
+    assert eval_evt.status_code == 200, eval_evt.text
+    assert any(g["plan_code"] == evt_plan["code"] and g["trigger_type"] == "event" for g in eval_evt.json()["generated_wos"])
+
+    # 5. Verify SCR-024 Calendar, SCR-025 Checklist update & URS-023 Equipment History
+    cal_view = client.get("/api/plans/calendar", headers=manager)
+    assert cal_view.status_code == 200
+    assert "events" in cal_view.json() and "summary" in cal_view.json()
+
+    upd_res = client.put(
+        f"/api/plans/{cal_plan['id']}",
+        headers=manager,
+        json={"checklist_template": ["Drain condensate", "Inspect separator gauge", "Verify pressure relief valve"]},
+    )
+    assert upd_res.status_code == 200
+    assert len(upd_res.json()["checklist_template"]) == 3
+
+    plan_hist = client.get(f"/api/plans/{cal_plan['id']}/history", headers=manager)
+    assert plan_hist.status_code == 200
+    assert len(plan_hist.json()) >= 1
+
+    asset_hist = client.get(f"/api/assets/{asset_id}/pm-history", headers=manager)
+    assert asset_hist.status_code == 200
+    assert asset_hist.json()["total_pm_wos"] >= 4
+
+
+
 

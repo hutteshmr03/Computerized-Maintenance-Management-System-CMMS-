@@ -164,6 +164,13 @@ export default function Home() {
             📉 Breakdown &amp; RCA
           </Link>
           <Link
+            to="/plans"
+            className="bt"
+            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
+          >
+            📅 PM Plans
+          </Link>
+          <Link
             to="/scan"
             className="bt"
             style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}

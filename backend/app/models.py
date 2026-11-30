@@ -209,13 +209,18 @@ class MaintenancePlan(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     # Trigger: calendar | running_hours | condition | event
     trigger_type: Mapped[str] = mapped_column(String(30), default="calendar")
+    frequency_preset: Mapped[str] = mapped_column(String(20), default="monthly")  # daily | weekly | monthly | quarterly | yearly | custom
     interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     interval_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
     condition_metric: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    condition_operator: Mapped[str] = mapped_column(String(10), default=">=")  # >= | <=
     condition_threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    event_trigger: Mapped[str] = mapped_column(String(60), default="")  # post_breakdown | after_shift | changeover | shutdown
     last_performed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_reading_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     next_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    last_escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    escalation_count: Mapped[int] = mapped_column(Integer, default=0)
     priority: Mapped[str] = mapped_column(String(10), default="medium")
     estimated_hours: Mapped[float] = mapped_column(Float, default=2.0)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

@@ -1244,95 +1244,101 @@ def list_failure_codes(category: str = "", db: Session = Depends(get_db), user: 
 
 
 # ---------------------------------------------------------------- MAINTENANCE PLANS (Multi-Trigger DIN 31051)
-@app.get("/api/plans")
-def list_maintenance_plans(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    plans = db.scalars(select(m.MaintenancePlan).order_by(m.MaintenancePlan.code)).all()
-    out = []
-    for p in plans:
-        out.append({
-            "id": p.id,
-            "code": p.code,
-            "asset": {"id": p.asset.id, "code": p.asset.code, "name": p.asset.name, "location": p.asset.location.name},
-            "din_type": p.din_type,
-            "title": p.title,
-            "description": p.description,
-            "trigger_type": p.trigger_type,
-            "interval_days": p.interval_days,
-            "interval_hours": p.interval_hours,
-            "condition_metric": p.condition_metric,
-            "condition_threshold": p.condition_threshold,
-            "last_performed_at": p.last_performed_at.isoformat() if p.last_performed_at else None,
-            "next_due_date": p.next_due_date.isoformat() if p.next_due_date else None,
-            "priority": p.priority,
-            "estimated_hours": p.estimated_hours,
-            "assigned_to": p.assigned_to,
-            "assigned_to_name": user_name(db, p.assigned_to),
-            "loto_required": p.loto_required,
-            "checklist_template": json.loads(p.checklist_template or "[]"),
-            "active": p.active,
-        })
-    return out
+FREQUENCY_DAYS = {
+    "daily": 1,
+    "weekly": 7,
+    "monthly": 30,
+    "quarterly": 90,
+    "yearly": 365,
+}
+VALID_PM_TRIGGERS = ("calendar", "running_hours", "condition", "event")
 
 
-class PlanIn(BaseModel):
-    asset_id: int
-    din_type: str = "servicing"  # inspection | servicing | repair | improvement
-    title: str
-    description: str = ""
-    trigger_type: str = "calendar"  # calendar | running_hours | condition | event
-    interval_days: int | None = 30
-    interval_hours: float | None = None
-    condition_metric: str | None = None
-    condition_threshold: float | None = None
-    priority: str = "medium"
-    estimated_hours: float = 2.0
-    assigned_to: int | None = None
-    loto_required: bool = False
-    checklist_template: list[str] = []
+def resolve_pm_interval_days(frequency_preset: str, interval_days: int | None) -> int | None:
+    if interval_days and interval_days > 0:
+        return int(interval_days)
+    return FREQUENCY_DAYS.get((frequency_preset or "monthly").strip().lower(), 30)
 
 
-@app.post("/api/plans", status_code=201)
-def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depends(require("plan.manage"))):
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
-    n = (db.scalar(select(func.max(m.MaintenancePlan.id))) or 0) + 1
-    next_due = date.today() + timedelta(days=body.interval_days or 30)
-
-    plan = m.MaintenancePlan(
-        code=f"PM-{n:04d}",
-        asset_id=body.asset_id,
-        din_type=body.din_type,
-        title=body.title.strip(),
-        description=body.description.strip(),
-        trigger_type=body.trigger_type,
-        interval_days=body.interval_days,
-        interval_hours=body.interval_hours,
-        condition_metric=body.condition_metric,
-        condition_threshold=body.condition_threshold,
-        next_due_date=next_due,
-        priority=body.priority,
-        estimated_hours=body.estimated_hours,
-        assigned_to=body.assigned_to,
-        loto_required=body.loto_required,
-        checklist_template=json.dumps(body.checklist_template),
+def open_wo_for_plan(db: Session, plan_id: int) -> m.Job | None:
+    return db.scalar(
+        select(m.Job)
+        .where(m.Job.plan_id == plan_id, m.Job.status.in_(OPEN_STATES))
+        .order_by(m.Job.id.desc())
     )
-    db.add(plan)
-    db.flush()
-    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} for {asset.name}")
-    db.commit()
-    return {"id": plan.id, "code": plan.code, "message": "Maintenance plan registered."}
 
 
-@app.post("/api/plans/{plan_id}/trigger")
-def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("job.create"))):
-    """Generates an official Work Order from a maintenance plan template."""
-    plan = db.get(m.MaintenancePlan, plan_id)
-    if not plan:
-        raise HTTPException(404, "Plan not found.")
+def plan_dict(db: Session, p: m.MaintenancePlan) -> dict:
+    asset = p.asset or db.get(m.Asset, p.asset_id)
+    loc_name = asset.location.name if asset and asset.location else "Plant"
+    today = date.today()
+    is_overdue = bool(p.active and p.trigger_type == "calendar" and p.next_due_date and p.next_due_date < today)
+    days_overdue = (today - p.next_due_date).days if is_overdue and p.next_due_date else 0
 
+    current_hours = float(asset.running_hours or 0.0) if asset else 0.0
+    baseline_hours = float(p.last_reading_value or 0.0)
+    hours_since_last = round(max(0.0, current_hours - baseline_hours), 1)
+    interval_h = float(p.interval_hours or 0.0)
+    hours_until_due = round(interval_h - hours_since_last, 1) if p.trigger_type == "running_hours" and interval_h > 0 else None
+
+    open_wo = open_wo_for_plan(db, p.id)
+    last_esc = getattr(p, "last_escalated_at", None)
+    return {
+        "id": p.id,
+        "code": p.code,
+        "asset": {
+            "id": asset.id if asset else p.asset_id,
+            "code": asset.code if asset else "",
+            "name": asset.name if asset else "Equipment",
+            "location": loc_name,
+            "running_hours": current_hours,
+        },
+        "din_type": p.din_type,
+        "title": p.title,
+        "description": p.description,
+        "trigger_type": p.trigger_type,
+        "frequency_preset": getattr(p, "frequency_preset", "monthly") or "monthly",
+        "interval_days": p.interval_days,
+        "interval_hours": p.interval_hours,
+        "condition_metric": p.condition_metric,
+        "condition_operator": getattr(p, "condition_operator", ">=") or ">=",
+        "condition_threshold": p.condition_threshold,
+        "event_trigger": getattr(p, "event_trigger", "") or "",
+        "last_performed_at": p.last_performed_at.isoformat() if p.last_performed_at else None,
+        "last_reading_value": p.last_reading_value,
+        "next_due_date": p.next_due_date.isoformat() if p.next_due_date else None,
+        "last_escalated_at": last_esc.isoformat() if last_esc else None,
+        "escalation_count": int(getattr(p, "escalation_count", 0) or 0),
+        "is_overdue": is_overdue,
+        "days_overdue": days_overdue,
+        "hours_since_last": hours_since_last,
+        "hours_until_due": hours_until_due,
+        "priority": p.priority,
+        "estimated_hours": p.estimated_hours,
+        "assigned_to": p.assigned_to,
+        "assigned_to_name": user_name(db, p.assigned_to),
+        "loto_required": p.loto_required,
+        "checklist_template": json.loads(p.checklist_template or "[]"),
+        "active": p.active,
+        "open_wo_id": open_wo.id if open_wo else None,
+        "open_wo_number": open_wo.wo_number if open_wo else None,
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+    }
+
+
+def _generate_wo_from_plan(
+    db: Session,
+    plan: m.MaintenancePlan,
+    user: m.User,
+    trigger_source: str = "manual",
+    extra_note: str = "",
+) -> m.Job:
+    """Create a scheduled PM Work Order from a plan template, copying checklists, BOM parts, and LOTO steps."""
     n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
     wo_number = f"WO-{date.today().year}-{n:04d}"
+    desc = plan.description or ""
+    if extra_note:
+        desc = f"{desc}\n\n[Trigger Engine ({trigger_source})]: {extra_note}".strip()
 
     wo = m.Job(
         wo_number=wo_number,
@@ -1341,7 +1347,7 @@ def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m
         asset_id=plan.asset_id,
         plan_id=plan.id,
         title=f"[{plan.code}] {plan.title}",
-        description=plan.description,
+        description=desc,
         priority=plan.priority,
         status="approved",  # Scheduled PMs auto-enter approved state ready to execute
         estimated_hours=plan.estimated_hours,
@@ -1349,31 +1355,619 @@ def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m
         created_by=user.id,
         assigned_to=plan.assigned_to or user.id,
         loto_required=plan.loto_required,
-        cost_centre_id=plan.asset.cost_centre_id,
+        cost_centre_id=plan.asset.cost_centre_id if plan.asset else None,
     )
     db.add(wo)
     db.flush()
 
-    # Create checklists from template
     tasks = json.loads(plan.checklist_template or "[]")
     for idx, task in enumerate(tasks, start=1):
         db.add(m.WorkOrderChecklist(job_id=wo.id, step_number=idx, task_description=task, is_mandatory=True))
 
-    # Pre-fill parts from asset BOM
-    for bom_item in plan.asset.boms:
-        db.add(m.JobPart(job_id=wo.id, part_id=bom_item.part_id, qty=bom_item.qty_recommended, unit_cost=bom_item.part.unit_cost))
+    if plan.asset:
+        for bom_item in plan.asset.boms:
+            db.add(m.JobPart(job_id=wo.id, part_id=bom_item.part_id, qty=bom_item.qty_recommended, unit_cost=bom_item.part.unit_cost))
 
-    # Add default LOTO if required
     if plan.loto_required:
         db.add(m.WorkOrderLOTO(job_id=wo.id, step_number=1, hazard_description="Main 415V electrical switch locked & tagged out", loto_type="electrical"))
         db.add(m.WorkOrderLOTO(job_id=wo.id, step_number=2, hazard_description="Residual hydraulic/pneumatic pressure drained to zero", loto_type="hydraulic"))
 
-    # Update plan schedule
     plan.last_performed_at = utcnow()
-    if plan.interval_days:
+    if plan.asset:
+        plan.last_reading_value = float(plan.asset.running_hours or 0.0)
+    if plan.trigger_type == "calendar" and plan.interval_days:
         plan.next_due_date = date.today() + timedelta(days=plan.interval_days)
 
-    audit(db, user, "auto_generate_wo", "job", wo.id, f"Auto-generated {wo.wo_number} from {plan.code}")
+    audit(db, user, "auto_generate_wo", "job", wo.id, f"Generated {wo.wo_number} from {plan.code} ({trigger_source})")
+    recipient_ids = [plan.assigned_to] if plan.assigned_to else users_with_role(db, "maintenance_manager", "maintenance_engineer")
+    notify(db, recipient_ids, f"PM Work Order {wo.wo_number} generated from {plan.code}: {plan.title}", f"/jobs/{wo.id}")
+    return wo
+
+
+def _condition_breached(value: float, operator_str: str, threshold: float) -> bool:
+    if (operator_str or ">=").strip() == "<=":
+        return value <= threshold
+    return value >= threshold
+
+
+def evaluate_pm_plans_logic(
+    db: Session,
+    user: m.User,
+    event_name: str | None = None,
+    asset_id: int | None = None,
+    include_escalation: bool = True,
+) -> dict:
+    """Evaluate all 4 PM triggers (calendar, running_hours, condition, event) and escalate missed PMs (URS-021)."""
+    stmt = (
+        select(m.MaintenancePlan)
+        .options(joinedload(m.MaintenancePlan.asset))
+        .where(m.MaintenancePlan.active == True)  # noqa: E712
+        .order_by(m.MaintenancePlan.id)
+    )
+    if asset_id:
+        stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
+    plans = db.scalars(stmt).all()
+
+    today = date.today()
+    now = utcnow()
+    generated = []
+    escalated = []
+    esc_recipients = users_with_role(db, "maintenance_manager", "plant_head", "admin")
+
+    for plan in plans:
+        asset = plan.asset
+        if not asset:
+            continue
+        existing_open = open_wo_for_plan(db, plan.id)
+        trigger = (plan.trigger_type or "calendar").strip().lower()
+
+        if trigger == "calendar" and plan.next_due_date and plan.next_due_date <= today:
+            if not existing_open:
+                was_overdue = plan.next_due_date < today
+                due_was = plan.next_due_date
+                wo = _generate_wo_from_plan(
+                    db,
+                    plan,
+                    user,
+                    trigger_source="calendar",
+                    extra_note=f"Scheduled due date {due_was.isoformat()} reached.",
+                )
+                # Preserve exact due date from schedule for overdue PM compliance tracking
+                wo.due_date = due_was
+                generated.append({"wo_id": wo.id, "wo_number": wo.wo_number, "plan_code": plan.code, "trigger_type": "calendar", "asset_id": asset.id})
+                if was_overdue and include_escalation:
+                    plan.last_escalated_at = now
+                    plan.escalation_count = int(getattr(plan, "escalation_count", 0) or 0) + 1
+                    escalated.append({"plan_id": plan.id, "plan_code": plan.code, "wo_number": wo.wo_number, "days_overdue": (today - due_was).days})
+                    notify(db, esc_recipients, f"ESCALATION: Missed PM {plan.code} ({wo.wo_number}) overdue since {due_was.isoformat()} on {asset.name}", f"/jobs/{wo.id}")
+                    audit(db, user, "pm_escalated", "maintenance_plan", plan.id, f"Escalated overdue PM {plan.code} due {due_was.isoformat()}")
+
+        elif trigger == "running_hours" and plan.interval_hours and plan.interval_hours > 0:
+            baseline = float(plan.last_reading_value or 0.0)
+            elapsed = float(asset.running_hours or 0.0) - baseline
+            if elapsed >= float(plan.interval_hours) and not existing_open:
+                wo = _generate_wo_from_plan(
+                    db,
+                    plan,
+                    user,
+                    trigger_source="running_hours",
+                    extra_note=f"Runtime counter reached {asset.running_hours:.1f}h (+{elapsed:.1f}h since {baseline:.1f}h; interval {plan.interval_hours}h).",
+                )
+                generated.append({"wo_id": wo.id, "wo_number": wo.wo_number, "plan_code": plan.code, "trigger_type": "running_hours", "asset_id": asset.id})
+
+        elif trigger == "condition" and plan.condition_metric and plan.condition_threshold is not None:
+            latest_reading = db.scalar(
+                select(m.ConditionReading)
+                .where(m.ConditionReading.asset_id == asset.id, m.ConditionReading.metric == plan.condition_metric)
+                .order_by(m.ConditionReading.id.desc())
+            )
+            op = getattr(plan, "condition_operator", ">=") or ">="
+            if latest_reading and _condition_breached(float(latest_reading.value), op, float(plan.condition_threshold)) and not existing_open:
+                wo = _generate_wo_from_plan(
+                    db,
+                    plan,
+                    user,
+                    trigger_source="condition",
+                    extra_note=f"Condition {plan.condition_metric}={latest_reading.value} {latest_reading.unit} breached rule ({op} {plan.condition_threshold}).",
+                )
+                generated.append({"wo_id": wo.id, "wo_number": wo.wo_number, "plan_code": plan.code, "trigger_type": "condition", "asset_id": asset.id})
+
+        elif trigger == "event" and event_name:
+            plan_evt = (getattr(plan, "event_trigger", "") or "").strip().lower()
+            if plan_evt == event_name.strip().lower() and not existing_open:
+                wo = _generate_wo_from_plan(
+                    db,
+                    plan,
+                    user,
+                    trigger_source="event",
+                    extra_note=f"Event trigger '{event_name}' fired.",
+                )
+                generated.append({"wo_id": wo.id, "wo_number": wo.wo_number, "plan_code": plan.code, "trigger_type": "event", "asset_id": asset.id})
+
+    # Also escalate already-open scheduled PM Work Orders past due_date (URS-021)
+    if include_escalation:
+        overdue_stmt = (
+            select(m.Job)
+            .options(joinedload(m.Job.asset))
+            .where(m.Job.type == "scheduled", m.Job.status.in_(OPEN_STATES), m.Job.due_date < today)
+        )
+        if asset_id:
+            overdue_stmt = overdue_stmt.where(m.Job.asset_id == asset_id)
+        for ojob in db.scalars(overdue_stmt).all():
+            plan = db.get(m.MaintenancePlan, ojob.plan_id) if ojob.plan_id else None
+            last_esc = getattr(plan, "last_escalated_at", None) if plan else None
+            recently_escalated = bool(last_esc and (now - last_esc).total_seconds() < 43200)
+            if not recently_escalated:
+                if plan:
+                    plan.last_escalated_at = now
+                    plan.escalation_count = int(getattr(plan, "escalation_count", 0) or 0) + 1
+                days_late = (today - ojob.due_date).days if ojob.due_date else 0
+                aname = ojob.asset.name if ojob.asset else "Equipment"
+                escalated.append({"job_id": ojob.id, "wo_number": ojob.wo_number, "plan_code": plan.code if plan else ojob.wo_number, "days_overdue": days_late})
+                notify(db, esc_recipients, f"ESCALATION: Scheduled PM {ojob.wo_number} is overdue by {days_late} day(s) on {aname}", f"/jobs/{ojob.id}")
+                audit(db, user, "pm_escalated", "job", ojob.id, f"Escalated overdue PM {ojob.wo_number} ({days_late}d late)")
+
+    return {"checked_plans": len(plans), "generated_wos": generated, "escalated_pms": escalated}
+
+
+@app.get("/api/plans")
+def list_maintenance_plans(
+    trigger_type: str = "",
+    asset_id: int | None = None,
+    active_only: bool = False,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    stmt = (
+        select(m.MaintenancePlan)
+        .options(joinedload(m.MaintenancePlan.asset).joinedload(m.Asset.location))
+        .order_by(m.MaintenancePlan.code)
+    )
+    if trigger_type and trigger_type != "all":
+        stmt = stmt.where(m.MaintenancePlan.trigger_type == trigger_type)
+    if asset_id:
+        stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
+    if active_only:
+        stmt = stmt.where(m.MaintenancePlan.active == True)  # noqa: E712
+    plans = db.scalars(stmt).all()
+    return [plan_dict(db, p) for p in plans]
+
+
+@app.get("/api/plans/calendar")
+def get_pm_calendar(
+    month: str = "",
+    asset_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-024: Monthly PM Calendar combining upcoming PM plan schedules and scheduled PM Work Orders."""
+    today = date.today()
+    if month and len(month) >= 7 and "-" in month:
+        try:
+            y_str, m_str = month.split("-")[:2]
+            year_i, month_i = int(y_str), int(m_str)
+            start_d = date(year_i, month_i, 1)
+        except Exception:
+            start_d = date(today.year, today.month, 1)
+    else:
+        start_d = date(today.year, today.month, 1)
+
+    if start_d.month == 12:
+        end_d = date(start_d.year + 1, 1, 1) - timedelta(days=1)
+    else:
+        end_d = date(start_d.year, start_d.month + 1, 1) - timedelta(days=1)
+
+    events = []
+    # 1. Scheduled Work Orders with due_date in range (or overdue open PM WOs)
+    wo_stmt = (
+        select(m.Job)
+        .options(joinedload(m.Job.asset))
+        .where(
+            m.Job.type == "scheduled",
+            or_(
+                (m.Job.due_date >= start_d) & (m.Job.due_date <= end_d),
+                m.Job.status.in_(OPEN_STATES),
+            ),
+        )
+        .order_by(m.Job.due_date.asc())
+    )
+    if asset_id:
+        wo_stmt = wo_stmt.where(m.Job.asset_id == asset_id)
+
+    scheduled_plan_dates = set()
+    for wo in db.scalars(wo_stmt).all():
+        if not wo.due_date:
+            continue
+        is_overdue = wo.status in OPEN_STATES and wo.due_date < today
+        if wo.plan_id:
+            scheduled_plan_dates.add((wo.plan_id, wo.due_date.isoformat()))
+        events.append({
+            "kind": "work_order",
+            "id": wo.id,
+            "wo_number": wo.wo_number,
+            "plan_id": wo.plan_id,
+            "title": wo.title,
+            "date": wo.due_date.isoformat(),
+            "status": wo.status,
+            "priority": wo.priority,
+            "is_overdue": is_overdue,
+            "asset_id": wo.asset_id,
+            "asset_code": wo.asset.code if wo.asset else "",
+            "asset_name": wo.asset.name if wo.asset else "Equipment",
+            "assigned_to_name": user_name(db, wo.assigned_to) or "Unassigned",
+        })
+
+    # 2. Active Calendar PM Plans with next_due_date in range or overdue
+    plan_stmt = (
+        select(m.MaintenancePlan)
+        .options(joinedload(m.MaintenancePlan.asset))
+        .where(m.MaintenancePlan.active == True, m.MaintenancePlan.next_due_date.is_not(None))  # noqa: E712
+    )
+    if asset_id:
+        plan_stmt = plan_stmt.where(m.MaintenancePlan.asset_id == asset_id)
+    for p in db.scalars(plan_stmt).all():
+        d_str = p.next_due_date.isoformat()
+        in_month = start_d <= p.next_due_date <= end_d
+        is_overdue = p.next_due_date < today
+        if (in_month or is_overdue) and (p.id, d_str) not in scheduled_plan_dates:
+            events.append({
+                "kind": "plan_due",
+                "id": p.id,
+                "plan_id": p.id,
+                "plan_code": p.code,
+                "title": f"[{p.code}] {p.title}",
+                "date": d_str,
+                "status": "overdue" if is_overdue else "upcoming",
+                "trigger_type": p.trigger_type,
+                "priority": p.priority,
+                "is_overdue": is_overdue,
+                "asset_id": p.asset_id,
+                "asset_code": p.asset.code if p.asset else "",
+                "asset_name": p.asset.name if p.asset else "Equipment",
+                "assigned_to_name": user_name(db, p.assigned_to) or "Unassigned",
+            })
+
+    events.sort(key=lambda x: x["date"])
+    return {
+        "month": start_d.strftime("%Y-%m"),
+        "start_date": start_d.isoformat(),
+        "end_date": end_d.isoformat(),
+        "summary": {
+            "total_events": len(events),
+            "overdue_count": sum(1 for e in events if e["is_overdue"]),
+            "completed_count": sum(1 for e in events if e["status"] in ("completed", "closed")),
+            "upcoming_count": sum(1 for e in events if not e["is_overdue"] and e["status"] not in ("completed", "closed")),
+        },
+        "events": events,
+    }
+
+
+class EvaluateTriggersIn(BaseModel):
+    event_trigger: str | None = None
+    asset_id: int | None = None
+    include_escalation: bool = True
+
+
+@app.post("/api/plans/evaluate-triggers")
+def evaluate_all_pm_triggers(
+    body: EvaluateTriggersIn = EvaluateTriggersIn(),
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("plan.manage")),
+):
+    """Run the 4-Trigger PM Engine (Calendar, Running Hours, Condition, Event) + Missed PM Escalation."""
+    result = evaluate_pm_plans_logic(
+        db,
+        user,
+        event_name=body.event_trigger,
+        asset_id=body.asset_id,
+        include_escalation=body.include_escalation,
+    )
+    db.commit()
+    return result
+
+
+class PlanIn(BaseModel):
+    asset_id: int
+    din_type: str = "servicing"  # inspection | servicing | repair | improvement
+    title: str
+    description: str = ""
+    trigger_type: str = "calendar"  # calendar | running_hours | condition | event
+    frequency_preset: str = "monthly"  # daily | weekly | monthly | quarterly | yearly | custom
+    interval_days: int | None = None
+    interval_hours: float | None = None
+    condition_metric: str | None = None
+    condition_operator: str = ">="
+    condition_threshold: float | None = None
+    event_trigger: str = ""
+    next_due_date: date | None = None
+    priority: str = "medium"
+    estimated_hours: float = 2.0
+    assigned_to: int | None = None
+    loto_required: bool = False
+    checklist_template: list[str] = []
+
+
+class PlanUpdateIn(BaseModel):
+    din_type: str | None = None
+    title: str | None = None
+    description: str | None = None
+    trigger_type: str | None = None
+    frequency_preset: str | None = None
+    interval_days: int | None = None
+    interval_hours: float | None = None
+    condition_metric: str | None = None
+    condition_operator: str | None = None
+    condition_threshold: float | None = None
+    event_trigger: str | None = None
+    next_due_date: date | None = None
+    priority: str | None = None
+    estimated_hours: float | None = None
+    assigned_to: int | None = None
+    loto_required: bool | None = None
+    checklist_template: list[str] | None = None
+    active: bool | None = None
+
+
+@app.post("/api/plans", status_code=201)
+def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depends(require("plan.manage"))):
+    asset = db.get(m.Asset, body.asset_id)
+    if not asset:
+        raise HTTPException(404, "Asset not found.")
+    if not body.title.strip():
+        raise HTTPException(422, "Please provide a PM plan title.")
+    trig = body.trigger_type.strip().lower()
+    if trig not in VALID_PM_TRIGGERS:
+        raise HTTPException(422, f"Invalid trigger_type '{body.trigger_type}'. Must be one of {VALID_PM_TRIGGERS}.")
+
+    interval_days = None
+    next_due = body.next_due_date
+    if trig == "calendar":
+        interval_days = resolve_pm_interval_days(body.frequency_preset, body.interval_days)
+        if not next_due:
+            next_due = date.today() + timedelta(days=interval_days or 30)
+    elif trig == "running_hours":
+        if not body.interval_hours or body.interval_hours <= 0:
+            raise HTTPException(422, "Running hours interval must be greater than 0.")
+        next_due = None
+    elif trig == "condition":
+        if not body.condition_metric or body.condition_threshold is None:
+            raise HTTPException(422, "Condition trigger requires metric and threshold.")
+        next_due = None
+    elif trig == "event":
+        if not body.event_trigger.strip():
+            raise HTTPException(422, "Event trigger requires an event_trigger rule (e.g. post_breakdown, shutdown).")
+        next_due = None
+
+    n = (db.scalar(select(func.max(m.MaintenancePlan.id))) or 0) + 1
+    plan = m.MaintenancePlan(
+        code=f"PM-{n:04d}",
+        asset_id=body.asset_id,
+        din_type=body.din_type,
+        title=body.title.strip(),
+        description=body.description.strip(),
+        trigger_type=trig,
+        frequency_preset=(body.frequency_preset or "monthly").strip().lower(),
+        interval_days=interval_days,
+        interval_hours=body.interval_hours if trig == "running_hours" else None,
+        condition_metric=body.condition_metric if trig == "condition" else None,
+        condition_operator=(body.condition_operator or ">=").strip(),
+        condition_threshold=body.condition_threshold if trig == "condition" else None,
+        event_trigger=body.event_trigger.strip() if trig == "event" else "",
+        last_reading_value=float(asset.running_hours or 0.0),
+        next_due_date=next_due,
+        priority=body.priority,
+        estimated_hours=body.estimated_hours,
+        assigned_to=body.assigned_to,
+        loto_required=body.loto_required,
+        checklist_template=json.dumps([c.strip() for c in body.checklist_template if c.strip()]),
+    )
+    db.add(plan)
+    db.flush()
+    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} ({trig}) for {asset.name}")
+    db.commit()
+    db.refresh(plan)
+    out = plan_dict(db, plan)
+    out["message"] = "Maintenance plan registered."
+    return out
+
+
+@app.put("/api/plans/{plan_id}")
+def update_plan(
+    plan_id: int,
+    body: PlanUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("plan.manage")),
+):
+    plan = db.get(m.MaintenancePlan, plan_id)
+    if not plan:
+        raise HTTPException(404, "Plan not found.")
+
+    if body.din_type is not None:
+        plan.din_type = body.din_type
+    if body.title is not None and body.title.strip():
+        plan.title = body.title.strip()
+    if body.description is not None:
+        plan.description = body.description.strip()
+    if body.trigger_type is not None:
+        trig = body.trigger_type.strip().lower()
+        if trig not in VALID_PM_TRIGGERS:
+            raise HTTPException(422, f"Invalid trigger_type '{body.trigger_type}'.")
+        plan.trigger_type = trig
+    if body.frequency_preset is not None:
+        plan.frequency_preset = body.frequency_preset.strip().lower()
+    if body.interval_days is not None:
+        plan.interval_days = body.interval_days
+    elif plan.trigger_type == "calendar" and body.frequency_preset is not None:
+        plan.interval_days = resolve_pm_interval_days(plan.frequency_preset, None)
+    if body.interval_hours is not None:
+        plan.interval_hours = body.interval_hours
+    if body.condition_metric is not None:
+        plan.condition_metric = body.condition_metric
+    if body.condition_operator is not None:
+        plan.condition_operator = body.condition_operator.strip()
+    if body.condition_threshold is not None:
+        plan.condition_threshold = body.condition_threshold
+    if body.event_trigger is not None:
+        plan.event_trigger = body.event_trigger.strip()
+    if body.next_due_date is not None:
+        plan.next_due_date = body.next_due_date
+    if body.priority is not None:
+        plan.priority = body.priority
+    if body.estimated_hours is not None:
+        plan.estimated_hours = body.estimated_hours
+    if body.assigned_to is not None:
+        plan.assigned_to = body.assigned_to or None
+    if body.loto_required is not None:
+        plan.loto_required = body.loto_required
+    if body.checklist_template is not None:
+        plan.checklist_template = json.dumps([c.strip() for c in body.checklist_template if c.strip()])
+    if body.active is not None:
+        plan.active = body.active
+
+    audit(db, user, "update_plan", "maintenance_plan", plan.id, f"Updated {plan.code}")
+    db.commit()
+    db.refresh(plan)
+    return plan_dict(db, plan)
+
+
+@app.get("/api/plans/{plan_id}/history")
+def get_plan_history(plan_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """SCR-025 / URS-023: PM execution history and checklist completion for a specific plan."""
+    plan = db.get(m.MaintenancePlan, plan_id)
+    if not plan:
+        raise HTTPException(404, "Plan not found.")
+    wos = db.scalars(
+        select(m.Job)
+        .options(selectinload(m.Job.checklists))
+        .where(m.Job.plan_id == plan_id)
+        .order_by(m.Job.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": j.id,
+            "wo_number": j.wo_number,
+            "title": j.title,
+            "status": j.status,
+            "due_date": j.due_date.isoformat() if j.due_date else None,
+            "created_at": j.created_at.isoformat() if j.created_at else None,
+            "completed_at": j.end_time.isoformat() if j.end_time else None,
+            "on_time": bool(j.end_time and j.due_date and j.end_time.date() <= j.due_date) if j.status in ("completed", "closed") else None,
+            "assigned_to_name": user_name(db, j.assigned_to) or "Unassigned",
+            "checklist_total": len(j.checklists),
+            "checklist_done": sum(1 for c in j.checklists if c.is_completed),
+        }
+        for j in wos
+    ]
+
+
+@app.get("/api/assets/{asset_id}/pm-history")
+def get_asset_pm_history(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """URS-023: Equipment-wise PM history and compliance summary."""
+    asset = db.get(m.Asset, asset_id)
+    if not asset:
+        raise HTTPException(404, "Asset not found.")
+    wos = db.scalars(
+        select(m.Job)
+        .options(selectinload(m.Job.checklists))
+        .where(m.Job.asset_id == asset_id, m.Job.type == "scheduled")
+        .order_by(m.Job.created_at.desc())
+    ).all()
+    closed = [j for j in wos if j.status in ("completed", "closed")]
+    on_time = sum(1 for j in closed if j.due_date and j.end_time and j.end_time.date() <= j.due_date)
+    compliance_pct = round((on_time / len(closed)) * 100.0, 1) if closed else 100.0
+    return {
+        "asset_id": asset.id,
+        "asset_code": asset.code,
+        "asset_name": asset.name,
+        "running_hours": float(asset.running_hours or 0.0),
+        "total_pm_wos": len(wos),
+        "completed_pm_wos": len(closed),
+        "on_time_count": on_time,
+        "compliance_pct": compliance_pct,
+        "items": [
+            {
+                "id": j.id,
+                "wo_number": j.wo_number,
+                "plan_id": j.plan_id,
+                "title": j.title,
+                "status": j.status,
+                "due_date": j.due_date.isoformat() if j.due_date else None,
+                "completed_at": j.end_time.isoformat() if j.end_time else None,
+                "on_time": bool(j.end_time and j.due_date and j.end_time.date() <= j.due_date) if j.status in ("completed", "closed") else None,
+                "checklist_total": len(j.checklists),
+                "checklist_done": sum(1 for c in j.checklists if c.is_completed),
+            }
+            for j in wos
+        ],
+    }
+
+
+class RunningHoursIn(BaseModel):
+    running_hours: float | None = None
+    delta_hours: float | None = None
+    notes: str = ""
+
+
+@app.post("/api/assets/{asset_id}/running-hours")
+def update_asset_running_hours(
+    asset_id: int,
+    body: RunningHoursIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("reading.log")),
+):
+    """Update equipment runtime meter hours and auto-trigger any due running_hours PM plans."""
+    asset = db.get(m.Asset, asset_id)
+    if not asset:
+        raise HTTPException(404, "Asset not found.")
+
+    current = float(asset.running_hours or 0.0)
+    if body.running_hours is not None:
+        if body.running_hours < 0:
+            raise HTTPException(422, "Running hours cannot be negative.")
+        new_hours = float(body.running_hours)
+    elif body.delta_hours is not None:
+        if body.delta_hours <= 0:
+            raise HTTPException(422, "Delta hours must be positive.")
+        new_hours = current + float(body.delta_hours)
+    else:
+        raise HTTPException(422, "Provide running_hours or delta_hours.")
+
+    asset.running_hours = round(new_hours, 2)
+    reading = m.ConditionReading(
+        asset_id=asset.id,
+        metric="running_hours",
+        value=asset.running_hours,
+        unit="h",
+        status="normal",
+        recorded_by=user.name,
+        notes=body.notes or f"Meter updated from {current:.1f}h to {asset.running_hours:.1f}h",
+    )
+    db.add(reading)
+    db.flush()
+
+    trig_res = evaluate_pm_plans_logic(db, user, asset_id=asset.id, include_escalation=False)
+    audit(db, user, "update_running_hours", "asset", asset.id, f"Updated {asset.code} runtime to {asset.running_hours}h")
+    db.commit()
+    return {
+        "asset_id": asset.id,
+        "running_hours": asset.running_hours,
+        "auto_wo_created": len(trig_res["generated_wos"]) > 0,
+        "generated_wos": trig_res["generated_wos"],
+    }
+
+
+@app.post("/api/plans/{plan_id}/trigger")
+def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("job.create"))):
+    """Generates an official Work Order from a maintenance plan template."""
+    plan = db.scalar(
+        select(m.MaintenancePlan)
+        .options(joinedload(m.MaintenancePlan.asset).selectinload(m.Asset.boms).joinedload(m.BOMItem.part))
+        .where(m.MaintenancePlan.id == plan_id)
+    )
+    if not plan:
+        raise HTTPException(404, "Plan not found.")
+
+    wo = _generate_wo_from_plan(db, plan, user, trigger_source="manual")
     db.commit()
     db.refresh(wo)
     return job_dict(db, wo, user)
@@ -1813,6 +2407,20 @@ def perform_job_action(
             contractor_cost = job.contractor_invoice_amount or 0.0
             job.cost_centre.budget_spent += (parts_cost + labour_cost + contractor_cost)
 
+        # Update linked PM plan metrics upon PM WO completion
+        if job.plan_id:
+            linked_plan = db.get(m.MaintenancePlan, job.plan_id)
+            if linked_plan:
+                linked_plan.last_performed_at = now
+                if job.asset:
+                    linked_plan.last_reading_value = float(job.asset.running_hours or 0.0)
+                if linked_plan.trigger_type == "calendar" and linked_plan.interval_days:
+                    linked_plan.next_due_date = date.today() + timedelta(days=linked_plan.interval_days)
+
+        # Trigger any post_breakdown event PM plans when a repair breakdown closes
+        if job.type == "repair" or job.din_type == "repair":
+            evaluate_pm_plans_logic(db, user, event_name="post_breakdown", asset_id=job.asset_id, include_escalation=False)
+
     elif action == "revise":
         job.status = "created"
 
@@ -2178,7 +2786,13 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     db.add(reading)
     db.flush()
 
-    # Automatic Emergency Work Order Generation on Critical Threshold Breach!
+    if metric == "running_hours":
+        asset.running_hours = val
+
+    # Evaluate any condition or running_hours PM plans configured for this asset
+    pm_eval = evaluate_pm_plans_logic(db, user, asset_id=asset.id, include_escalation=False)
+
+    # Automatic Emergency Work Order Generation on Critical Threshold Breach (if no PM WO already opened)
     auto_wo = None
     if reading_status == "critical":
         existing = open_job_for(db, asset.id)
@@ -2205,8 +2819,9 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     return {
         "id": reading.id,
         "status": reading_status,
-        "auto_wo_created": bool(auto_wo),
-        "message": "Reading recorded." + (" Emergency work order generated!" if auto_wo else ""),
+        "auto_wo_created": bool(auto_wo) or len(pm_eval["generated_wos"]) > 0,
+        "generated_pm_wos": pm_eval["generated_wos"],
+        "message": "Reading recorded." + (" Work order generated!" if (auto_wo or pm_eval["generated_wos"]) else ""),
     }
 
 
@@ -2605,60 +3220,6 @@ def admin_delete_user(
 
 
 # ---------------------------------------------------------------- CUSTOM ROLES MANAGEMENT (Admin)
-DEFAULT_BUILTIN_ROLES = [
-    {
-        "name": "admin",
-        "display_name": "Admin",
-        "privileges": ["*"],
-    },
-    {
-        "name": "plant_head",
-        "display_name": "Plant Head",
-        "privileges": ["report.view", "kpi.view", "oee.view", "asset.view", "job.view", "audit.view", "calibration.view", "downtime.view"],
-    },
-    {
-        "name": "maintenance_manager",
-        "display_name": "Maintenance Manager",
-        "privileges": ["asset.create", "asset.view", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.approve", "job.work", "job.view", "part.manage", "part.view", "report.view", "audit.view", "user.view", "calibration.view"],
-    },
-    {
-        "name": "maintenance_engineer",
-        "display_name": "Maintenance Engineer",
-        "privileges": ["asset.transfer", "asset.view", "job.create", "job.send", "job.approve", "job.work", "job.view", "part.manage", "part.view", "calibration.view"],
-    },
-    {
-        "name": "technician",
-        "display_name": "Technician",
-        "privileges": ["job.create", "job.send", "job.work", "job.view", "asset.view"],
-    },
-    {
-        "name": "store_manager",
-        "display_name": "Store Manager",
-        "privileges": ["part.manage", "part.view", "procurement.manage", "procurement.view"],
-    },
-    {
-        "name": "production_manager",
-        "display_name": "Production Manager",
-        "privileges": ["job.create", "job.send", "job.view", "asset.view", "downtime.view"],
-    },
-    {
-        "name": "purchase_manager",
-        "display_name": "Purchase Manager",
-        "privileges": ["procurement.view", "procurement.approve", "procurement.order"],
-    },
-    {
-        "name": "quality_manager",
-        "display_name": "Quality Manager",
-        "privileges": ["calibration.view", "calibration.manage", "report.view", "report.export", "audit.view", "asset.view", "job.view"],
-    },
-    {
-        "name": "auditor",
-        "display_name": "Auditor",
-        "privileges": ["report.view", "report.export", "audit.view", "asset.view", "job.view", "part.view"],
-    },
-]
-
-
 def ensure_builtin_roles(db: Session):
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))
@@ -2671,6 +3232,16 @@ def ensure_builtin_roles(db: Session):
                 created_at=utcnow(),
             )
             db.add(cr)
+        elif r["name"] in ("maintenance_manager", "maintenance_engineer", "technician"):
+            cur = list(existing.privileges or [])
+            if "*" not in cur:
+                changed = False
+                for p in ("plan.view", "plan.manage", "reading.view", "reading.log"):
+                    if p in r["privileges"] and p not in cur:
+                        cur.append(p)
+                        changed = True
+                if changed:
+                    existing.privileges = cur
     db.commit()
 
 

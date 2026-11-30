@@ -91,6 +91,14 @@ def run_schema_self_heal():
             ("production_confirmed_at", ts_type),
         ])
 
+        add_missing_columns("maintenance_plans", [
+            ("frequency_preset", "VARCHAR(20) DEFAULT 'monthly'"),
+            ("condition_operator", "VARCHAR(10) DEFAULT '>='"),
+            ("event_trigger", "VARCHAR(60) DEFAULT ''"),
+            ("last_escalated_at", ts_type),
+            ("escalation_count", "INTEGER DEFAULT 0"),
+        ])
+
         conn.commit()
 
 
