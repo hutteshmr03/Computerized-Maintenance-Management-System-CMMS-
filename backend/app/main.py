@@ -2258,19 +2258,20 @@ def sign_loto_permit(
 def toggle_checklist_step(
     job_id: int,
     step_id: int,
-    body: dict,
+    body: dict | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
+    payload = body or {}
     step = db.get(m.WorkOrderChecklist, step_id)
     if not step or step.job_id != job_id:
         raise HTTPException(404, "Checklist step not found.")
 
-    step.is_completed = body.get("completed", not step.is_completed)
+    step.is_completed = payload.get("completed", not step.is_completed)
     step.completed_by = user.name if step.is_completed else ""
     step.completed_at = utcnow() if step.is_completed else None
-    if "notes" in body:
-        step.notes = body["notes"]
+    if "notes" in payload:
+        step.notes = payload["notes"]
 
     db.commit()
     return {"step_id": step.id, "is_completed": step.is_completed, "completed_by": step.completed_by}

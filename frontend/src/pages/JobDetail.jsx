@@ -130,7 +130,7 @@ export default function JobDetail() {
 
   const handleToggleChecklist = async (stepId) => {
     try {
-      await api.post(`/api/jobs/${job.id}/checklists/${stepId}/toggle`)
+      await api.post(`/api/jobs/${job.id}/checklists/${stepId}/toggle`, {})
       reload()
     } catch (e) {
       toast(e.message, 'bad')
@@ -350,7 +350,7 @@ export default function JobDetail() {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
               <h2 style={{ margin: 0 }}>Digital Step-by-Step Checklist</h2>
               <span className="small muted">
-                {job.checklists?.filter((s) => s.completed).length || 0} / {job.checklists?.length || 0} completed
+                {job.checklists?.filter((s) => Boolean(s.is_completed ?? s.completed)).length || 0} / {job.checklists?.length || 0} completed
               </span>
             </div>
 
@@ -358,40 +358,45 @@ export default function JobDetail() {
               <p className="muted">No specific procedure steps defined for this job.</p>
             ) : (
               <div className="stack" style={{ gap: '8px' }}>
-                {job.checklists.map((step) => (
-                  <label
-                    key={step.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      gap: '10px',
-                      padding: '10px',
-                      borderRadius: '6px',
-                      backgroundColor: step.completed ? 'var(--ok-bg)' : 'var(--paper)',
-                      cursor: can('job.work') ? 'pointer' : 'default',
-                      border: '1px solid var(--line)',
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={step.completed}
-                      disabled={!can('job.work') || job.status === 'closed'}
-                      onChange={() => handleToggleChecklist(step.id)}
-                      style={{ marginTop: '3px', width: '20px', height: '20px' }}
-                    />
-                    <div style={{ flex: 1 }}>
-                      <div style={{ textDecoration: step.completed ? 'line-through' : 'none', fontWeight: 500 }}>
-                        {step.step_number}. {step.description}
-                        {step.mandatory && <span className="badge red small" style={{ marginLeft: '6px' }}>Mandatory</span>}
-                      </div>
-                      {step.completed && (
-                        <div className="small muted">
-                          ✓ Signed by {step.completed_by || 'Technician'} at {fmtDateTime(step.completed_at)}
+                {job.checklists.map((step) => {
+                  const isDone = Boolean(step.is_completed ?? step.completed)
+                  const isMandatory = Boolean(step.is_mandatory ?? step.mandatory)
+                  const stepText = step.task_description ?? step.description ?? ''
+                  return (
+                    <label
+                      key={step.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '10px',
+                        padding: '10px',
+                        borderRadius: '6px',
+                        backgroundColor: isDone ? 'var(--ok-bg)' : 'var(--paper)',
+                        cursor: can('job.work') ? 'pointer' : 'default',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isDone}
+                        disabled={!can('job.work') || job.status === 'closed'}
+                        onChange={() => handleToggleChecklist(step.id)}
+                        style={{ marginTop: '3px', width: '20px', height: '20px' }}
+                      />
+                      <div style={{ flex: 1 }}>
+                        <div style={{ textDecoration: isDone ? 'line-through' : 'none', fontWeight: 500 }}>
+                          {step.step_number}. {stepText}
+                          {isMandatory && <span className="badge red small" style={{ marginLeft: '6px' }}>Mandatory</span>}
                         </div>
-                      )}
-                    </div>
-                  </label>
-                ))}
+                        {isDone && (
+                          <div className="small muted">
+                            ✓ Signed by {step.completed_by || 'Technician'} at {fmtDateTime(step.completed_at)}
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  )
+                })}
               </div>
             )}
           </section>
