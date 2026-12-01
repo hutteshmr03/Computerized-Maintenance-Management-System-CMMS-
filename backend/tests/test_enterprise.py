@@ -805,5 +805,130 @@ def test_four_trigger_pm_engine_calendar_and_escalation(client):
     assert asset_hist.json()["total_pm_wos"] >= 4
 
 
+def test_multi_warehouse_inventory_transfer_and_reservations(client):
+    """Verify SCR-029 to SCR-033 multi-warehouse balances, transfers, WO reservations/returns, and ledger."""
+    store = login(client, "store@cmms.test", "Store@123")
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    # 1. Warehouses list + RBAC create warehouse
+    whs = client.get("/api/warehouses", headers=store).json()
+    assert len(whs) >= 2
+    wh_main = whs[0]
+
+    forb_wh = client.post("/api/warehouses", headers=auditor, json={"code": "WH-X", "name": "Blocked"})
+    assert forb_wh.status_code == 403
+
+    new_wh_res = client.post(
+        "/api/warehouses",
+        headers=store,
+        json={"code": "WH-UTIL-01", "name": "Utilities Spare Vault", "location_area": "Boiler House", "manager_name": "Meena Store"},
+    )
+    assert new_wh_res.status_code == 201, new_wh_res.text
+    wh_util = new_wh_res.json()
+
+    # 2. Create spare part in WH-MAIN with 20 stock & check SCR-030 balance
+    part_res = client.post(
+        "/api/parts",
+        headers=store,
+        json={
+            "sku": "SEAL-MWH-99",
+            "name": "Mechanical Pump Seal 99mm",
+            "category": "Mechanical",
+            "unit": "pcs",
+            "stock": 20,
+            "min_level": 5,
+            "max_level": 30,
+            "vendor": "Grundfos Spares",
+            "unit_cost": 450.0,
+            "warehouse_id": wh_main["id"],
+        },
+    )
+    assert part_res.status_code == 201, part_res.text
+    part = part_res.json()
+
+    # 3. Inter-warehouse stock transfer (6 units WH-MAIN -> WH-UTIL-01)
+    tr_res = client.post(
+        "/api/inventory/transfer",
+        headers=store,
+        json={
+            "part_id": part["id"],
+            "from_warehouse_id": wh_main["id"],
+            "to_warehouse_id": wh_util["id"],
+            "qty": 6,
+            "bin_code": "U-4",
+            "notes": "Pre-stage for utility overhaul",
+        },
+    )
+    assert tr_res.status_code == 200, tr_res.text
+    tr_data = tr_res.json()
+    assert tr_data["from_on_hand"] == 14
+    assert tr_data["to_on_hand"] == 6
+    assert tr_data["total_stock"] == 20
+
+    # 4. Work Order reservation & double-booking guard
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "Boiler Feed Pump MWH", "location_id": loc_id, "criticality": "B"},
+    ).json()
+    job = client.post(
+        "/api/jobs",
+        headers=manager,
+        json={"title": "Pump Seal Replacement MWH", "asset_id": asset["id"], "type": "repair", "priority": "high"},
+    ).json()
+    assert client.post(f"/api/jobs/{job['id']}/action/send", headers=manager, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job['id']}/action/approve", headers=manager, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job['id']}/action/start", headers=tech, json={}).status_code == 200
+
+    res_add = client.post(
+        f"/api/jobs/{job['id']}/parts",
+        headers=tech,
+        json={"part_id": part["id"], "qty": 5, "warehouse_id": wh_main["id"]},
+    )
+    assert res_add.status_code == 201, res_add.text
+    jp_id = res_add.json()["parts"][0]["id"]
+
+    # Trying to reserve 10 more from WH-MAIN (14 on_hand - 5 reserved = 9 avail) must return 409
+    over_res = client.post(
+        f"/api/jobs/{job['id']}/parts",
+        headers=tech,
+        json={"part_id": part["id"], "qty": 10, "warehouse_id": wh_main["id"]},
+    )
+    assert over_res.status_code == 409
+
+    # 5. Return unused reservation, then reserve 4 & close WO -> final stock deducts cleanly
+    ret_res = client.post(f"/api/jobs/{job['id']}/parts/{jp_id}/return", headers=tech, json={})
+    assert ret_res.status_code == 200
+
+    res_add2 = client.post(
+        f"/api/jobs/{job['id']}/parts",
+        headers=tech,
+        json={"part_id": part["id"], "qty": 4, "warehouse_id": wh_main["id"]},
+    )
+    assert res_add2.status_code == 201
+
+    close_res = client.post(
+        f"/api/jobs/{job['id']}/action/close",
+        headers=tech,
+        json={"breakdown_reason": "Worn mechanical seal", "action_taken": "Installed new seal"},
+    )
+    assert close_res.status_code == 200, close_res.text
+
+    # WH-MAIN should now have 10 on_hand (14 - 4), WH-UTIL-01 has 6, total = 16
+    wh_stocks = client.get(f"/api/inventory/stock?part_id={part['id']}", headers=store).json()
+    main_row = next(s for s in wh_stocks if s["warehouse_id"] == wh_main["id"])
+    assert main_row["on_hand"] == 10
+    assert main_row["reserved_qty"] == 0
+
+    # Verify SCR-031 ledger captured full movement history
+    txs = client.get(f"/api/inventory/transactions?part_id={part['id']}", headers=store).json()
+    tx_types = {t["tx_type"] for t in txs}
+    assert {"stock_in", "transfer", "reserve", "unreserve", "issue"}.issubset(tx_types)
+
+
+
 
 

@@ -546,6 +546,9 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
                 "qty": p.qty,
                 "unit_cost": p.unit_cost,
                 "location_bin": p.part.location_bin,
+                "warehouse_id": getattr(p, "warehouse_id", None),
+                "warehouse_name": p.warehouse.name if getattr(p, "warehouse", None) else "Central Maintenance Store",
+                "status": getattr(p, "status", "reserved") or "reserved",
             }
             for p in job.parts
         ],
@@ -2397,10 +2400,47 @@ def perform_job_action(
         if "preventive_action" in body:
             job.preventive_action = body["preventive_action"]
 
+        default_wh = ensure_inventory_warehouses(db)
+        low_alert_recipients = users_with_role(db, "store_manager", "maintenance_manager", "admin")
         for jp in job.parts:
             part = jp.part
-            if part:
+            if not part or getattr(jp, "status", "reserved") == "returned":
+                continue
+            wh_id = getattr(jp, "warehouse_id", None) or default_wh.id
+            stock_row = db.scalar(
+                select(m.InventoryStock).where(
+                    m.InventoryStock.warehouse_id == wh_id,
+                    m.InventoryStock.part_id == part.id,
+                )
+            )
+            if stock_row:
+                if getattr(jp, "status", "reserved") == "reserved":
+                    stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
+                stock_row.on_hand = max(0, stock_row.on_hand - jp.qty)
+                stock_row.updated_at = now
+                jp.status = "issued"
+                sync_part_total_stock(db, part)
+                record_inventory_tx(
+                    db,
+                    "issue",
+                    part.id,
+                    stock_row.warehouse_id,
+                    jp.qty,
+                    user.name,
+                    job_id=job.id,
+                    reference=job.wo_number or f"WO-{job.id}",
+                    notes="Issued upon Work Order closure",
+                )
+            else:
                 part.stock = max(0, part.stock - jp.qty)
+
+            if part.stock <= part.min_level:
+                notify(
+                    db,
+                    low_alert_recipients,
+                    f"Low stock alert: {part.name} ({part.sku}) down to {part.stock} {part.unit} (Min: {part.min_level})",
+                    "/parts",
+                )
 
         if job.cost_centre:
             parts_cost = sum(p.qty * p.unit_cost for p in job.parts)
@@ -2492,6 +2532,104 @@ def update_work_details(
     return job_dict(db, job, user)
 
 
+def ensure_inventory_warehouses(db: Session) -> m.Warehouse:
+    """Guarantee default warehouse(s) exist and backfill legacy SparePart stock into InventoryStock."""
+    wh_main = db.scalar(select(m.Warehouse).order_by(m.Warehouse.id.asc()))
+    created = False
+    if not wh_main:
+        wh_main = m.Warehouse(
+            code="WH-MAIN",
+            name="Central Maintenance Store",
+            location_area="Plant A",
+            manager_name="Meena Store",
+            active=True,
+        )
+        wh_b = m.Warehouse(
+            code="WH-PLANT-B",
+            name="Plant B Tool & Electrical Crib",
+            location_area="Plant B",
+            manager_name="Meena Store",
+            active=True,
+        )
+        db.add_all([wh_main, wh_b])
+        db.flush()
+        created = True
+
+    parts_with_stock = set(db.scalars(select(m.InventoryStock.part_id)).all())
+    for p in db.scalars(select(m.SparePart)).all():
+        if p.id not in parts_with_stock:
+            db.add(
+                m.InventoryStock(
+                    warehouse_id=wh_main.id,
+                    part_id=p.id,
+                    on_hand=int(p.stock or 0),
+                    reserved_qty=0,
+                    bin_code=p.location_bin or "A-1",
+                )
+            )
+            created = True
+    if created:
+        db.flush()
+    return wh_main
+
+
+def get_or_create_stock_row(db: Session, warehouse_id: int, part_id: int, bin_code: str = "A-1") -> m.InventoryStock:
+    row = db.scalar(
+        select(m.InventoryStock).where(
+            m.InventoryStock.warehouse_id == warehouse_id,
+            m.InventoryStock.part_id == part_id,
+        )
+    )
+    if not row:
+        row = m.InventoryStock(
+            warehouse_id=warehouse_id,
+            part_id=part_id,
+            on_hand=0,
+            reserved_qty=0,
+            bin_code=bin_code or "A-1",
+        )
+        db.add(row)
+        db.flush()
+    return row
+
+
+def sync_part_total_stock(db: Session, part: m.SparePart) -> tuple[int, int]:
+    rows = db.scalars(select(m.InventoryStock).where(m.InventoryStock.part_id == part.id)).all()
+    if not rows:
+        return int(part.stock or 0), 0
+    total_on_hand = sum(max(0, int(r.on_hand or 0)) for r in rows)
+    total_reserved = sum(max(0, int(r.reserved_qty or 0)) for r in rows)
+    part.stock = total_on_hand
+    return total_on_hand, total_reserved
+
+
+def record_inventory_tx(
+    db: Session,
+    tx_type: str,
+    part_id: int,
+    warehouse_id: int,
+    qty: int,
+    performed_by: str,
+    job_id: int | None = None,
+    to_warehouse_id: int | None = None,
+    reference: str = "",
+    notes: str = "",
+):
+    db.add(
+        m.InventoryTransaction(
+            tx_type=tx_type,
+            part_id=part_id,
+            warehouse_id=warehouse_id,
+            to_warehouse_id=to_warehouse_id,
+            qty=int(qty),
+            job_id=job_id,
+            reference=reference,
+            notes=notes,
+            performed_by=performed_by,
+        )
+    )
+
+
 @app.post("/api/jobs/{job_id}/parts", status_code=201)
 def add_job_part(
     job_id: int,
@@ -2504,14 +2642,48 @@ def add_job_part(
         raise HTTPException(404, "Job not found.")
     part_id = int(body["part_id"])
     qty = int(body.get("qty", 1))
+    if qty <= 0:
+        raise HTTPException(422, "Quantity must be greater than zero.")
     part = db.get(m.SparePart, part_id)
     if not part:
         raise HTTPException(404, "Part not found.")
-    if qty > part.stock:
-        raise HTTPException(409, f"Only {part.stock} in stock.")
 
-    jp = m.JobPart(job_id=job.id, part_id=part.id, qty=qty, unit_cost=part.unit_cost)
+    wh_main = ensure_inventory_warehouses(db)
+    wh_id_raw = body.get("warehouse_id")
+    if wh_id_raw:
+        stock_row = get_or_create_stock_row(db, int(wh_id_raw), part.id, part.location_bin or "A-1")
+    else:
+        rows = db.scalars(select(m.InventoryStock).where(m.InventoryStock.part_id == part.id)).all()
+        stock_row = max(rows, key=lambda r: (r.on_hand - r.reserved_qty), default=None)
+        if not stock_row:
+            stock_row = get_or_create_stock_row(db, wh_main.id, part.id, part.location_bin or "A-1")
+
+    avail = max(0, int(stock_row.on_hand or 0) - int(stock_row.reserved_qty or 0))
+    if qty > avail:
+        raise HTTPException(409, f"Only {avail} available in stock.")
+
+    stock_row.reserved_qty = int(stock_row.reserved_qty or 0) + qty
+    stock_row.updated_at = utcnow()
+    jp = m.JobPart(
+        job_id=job.id,
+        part_id=part.id,
+        warehouse_id=stock_row.warehouse_id,
+        qty=qty,
+        unit_cost=part.unit_cost,
+        status="reserved",
+    )
     db.add(jp)
+    record_inventory_tx(
+        db,
+        "reserve",
+        part.id,
+        stock_row.warehouse_id,
+        qty,
+        user.name,
+        job_id=job.id,
+        reference=job.wo_number or f"WO-{job.id}",
+        notes=f"Reserved for {job.wo_number or job.title}",
+    )
     db.commit()
     return job_dict(db, job, user)
 
@@ -2525,9 +2697,74 @@ def remove_job_part(
 ):
     jp = db.get(m.JobPart, jp_id)
     if jp and jp.job_id == job_id:
+        if getattr(jp, "status", "reserved") == "reserved" and getattr(jp, "warehouse_id", None):
+            stock_row = db.scalar(
+                select(m.InventoryStock).where(
+                    m.InventoryStock.warehouse_id == jp.warehouse_id,
+                    m.InventoryStock.part_id == jp.part_id,
+                )
+            )
+            if stock_row:
+                stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
+                stock_row.updated_at = utcnow()
+                record_inventory_tx(
+                    db,
+                    "unreserve",
+                    jp.part_id,
+                    jp.warehouse_id,
+                    jp.qty,
+                    user.name,
+                    job_id=job_id,
+                    reference=f"WO-{job_id}",
+                    notes="Reservation released",
+                )
         db.delete(jp)
         db.commit()
     return {"message": "Part removed."}
+
+
+@app.post("/api/jobs/{job_id}/parts/{jp_id}/return")
+def return_job_part(
+    job_id: int,
+    jp_id: int,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("job.work")),
+):
+    """Return reserved or issued spare parts back to warehouse store (SCR-031)."""
+    jp = db.get(m.JobPart, jp_id)
+    if not jp or jp.job_id != job_id:
+        raise HTTPException(404, "Work order part allocation not found.")
+    if getattr(jp, "status", "reserved") == "returned":
+        raise HTTPException(409, "Parts already returned to warehouse.")
+
+    wh_main = ensure_inventory_warehouses(db)
+    wh_id = getattr(jp, "warehouse_id", None) or wh_main.id
+    stock_row = get_or_create_stock_row(db, wh_id, jp.part_id)
+    prev_status = getattr(jp, "status", "reserved") or "reserved"
+    if prev_status == "reserved":
+        stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
+        tx_type = "unreserve"
+    else:
+        stock_row.on_hand = int(stock_row.on_hand or 0) + jp.qty
+        tx_type = "return"
+    stock_row.updated_at = utcnow()
+    jp.status = "returned"
+    if jp.part:
+        sync_part_total_stock(db, jp.part)
+    record_inventory_tx(
+        db,
+        tx_type,
+        jp.part_id,
+        wh_id,
+        jp.qty,
+        user.name,
+        job_id=job_id,
+        reference=f"WO-{job_id}",
+        notes="Returned unused material to store",
+    )
+    db.commit()
+    job = db.get(m.Job, job_id)
+    return job_dict(db, job, user)
 
 
 @app.post("/api/jobs/{job_id}/photos")
@@ -2554,18 +2791,256 @@ def upload_job_photo(
     return job_dict(db, job, user)
 
 
-# ---------------------------------------------------------------- SPARE PARTS & BILL OF MATERIALS (BOM)
+# ---------------------------------------------------------------- MULTI-WAREHOUSE INVENTORY & SPARE PARTS (SCR-029 to SCR-033)
+@app.get("/api/warehouses")
+def list_warehouses(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    ensure_inventory_warehouses(db)
+    db.commit()
+    whs = db.scalars(select(m.Warehouse).order_by(m.Warehouse.code)).all()
+    stocks = db.scalars(select(m.InventoryStock).options(joinedload(m.InventoryStock.part))).all()
+    out = []
+    for w in whs:
+        wh_stocks = [s for s in stocks if s.warehouse_id == w.id]
+        out.append({
+            "id": w.id,
+            "code": w.code,
+            "name": w.name,
+            "site_id": w.site_id,
+            "location_area": w.location_area,
+            "manager_name": w.manager_name,
+            "active": w.active,
+            "sku_count": sum(1 for s in wh_stocks if s.on_hand > 0),
+            "total_units": sum(int(s.on_hand or 0) for s in wh_stocks),
+            "total_reserved": sum(int(s.reserved_qty or 0) for s in wh_stocks),
+            "inventory_value": round(sum((s.on_hand or 0) * (s.part.unit_cost if s.part else 0.0) for s in wh_stocks), 2),
+        })
+    return out
+
+
+class WarehouseIn(BaseModel):
+    code: str
+    name: str
+    site_id: int | None = None
+    location_area: str = "Main Plant Store"
+    manager_name: str = ""
+    active: bool = True
+
+
+@app.post("/api/warehouses", status_code=201)
+def create_warehouse(body: WarehouseIn, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
+    code = body.code.strip().upper()
+    if not code or not body.name.strip():
+        raise HTTPException(422, "Warehouse code and name are required.")
+    if db.scalar(select(m.Warehouse).where(m.Warehouse.code == code)):
+        raise HTTPException(409, f"Warehouse code '{code}' already exists.")
+    wh = m.Warehouse(
+        code=code,
+        name=body.name.strip(),
+        site_id=body.site_id,
+        location_area=body.location_area.strip() or "Main Plant",
+        manager_name=body.manager_name.strip(),
+        active=body.active,
+    )
+    db.add(wh)
+    db.flush()
+    audit(db, user, "create_warehouse", "warehouse", wh.id, f"Registered warehouse {wh.code}: {wh.name}")
+    db.commit()
+    db.refresh(wh)
+    return {"id": wh.id, "code": wh.code, "name": wh.name, "location_area": wh.location_area, "manager_name": wh.manager_name, "active": wh.active}
+
+
+@app.get("/api/inventory/stock")
+def list_inventory_stock(
+    warehouse_id: int | None = None,
+    part_id: int | None = None,
+    low_only: bool = False,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    ensure_inventory_warehouses(db)
+    db.commit()
+    stmt = (
+        select(m.InventoryStock)
+        .options(joinedload(m.InventoryStock.warehouse), joinedload(m.InventoryStock.part))
+        .order_by(m.InventoryStock.warehouse_id, m.InventoryStock.part_id)
+    )
+    if warehouse_id:
+        stmt = stmt.where(m.InventoryStock.warehouse_id == warehouse_id)
+    if part_id:
+        stmt = stmt.where(m.InventoryStock.part_id == part_id)
+
+    rows = db.scalars(stmt).all()
+    out = []
+    for s in rows:
+        if not s.part or not s.warehouse:
+            continue
+        avail = max(0, int(s.on_hand or 0) - int(s.reserved_qty or 0))
+        is_low = s.part.stock <= s.part.min_level
+        if low_only and not is_low:
+            continue
+        out.append({
+            "id": s.id,
+            "warehouse_id": s.warehouse_id,
+            "warehouse_code": s.warehouse.code,
+            "warehouse_name": s.warehouse.name,
+            "part_id": s.part_id,
+            "sku": s.part.sku,
+            "part_name": s.part.name,
+            "category": getattr(s.part, "category", "General") or "General",
+            "unit": s.part.unit,
+            "on_hand": int(s.on_hand or 0),
+            "reserved_qty": int(s.reserved_qty or 0),
+            "available_qty": avail,
+            "min_level": s.part.min_level,
+            "unit_cost": s.part.unit_cost,
+            "bin_code": s.bin_code,
+            "low": is_low,
+        })
+    return out
+
+
+@app.get("/api/inventory/transactions")
+def list_inventory_transactions(
+    warehouse_id: int | None = None,
+    part_id: int | None = None,
+    tx_type: str = "",
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    stmt = (
+        select(m.InventoryTransaction)
+        .options(
+            joinedload(m.InventoryTransaction.part),
+            joinedload(m.InventoryTransaction.warehouse),
+            joinedload(m.InventoryTransaction.to_warehouse),
+        )
+        .order_by(m.InventoryTransaction.created_at.desc(), m.InventoryTransaction.id.desc())
+        .limit(min(limit, 500))
+    )
+    if warehouse_id:
+        stmt = stmt.where(
+            or_(
+                m.InventoryTransaction.warehouse_id == warehouse_id,
+                m.InventoryTransaction.to_warehouse_id == warehouse_id,
+            )
+        )
+    if part_id:
+        stmt = stmt.where(m.InventoryTransaction.part_id == part_id)
+    if tx_type and tx_type != "all":
+        stmt = stmt.where(m.InventoryTransaction.tx_type == tx_type)
+
+    txs = db.scalars(stmt).all()
+    return [
+        {
+            "id": t.id,
+            "tx_type": t.tx_type,
+            "part_id": t.part_id,
+            "part_sku": t.part.sku if t.part else "",
+            "part_name": t.part.name if t.part else "Part",
+            "warehouse_id": t.warehouse_id,
+            "warehouse_name": t.warehouse.name if t.warehouse else "",
+            "to_warehouse_id": t.to_warehouse_id,
+            "to_warehouse_name": t.to_warehouse.name if t.to_warehouse else None,
+            "qty": t.qty,
+            "job_id": t.job_id,
+            "reference": t.reference,
+            "notes": t.notes,
+            "performed_by": t.performed_by,
+            "created_at": t.created_at.isoformat() if t.created_at else None,
+        }
+        for t in txs
+    ]
+
+
+class StockTransferIn(BaseModel):
+    part_id: int
+    from_warehouse_id: int
+    to_warehouse_id: int
+    qty: int
+    bin_code: str = "A-1"
+    notes: str = ""
+
+
+@app.post("/api/inventory/transfer")
+def transfer_inventory_stock(
+    body: StockTransferIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("part.manage")),
+):
+    """Inter-warehouse spare parts stock transfer (SCR-031)."""
+    if body.from_warehouse_id == body.to_warehouse_id:
+        raise HTTPException(422, "Source and destination warehouses must be different.")
+    if body.qty <= 0:
+        raise HTTPException(422, "Transfer quantity must be positive.")
+
+    part = db.get(m.SparePart, body.part_id)
+    src_wh = db.get(m.Warehouse, body.from_warehouse_id)
+    dst_wh = db.get(m.Warehouse, body.to_warehouse_id)
+    if not part or not src_wh or not dst_wh:
+        raise HTTPException(404, "Part or warehouse not found.")
+
+    src_stock = get_or_create_stock_row(db, src_wh.id, part.id, part.location_bin or "A-1")
+    avail = max(0, int(src_stock.on_hand or 0) - int(src_stock.reserved_qty or 0))
+    if body.qty > avail:
+        raise HTTPException(409, f"Only {avail} available to transfer from {src_wh.name}.")
+
+    dst_stock = get_or_create_stock_row(db, dst_wh.id, part.id, body.bin_code or part.location_bin or "A-1")
+    src_stock.on_hand -= body.qty
+    src_stock.updated_at = utcnow()
+    dst_stock.on_hand += body.qty
+    dst_stock.updated_at = utcnow()
+    if body.bin_code:
+        dst_stock.bin_code = body.bin_code.strip()
+
+    sync_part_total_stock(db, part)
+    record_inventory_tx(
+        db,
+        "transfer",
+        part.id,
+        src_wh.id,
+        body.qty,
+        user.name,
+        to_warehouse_id=dst_wh.id,
+        reference=f"{src_wh.code} -> {dst_wh.code}",
+        notes=body.notes.strip() or f"Transferred {body.qty} {part.unit}",
+    )
+    audit(db, user, "stock_transfer", "spare_part", part.id, f"Transferred {body.qty} {part.unit} of {part.sku} from {src_wh.code} to {dst_wh.code}")
+    db.commit()
+    return {
+        "message": f"Transferred {body.qty} {part.unit} from {src_wh.name} to {dst_wh.name}.",
+        "part_id": part.id,
+        "from_on_hand": src_stock.on_hand,
+        "to_on_hand": dst_stock.on_hand,
+        "total_stock": part.stock,
+    }
+
+
 @app.get("/api/spare_parts")
 @app.get("/api/parts")
 def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    ensure_inventory_warehouses(db)
+    db.commit()
     parts = db.scalars(select(m.SparePart).order_by(m.SparePart.name)).all()
-    return [
-        {
+    all_stocks = db.scalars(select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse))).all()
+    by_part: dict[int, list[m.InventoryStock]] = {}
+    for s in all_stocks:
+        by_part.setdefault(s.part_id, []).append(s)
+
+    out = []
+    for p in parts:
+        rows = by_part.get(p.id, [])
+        reserved = sum(max(0, int(r.reserved_qty or 0)) for r in rows)
+        available = max(0, int(p.stock or 0) - reserved)
+        out.append({
             "id": p.id,
             "sku": p.sku,
             "name": p.name,
+            "category": getattr(p, "category", "General") or "General",
             "unit": p.unit,
             "stock": p.stock,
+            "reserved": reserved,
+            "available": available,
             "min_level": p.min_level,
             "max_level": p.max_level,
             "vendor": p.vendor,
@@ -2573,25 +3048,45 @@ def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(curre
             "location_bin": p.location_bin,
             "low": p.stock <= p.min_level,
             "order_qty": max(0, p.max_level - p.stock),
-        }
-        for p in parts
-    ]
+            "warehouses": [
+                {
+                    "warehouse_id": r.warehouse_id,
+                    "warehouse_code": r.warehouse.code if r.warehouse else "",
+                    "warehouse_name": r.warehouse.name if r.warehouse else "",
+                    "on_hand": int(r.on_hand or 0),
+                    "reserved": int(r.reserved_qty or 0),
+                    "available": max(0, int(r.on_hand or 0) - int(r.reserved_qty or 0)),
+                    "bin_code": r.bin_code,
+                }
+                for r in rows
+            ],
+        })
+    return out
 
 
 @app.post("/api/parts", status_code=201)
 def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
+    wh_main = ensure_inventory_warehouses(db)
+    init_stock = int(body.get("stock", 0))
+    wh_id = int(body["warehouse_id"]) if body.get("warehouse_id") else wh_main.id
+    bin_loc = body.get("location_bin", "Warehouse A-1")
     p = m.SparePart(
         sku=body["sku"].strip(),
         name=body["name"].strip(),
+        category=body.get("category", "General"),
         unit=body.get("unit", "pcs"),
-        stock=int(body.get("stock", 0)),
+        stock=init_stock,
         min_level=int(body.get("min_level", 0)),
         max_level=int(body.get("max_level", 0)),
         vendor=body.get("vendor", ""),
         unit_cost=float(body.get("unit_cost", 0)),
-        location_bin=body.get("location_bin", "Warehouse A-1"),
+        location_bin=bin_loc,
     )
     db.add(p)
+    db.flush()
+    db.add(m.InventoryStock(warehouse_id=wh_id, part_id=p.id, on_hand=init_stock, reserved_qty=0, bin_code=bin_loc))
+    if init_stock > 0:
+        record_inventory_tx(db, "stock_in", p.id, wh_id, init_stock, user.name, reference="INITIAL", notes="Opening spare part balance")
     db.commit()
     db.refresh(p)
     return p
@@ -2603,8 +3098,25 @@ def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), u
     if not part:
         raise HTTPException(404, "Part not found.")
     qty = int(body.get("qty", 0))
-    part.stock += qty
-    audit(db, user, "stock_in", "spare_part", part.id, f"Received {qty} {part.unit} for {part.name}. Stock now {part.stock}")
+    wh_main = ensure_inventory_warehouses(db)
+    wh_id = int(body["warehouse_id"]) if body.get("warehouse_id") else wh_main.id
+    stock_row = get_or_create_stock_row(db, wh_id, part.id, part.location_bin or "A-1")
+    if stock_row.on_hand + qty < stock_row.reserved_qty:
+        raise HTTPException(409, f"Cannot reduce stock below reserved quantity ({stock_row.reserved_qty}).")
+    stock_row.on_hand += qty
+    stock_row.updated_at = utcnow()
+    sync_part_total_stock(db, part)
+    record_inventory_tx(
+        db,
+        "stock_in" if qty >= 0 else "adjustment",
+        part.id,
+        wh_id,
+        abs(qty),
+        user.name,
+        reference="MANUAL",
+        notes=body.get("notes", f"Manual stock adjustment ({qty:+d})"),
+    )
+    audit(db, user, "stock_in", "spare_part", part.id, f"Adjusted {qty:+d} {part.unit} for {part.name}. Stock now {part.stock}")
     db.commit()
     return {"id": part.id, "name": part.name, "stock": part.stock}
 
@@ -2718,7 +3230,21 @@ def procurement_action(
             raise HTTPException(403, "Permission denied")
         pr.status = "received"
         pr.received_at = utcnow()
-        pr.part.stock += pr.qty  # Automatically replenish stock
+        wh_main = ensure_inventory_warehouses(db)
+        stock_row = get_or_create_stock_row(db, wh_main.id, pr.part.id, pr.part.location_bin or "A-1")
+        stock_row.on_hand += pr.qty
+        stock_row.updated_at = utcnow()
+        sync_part_total_stock(db, pr.part)
+        record_inventory_tx(
+            db,
+            "stock_in",
+            pr.part.id,
+            wh_main.id,
+            pr.qty,
+            user.name,
+            reference=pr.pr_number,
+            notes=f"Received via {pr.pr_number}",
+        )
         audit(db, user, "receive_pr", "purchase_request", pr.id, f"Received {pr.qty} {pr.part.unit} of {pr.part.name}")
     elif action == "reject":
         if not (has_all or "procurement.approve" in user_perms or "procurement.manage" in user_perms):

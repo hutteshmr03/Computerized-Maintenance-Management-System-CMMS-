@@ -148,12 +148,20 @@ export default function JobDetail() {
       'Work details saved.'
     )
 
-  const addPart = (partId, qty) =>
-    run(() => api.post(`/api/jobs/${job.id}/parts`, { part_id: Number(partId), qty: Number(qty) }), 'Part added.').then(() =>
-      setPick({ part_id: '', qty: 1 })
-    )
+  const addPart = (partId, qty, warehouseId) =>
+    run(
+      () =>
+        api.post(`/api/jobs/${job.id}/parts`, {
+          part_id: Number(partId),
+          qty: Number(qty),
+          warehouse_id: warehouseId ? Number(warehouseId) : undefined,
+        }),
+      'Part reserved for work order.'
+    ).then(() => setPick({ part_id: '', qty: 1, warehouse_id: '' }))
 
-  const removePart = (jp) => run(() => api.del(`/api/jobs/${job.id}/parts/${jp.id}`), 'Part removed.')
+  const removePart = (jp) => run(() => api.del(`/api/jobs/${job.id}/parts/${jp.id}`), 'Reservation released & part removed.')
+
+  const returnPart = (jp) => run(() => api.post(`/api/jobs/${job.id}/parts/${jp.id}/return`, {}), 'Unused part returned to warehouse.')
 
   const uploadPhoto = async (e) => {
     const file = e.target.files[0]
@@ -610,13 +618,13 @@ export default function JobDetail() {
             )}
 
             {job.parts.length === 0 ? (
-              <p className="muted">No spare parts issued to this work order.</p>
+              <p className="muted">No spare parts reserved or issued to this work order.</p>
             ) : (
               <div className="table-wrap">
                 <table style={{ width: '100%', fontSize: '0.9rem' }}>
                   <thead>
                     <tr>
-                      <th>Part</th>
+                      <th>Part &amp; Store</th>
                       <th style={{ textAlign: 'right' }}>Qty</th>
                       <th style={{ textAlign: 'right' }}>Cost</th>
                       <th />
@@ -625,10 +633,27 @@ export default function JobDetail() {
                   <tbody>
                     {job.parts.map((p) => (
                       <tr key={p.id}>
-                        <td>{p.name}</td>
+                        <td>
+                          <strong>{p.name}</strong>
+                          <div className="small muted" style={{ fontSize: '11px' }}>
+                            {p.warehouse_name || 'Central Store'} &bull;{' '}
+                            <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{p.status || 'reserved'}</span>
+                          </div>
+                        </td>
                         <td style={{ textAlign: 'right' }}>{p.qty}</td>
                         <td style={{ textAlign: 'right' }}>{money(p.qty * p.unit_cost)}</td>
-                        <td style={{ textAlign: 'right' }}>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          {working && p.status !== 'returned' && (
+                            <button
+                              type="button"
+                              className="small"
+                              onClick={() => returnPart(p)}
+                              style={{ padding: '2px 6px', marginRight: '4px' }}
+                              title="Return unused material to store"
+                            >
+                              ↩
+                            </button>
+                          )}
                           {working && (
                             <button
                               type="button"
@@ -649,23 +674,45 @@ export default function JobDetail() {
 
             {working && (
               <div style={{ marginTop: '1rem', borderTop: '1px solid var(--line)', paddingTop: '10px' }}>
-                <label>Add Spare Part from Inventory</label>
+                <label>Reserve / Issue Spare Part from Warehouse</label>
                 <select
                   value={pick.part_id}
-                  onChange={(e) => setPick({ ...pick, part_id: e.target.value })}
+                  onChange={(e) => {
+                    const pid = e.target.value
+                    const match = parts.data?.find((x) => String(x.id) === pid)
+                    const bestWh = match?.warehouses?.slice().sort((a, b) => b.available - a.available)[0]
+                    setPick({ ...pick, part_id: pid, warehouse_id: bestWh ? String(bestWh.warehouse_id) : '' })
+                  }}
                   style={{ width: '100%', marginBottom: '6px' }}
                 >
                   <option value="">Select inventory part...</option>
-                  {parts.data?.map((p) => (
-                    <option key={p.id} value={p.id} disabled={p.stock === 0}>
-                      {p.name} ({p.stock} in {p.location_bin})
-                    </option>
-                  ))}
+                  {parts.data?.map((p) => {
+                    const avail = p.available ?? p.stock
+                    return (
+                      <option key={p.id} value={p.id} disabled={avail === 0}>
+                        {p.name} ({avail} avail / {p.stock} on-hand)
+                      </option>
+                    )
+                  })}
                 </select>
 
-                {chosen && chosen.stock <= chosen.min_level && (
+                {chosen?.warehouses && chosen.warehouses.length > 0 && (
+                  <select
+                    value={pick.warehouse_id || ''}
+                    onChange={(e) => setPick({ ...pick, warehouse_id: e.target.value })}
+                    style={{ width: '100%', marginBottom: '6px' }}
+                  >
+                    {chosen.warehouses.map((w) => (
+                      <option key={w.warehouse_id} value={w.warehouse_id}>
+                        {w.warehouse_code} — {w.warehouse_name} ({w.available} avail, bin {w.bin_code})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {chosen && (chosen.available ?? chosen.stock) <= chosen.min_level && (
                   <div className="small text-bad" style={{ marginBottom: '6px' }}>
-                    ⚠️ Low stock: only {chosen.stock} units remaining.
+                    ⚠️ Low stock: only {chosen.available ?? chosen.stock} available ({chosen.reserved || 0} reserved).
                   </div>
                 )}
 
@@ -680,9 +727,9 @@ export default function JobDetail() {
                   <button
                     type="button"
                     disabled={!pick.part_id}
-                    onClick={() => addPart(pick.part_id, pick.qty)}
+                    onClick={() => addPart(pick.part_id, pick.qty, pick.warehouse_id)}
                   >
-                    Issue Part
+                    Reserve &amp; Allocate
                   </button>
                 </div>
               </div>

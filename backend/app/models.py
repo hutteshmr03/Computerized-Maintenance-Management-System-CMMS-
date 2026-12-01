@@ -270,11 +270,25 @@ class Transfer(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class Warehouse(Base):
+    """Multi-warehouse master for spare parts storerooms across plant sites (SCR-032)."""
+    __tablename__ = "warehouses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(30), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
+    location_area: Mapped[str] = mapped_column(String(120), default="Main Plant Store")
+    manager_name: Mapped[str] = mapped_column(String(100), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class SparePart(Base):
     __tablename__ = "spare_parts"
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(120))
+    category: Mapped[str] = mapped_column(String(60), default="General")
     unit: Mapped[str] = mapped_column(String(20), default="pcs")
     stock: Mapped[int] = mapped_column(Integer, default=0)
     min_level: Mapped[int] = mapped_column(Integer, default=0)
@@ -282,6 +296,39 @@ class SparePart(Base):
     vendor: Mapped[str] = mapped_column(String(120), default="")
     unit_cost: Mapped[float] = mapped_column(Float, default=0.0)
     location_bin: Mapped[str] = mapped_column(String(40), default="Warehouse A-1")
+
+
+class InventoryStock(Base):
+    """Per-warehouse stock balance & Work Order reservation tracking (SCR-030)."""
+    __tablename__ = "inventory_stock"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"))
+    warehouse: Mapped[Warehouse] = relationship()
+    part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
+    part: Mapped[SparePart] = relationship()
+    on_hand: Mapped[int] = mapped_column(Integer, default=0)
+    reserved_qty: Mapped[int] = mapped_column(Integer, default=0)
+    bin_code: Mapped[str] = mapped_column(String(40), default="A-1")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class InventoryTransaction(Base):
+    """Immutable inventory movement ledger: stock_in, reserve, unreserve, issue, return, transfer (SCR-031)."""
+    __tablename__ = "inventory_transactions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tx_type: Mapped[str] = mapped_column(String(30))
+    part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
+    part: Mapped[SparePart] = relationship()
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"))
+    warehouse: Mapped[Warehouse] = relationship(foreign_keys=[warehouse_id])
+    to_warehouse_id: Mapped[int | None] = mapped_column(ForeignKey("warehouses.id"), nullable=True)
+    to_warehouse: Mapped[Warehouse | None] = relationship(foreign_keys=[to_warehouse_id])
+    qty: Mapped[int] = mapped_column(Integer)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True)
+    reference: Mapped[str] = mapped_column(String(120), default="")
+    notes: Mapped[str] = mapped_column(String(240), default="")
+    performed_by: Mapped[str] = mapped_column(String(100), default="System")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class BOMItem(Base):
@@ -425,8 +472,11 @@ class JobPart(Base):
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
     part: Mapped[SparePart] = relationship()
+    warehouse_id: Mapped[int | None] = mapped_column(ForeignKey("warehouses.id"), nullable=True)
+    warehouse: Mapped[Warehouse | None] = relationship()
     qty: Mapped[int] = mapped_column(Integer)
     unit_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(20), default="reserved")  # reserved | issued | returned
 
 
 class JobPhoto(Base):

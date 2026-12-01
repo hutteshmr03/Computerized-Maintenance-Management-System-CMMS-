@@ -176,12 +176,31 @@ def seed(db: Session):
         db.add(fc)
     db.flush()
 
-    # 5. Seed Spare Parts
+    # 5. Seed Warehouses & Spare Parts (SCR-029 to SCR-032)
+    wh_main = m.Warehouse(
+        code="WH-MAIN",
+        name="Central Maintenance Store",
+        location_area="Plant A",
+        manager_name="Meena Store",
+        active=True,
+    )
+    wh_b = m.Warehouse(
+        code="WH-PLANT-B",
+        name="Plant B Tool & Electrical Crib",
+        location_area="Plant B",
+        manager_name="Meena Store",
+        active=True,
+    )
+    db.add_all([wh_main, wh_b])
+    db.flush()
+
     parts = {}
     for sku, name, unit, stock, mn, mx, vendor, cost, bin_loc in PARTS:
+        cat = "Electrical" if ("Fuse" in name or "Sensor" in name or "Switch" in name) else ("Consumable" if ("Oil" in name or "Filter" in name) else "Mechanical")
         p = m.SparePart(
             sku=sku,
             name=name,
+            category=cat,
             unit=unit,
             stock=stock,
             min_level=mn,
@@ -191,6 +210,8 @@ def seed(db: Session):
             location_bin=bin_loc,
         )
         db.add(p)
+        db.flush()
+        db.add(m.InventoryStock(warehouse_id=wh_main.id, part_id=p.id, on_hand=stock, reserved_qty=0, bin_code=bin_loc))
         parts[sku] = p
     db.flush()
 

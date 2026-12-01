@@ -99,6 +99,15 @@ def run_schema_self_heal():
             ("escalation_count", "INTEGER DEFAULT 0"),
         ])
 
+        add_missing_columns("spare_parts", [
+            ("category", "VARCHAR(60) DEFAULT 'General'"),
+        ])
+
+        add_missing_columns("job_parts", [
+            ("warehouse_id", "INTEGER"),
+            ("status", "VARCHAR(20) DEFAULT 'reserved'"),
+        ])
+
         conn.commit()
 
 
