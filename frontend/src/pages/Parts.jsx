@@ -16,10 +16,50 @@ const TX_META = {
 
 function StockBar({ p }) {
   const top = Math.max(p.max_level, p.stock, 1)
+  const fillPct = Math.min(100, Math.round((p.stock / top) * 100))
+  const minPct = Math.min(100, Math.round((p.min_level / top) * 100))
+  const isNearMin = !p.low && p.min_level > 0 && p.stock <= p.min_level * 1.35
+  const barColor = p.low ? '#dc2626' : isNearMin ? '#d97706' : '#059669'
+
   return (
-    <div className={`bar ${p.low ? 'low' : ''}`} title={`Minimum ${p.min_level}, maximum ${p.max_level}`}>
-      <span style={{ width: `${Math.min(100, (p.stock / top) * 100)}%` }} />
-      <i style={{ left: `${(p.min_level / top) * 100}%` }} />
+    <div title={`Stock: ${p.stock} ${p.unit} | Min: ${p.min_level} | Max: ${p.max_level}`} style={{ minWidth: '105px' }}>
+      <div
+        style={{
+          position: 'relative',
+          height: '9px',
+          width: '100%',
+          background: '#e2e8f0',
+          borderRadius: '999px',
+          overflow: 'visible',
+        }}
+      >
+        <div
+          style={{
+            width: `${fillPct}%`,
+            height: '100%',
+            background: barColor,
+            borderRadius: '999px',
+            transition: 'width 0.2s ease',
+          }}
+        />
+        {p.min_level > 0 && (
+          <div
+            style={{
+              position: 'absolute',
+              left: `${minPct}%`,
+              top: '-2px',
+              bottom: '-2px',
+              width: '2px',
+              background: '#0f172a',
+              borderRadius: '1px',
+            }}
+          />
+        )}
+      </div>
+      <div className="small muted" style={{ fontSize: '10.5px', marginTop: '3px', display: 'flex', justifyContent: 'space-between' }}>
+        <span style={{ color: barColor, fontWeight: 600 }}>{p.low ? 'Low' : isNearMin ? 'Near Min' : 'OK'}</span>
+        <span>{fillPct}%</span>
+      </div>
     </div>
   )
 }
