@@ -574,6 +574,24 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "preventive_action": getattr(job, "preventive_action", "") or "",
         "production_confirmed_by": getattr(job, "production_confirmed_by", "") or "",
         "production_confirmed_at": job.production_confirmed_at.isoformat() if getattr(job, "production_confirmed_at", None) else None,
+        "assignments": [
+            {
+                "id": a.id,
+                "user_id": a.user_id,
+                "user_name": a.user.name if a.user else user_name(db, a.user_id),
+                "role_in_job": a.role_in_job,
+                "shift_id": a.shift_id,
+                "assigned_by": a.assigned_by,
+                "assigned_at": a.assigned_at.isoformat() if a.assigned_at else None,
+                "notes": a.notes,
+            }
+            for a in db.scalars(
+                select(m.WorkOrderAssignment)
+                .options(joinedload(m.WorkOrderAssignment.user))
+                .where(m.WorkOrderAssignment.job_id == job.id)
+                .order_by(m.WorkOrderAssignment.id.asc())
+            ).all()
+        ],
         "actions": job_actions(job, user),
     }
 
@@ -2494,11 +2512,376 @@ def assign_job_direct(
     if assignee_id:
         assignee = db.get(m.User, assignee_id)
         assignee_name = assignee.name if assignee else "user"
+        if job.assigned_to:
+            existing_lead = db.scalar(
+                select(m.WorkOrderAssignment).where(
+                    m.WorkOrderAssignment.job_id == job.id,
+                    m.WorkOrderAssignment.user_id == job.assigned_to,
+                )
+            )
+            if not existing_lead:
+                prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == job.assigned_to))
+                db.add(m.WorkOrderAssignment(
+                    job_id=job.id,
+                    user_id=job.assigned_to,
+                    shift_id=prof.shift_id if prof else None,
+                    role_in_job="lead",
+                    assigned_by=user.name,
+                ))
         notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}")
         audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}")
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
+
+
+# ---------------------------------------------------------------- WORKFORCE, SHIFTS & SKILL ALLOCATION (SCR-034 to SCR-036)
+def ensure_workforce_seeded(db: Session):
+    """Guarantee default plant shifts and technician skill profiles exist for technical staff."""
+    created = False
+    first_shift = db.scalar(select(m.Shift).order_by(m.Shift.id.asc()))
+    if not first_shift:
+        shifts_seed = [
+            ("SHIFT-A", "Shift A — Morning (06:00–14:00)", "06:00", "14:00", "Anita Manager"),
+            ("SHIFT-B", "Shift B — Afternoon (14:00–22:00)", "14:00", "22:00", "Kiran Engineer"),
+            ("SHIFT-C", "Shift C — Night (22:00–06:00)", "22:00", "06:00", "Anita Manager"),
+            ("SHIFT-GEN", "General Shift (09:00–18:00)", "09:00", "18:00", "Anita Manager"),
+        ]
+        for scode, sname, stime, etime, sup in shifts_seed:
+            db.add(m.Shift(code=scode, name=sname, start_time=stime, end_time=etime, supervisor_name=sup, active=True))
+        db.flush()
+        first_shift = db.scalar(select(m.Shift).order_by(m.Shift.id.asc()))
+        created = True
+
+    existing_uids = set(db.scalars(select(m.TechnicianProfile.user_id)).all())
+    tech_users = db.scalars(
+        select(m.User).where(m.User.role.in_(("technician", "maintenance_engineer")))
+    ).all()
+    for idx, u in enumerate(tech_users, start=1):
+        if u.id not in existing_uids:
+            is_eng = u.role == "maintenance_engineer"
+            db.add(
+                m.TechnicianProfile(
+                    user_id=u.id,
+                    employee_code=f"{'ENG' if is_eng else 'TECH'}-{idx:03d}",
+                    primary_trade="Electrical & PLC" if is_eng else "Mechanical",
+                    skills=["Electrical", "PLC/CNC", "Instrumentation"] if is_eng else ["Mechanical", "Hydraulics", "Pneumatics"],
+                    certifications=["High Voltage 415V", "LOTO Level 3"] if is_eng else ["LOTO Level 2"],
+                    shift_id=first_shift.id if first_shift else None,
+                    availability="available",
+                    hourly_rate=750.0 if is_eng else 450.0,
+                    phone=u.phone or "",
+                )
+            )
+            created = True
+    if created:
+        db.flush()
+
+
+@app.get("/api/shifts")
+def list_shifts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    ensure_workforce_seeded(db)
+    db.commit()
+    shifts = db.scalars(select(m.Shift).order_by(m.Shift.code)).all()
+    profiles = db.scalars(select(m.TechnicianProfile)).all()
+    return [
+        {
+            "id": s.id,
+            "code": s.code,
+            "name": s.name,
+            "start_time": s.start_time,
+            "end_time": s.end_time,
+            "site_id": s.site_id,
+            "supervisor_name": s.supervisor_name,
+            "active": s.active,
+            "technician_count": sum(1 for p in profiles if p.shift_id == s.id),
+        }
+        for s in shifts
+    ]
+
+
+class ShiftIn(BaseModel):
+    code: str
+    name: str
+    start_time: str = "06:00"
+    end_time: str = "14:00"
+    site_id: int | None = None
+    supervisor_name: str = ""
+    active: bool = True
+
+
+@app.post("/api/shifts", status_code=201)
+def create_shift(body: ShiftIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer"):
+        raise HTTPException(403, "Not authorized to manage plant shifts.")
+    code = body.code.strip().upper()
+    if not code or not body.name.strip():
+        raise HTTPException(422, "Shift code and name are required.")
+    if db.scalar(select(m.Shift).where(m.Shift.code == code)):
+        raise HTTPException(409, f"Shift code '{code}' already exists.")
+    sh = m.Shift(
+        code=code,
+        name=body.name.strip(),
+        start_time=body.start_time.strip(),
+        end_time=body.end_time.strip(),
+        site_id=body.site_id,
+        supervisor_name=body.supervisor_name.strip(),
+        active=body.active,
+    )
+    db.add(sh)
+    db.flush()
+    audit(db, user, "create_shift", "shift", sh.id, f"Created shift {sh.code}: {sh.name}")
+    db.commit()
+    db.refresh(sh)
+    return {
+        "id": sh.id,
+        "code": sh.code,
+        "name": sh.name,
+        "start_time": sh.start_time,
+        "end_time": sh.end_time,
+        "supervisor_name": sh.supervisor_name,
+        "active": sh.active,
+        "technician_count": 0,
+    }
+
+
+@app.get("/api/technicians")
+def list_technicians(
+    skill: str = "",
+    shift_id: int | None = None,
+    availability: str = "",
+    job_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-034: List technicians with skills, certifications, shift, open WO load & optional job skill match."""
+    ensure_workforce_seeded(db)
+    db.commit()
+
+    profiles = db.scalars(
+        select(m.TechnicianProfile)
+        .options(joinedload(m.TechnicianProfile.user), joinedload(m.TechnicianProfile.shift))
+        .order_by(m.TechnicianProfile.employee_code, m.TechnicianProfile.id)
+    ).all()
+
+    open_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(OPEN_STATES))).all()
+    closed_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(("completed", "closed")))).all()
+    target_job = db.get(m.Job, job_id) if job_id else None
+    job_text = f"{target_job.title} {target_job.description} {target_job.asset.category if target_job.asset else ''}".lower() if target_job else ""
+
+    out = []
+    for p in profiles:
+        if not p.user:
+            continue
+        if shift_id and p.shift_id != shift_id:
+            continue
+        if availability and availability != "all" and p.availability != availability:
+            continue
+        skills_list = list(p.skills or [])
+        if skill and not any(skill.lower() in s.lower() for s in skills_list + [p.primary_trade]):
+            continue
+
+        open_count = sum(1 for j in open_jobs if j.assigned_to == p.user_id)
+        done_count = sum(1 for j in closed_jobs if j.assigned_to == p.user_id)
+
+        match_score = 0
+        if target_job:
+            for s in skills_list + [p.primary_trade]:
+                if s and s.lower() in job_text:
+                    match_score += 2
+            if p.availability == "available":
+                match_score += 2
+            match_score = max(0, match_score - open_count)
+
+        out.append({
+            "id": p.id,
+            "user_id": p.user_id,
+            "name": p.user.name,
+            "email": p.user.email,
+            "role": p.user.role,
+            "employee_code": p.employee_code,
+            "primary_trade": p.primary_trade,
+            "skills": skills_list,
+            "certifications": list(p.certifications or []),
+            "shift_id": p.shift_id,
+            "shift_code": p.shift.code if p.shift else None,
+            "shift_name": p.shift.name if p.shift else "Unassigned",
+            "availability": p.availability,
+            "hourly_rate": p.hourly_rate,
+            "phone": p.phone or p.user.phone or "",
+            "open_wo_count": open_count,
+            "completed_wo_count": done_count,
+            "match_score": match_score,
+        })
+
+    if target_job:
+        out.sort(key=lambda x: (-x["match_score"], x["open_wo_count"]))
+    return out
+
+
+class TechnicianProfileUpdateIn(BaseModel):
+    employee_code: str | None = None
+    primary_trade: str | None = None
+    skills: list[str] | None = None
+    certifications: list[str] | None = None
+    shift_id: int | None = None
+    availability: str | None = None
+    hourly_rate: float | None = None
+    phone: str | None = None
+
+
+@app.put("/api/technicians/{user_id}")
+def update_technician_profile(
+    user_id: int,
+    body: TechnicianProfileUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    is_manager = user.role in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer")
+    is_self = user.id == user_id
+    if not is_manager and not is_self:
+        raise HTTPException(403, "Not authorized to edit technician profile.")
+    if not is_manager and is_self and any(
+        v is not None for v in (body.employee_code, body.primary_trade, body.skills, body.certifications, body.shift_id, body.hourly_rate)
+    ):
+        raise HTTPException(403, "Technicians may only update their own availability or phone.")
+
+    target_user = db.get(m.User, user_id)
+    if not target_user:
+        raise HTTPException(404, "User not found.")
+
+    prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == user_id))
+    if not prof:
+        prof = m.TechnicianProfile(user_id=user_id, employee_code=f"TECH-{user_id:03d}")
+        db.add(prof)
+        db.flush()
+
+    if body.employee_code is not None:
+        prof.employee_code = body.employee_code.strip()
+    if body.primary_trade is not None:
+        prof.primary_trade = body.primary_trade.strip()
+    if body.skills is not None:
+        prof.skills = [s.strip() for s in body.skills if s.strip()]
+    if body.certifications is not None:
+        prof.certifications = [c.strip() for c in body.certifications if c.strip()]
+    if body.shift_id is not None:
+        prof.shift_id = body.shift_id or None
+    if body.availability is not None:
+        if body.availability not in ("available", "busy", "off_shift", "on_leave"):
+            raise HTTPException(422, "Invalid availability state.")
+        prof.availability = body.availability
+    if body.hourly_rate is not None:
+        prof.hourly_rate = float(body.hourly_rate)
+    if body.phone is not None:
+        prof.phone = body.phone.strip()
+    prof.updated_at = utcnow()
+
+    audit(db, user, "update_technician_profile", "technician_profile", prof.id, f"Updated workforce profile for {target_user.name}")
+    db.commit()
+    return {"message": "Technician profile updated.", "user_id": user_id, "availability": prof.availability, "shift_id": prof.shift_id}
+
+
+class AssignmentIn(BaseModel):
+    user_id: int
+    role_in_job: str = "lead"  # lead | helper | inspector
+    shift_id: int | None = None
+    notes: str = ""
+
+
+@app.get("/api/jobs/{job_id}/assignments")
+def list_job_assignments(job_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    rows = db.scalars(
+        select(m.WorkOrderAssignment)
+        .options(joinedload(m.WorkOrderAssignment.user))
+        .where(m.WorkOrderAssignment.job_id == job_id)
+        .order_by(m.WorkOrderAssignment.id.asc())
+    ).all()
+    return [
+        {
+            "id": a.id,
+            "job_id": a.job_id,
+            "user_id": a.user_id,
+            "user_name": a.user.name if a.user else user_name(db, a.user_id),
+            "role_in_job": a.role_in_job,
+            "shift_id": a.shift_id,
+            "assigned_by": a.assigned_by,
+            "assigned_at": a.assigned_at.isoformat() if a.assigned_at else None,
+            "notes": a.notes,
+        }
+        for a in rows
+    ]
+
+
+@app.post("/api/jobs/{job_id}/assignments", status_code=201)
+def assign_technician_to_job(
+    job_id: int,
+    body: AssignmentIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
+        raise HTTPException(403, "Not authorized to assign technicians.")
+    job = db.get(m.Job, job_id)
+    if not job:
+        raise HTTPException(404, "Work order not found.")
+    tech_user = db.get(m.User, body.user_id)
+    if not tech_user:
+        raise HTTPException(404, "Technician user not found.")
+
+    prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == body.user_id))
+    shift_id = body.shift_id or (prof.shift_id if prof else None)
+
+    existing = db.scalar(
+        select(m.WorkOrderAssignment).where(
+            m.WorkOrderAssignment.job_id == job_id,
+            m.WorkOrderAssignment.user_id == body.user_id,
+        )
+    )
+    if existing:
+        existing.role_in_job = body.role_in_job
+        existing.shift_id = shift_id
+        existing.notes = body.notes.strip()
+        existing.assigned_by = user.name
+        existing.assigned_at = utcnow()
+    else:
+        db.add(
+            m.WorkOrderAssignment(
+                job_id=job_id,
+                user_id=body.user_id,
+                shift_id=shift_id,
+                role_in_job=body.role_in_job,
+                assigned_by=user.name,
+                notes=body.notes.strip(),
+            )
+        )
+
+    if body.role_in_job == "lead" or not job.assigned_to:
+        job.assigned_to = body.user_id
+    if job.status in ("created", "planned"):
+        job.status = "approved"
+
+    notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}")
+    audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}")
+    db.commit()
+    db.refresh(job)
+    return job_dict(db, job, user)
+
+
+@app.delete("/api/jobs/{job_id}/assignments/{assign_id}")
+def remove_job_assignment(
+    job_id: int,
+    assign_id: int,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
+        raise HTTPException(403, "Not authorized to modify assignments.")
+    row = db.get(m.WorkOrderAssignment, assign_id)
+    if row and row.job_id == job_id:
+        db.delete(row)
+        db.commit()
+    return {"message": "Assignment removed."}
 
 
 # ---------------------------------------------------------------- WORK DETAILS & PARTS

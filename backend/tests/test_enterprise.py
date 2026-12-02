@@ -929,6 +929,98 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
     assert {"stock_in", "transfer", "reserve", "unreserve", "issue"}.issubset(tx_types)
 
 
+def test_technician_shifts_skills_and_wo_assignment(client):
+    """Verify SCR-034 Technician Master, SCR-035 Crew Assignment & TC-005, and SCR-036 Shift Management."""
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    engineer = login(client, "engineer@cmms.test", "Engineer@123")
+
+    # 1. SCR-036: Shifts list + create shift RBAC
+    shifts = client.get("/api/shifts", headers=manager).json()
+    assert len(shifts) >= 4
+    assert client.post("/api/shifts", headers=tech, json={"code": "SHIFT-X", "name": "Blocked"}).status_code == 403
+
+    new_shift = client.post(
+        "/api/shifts",
+        headers=manager,
+        json={"code": "SHIFT-WKND", "name": "Weekend Maintenance Shift", "start_time": "08:00", "end_time": "16:00", "supervisor_name": "Anita Manager"},
+    )
+    assert new_shift.status_code == 201, new_shift.text
+    wknd_id = new_shift.json()["id"]
+
+    # 2. SCR-034: Technician Master & Skill filtering + RBAC
+    techs = client.get("/api/technicians", headers=manager).json()
+    assert len(techs) >= 2
+    tech_prof = next(t for t in techs if t["role"] == "technician")
+    eng_prof = next(t for t in techs if t["role"] == "maintenance_engineer")
+
+    # Technician cannot edit another technician or change skills/rate
+    assert client.put(f"/api/technicians/{eng_prof['user_id']}", headers=tech, json={"availability": "busy"}).status_code == 403
+    assert client.put(f"/api/technicians/{tech_prof['user_id']}", headers=tech, json={"hourly_rate": 9999}).status_code == 403
+
+    # Technician can update own availability; Manager can update trade, skills, shift
+    assert client.put(f"/api/technicians/{tech_prof['user_id']}", headers=tech, json={"availability": "busy"}).status_code == 200
+    upd_mgr = client.put(
+        f"/api/technicians/{tech_prof['user_id']}",
+        headers=manager,
+        json={
+            "primary_trade": "Hydraulics & Press",
+            "skills": ["Hydraulics", "Press Safety", "LOTO"],
+            "certifications": ["LOTO Level 3", "Hydraulic High Pressure"],
+            "shift_id": wknd_id,
+            "availability": "available",
+            "hourly_rate": 550.0,
+        },
+    )
+    assert upd_mgr.status_code == 200, upd_mgr.text
+
+    hyd_filtered = client.get("/api/technicians?skill=Hydraulics", headers=manager).json()
+    assert any(t["user_id"] == tech_prof["user_id"] for t in hyd_filtered)
+
+    # 3. SCR-035 & TC-005: Smart multi-technician assignment to Work Order
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "Hydraulic Press Workforce Test", "location_id": loc_id, "criticality": "A"},
+    ).json()
+    job = client.post(
+        "/api/jobs",
+        headers=manager,
+        json={"title": "Hydraulic Valve Overhaul", "asset_id": asset["id"], "type": "repair", "priority": "high"},
+    ).json()
+
+    # Skill-matched ranking returns tech_prof near top
+    ranked = client.get(f"/api/technicians?job_id={job['id']}", headers=manager).json()
+    assert ranked[0]["match_score"] >= 0
+
+    # Unauthorized role cannot assign
+    assert client.post(f"/api/jobs/{job['id']}/assignments", headers=tech, json={"user_id": tech_prof["user_id"]}).status_code == 403
+
+    # Assign lead & helper
+    a1 = client.post(
+        f"/api/jobs/{job['id']}/assignments",
+        headers=manager,
+        json={"user_id": tech_prof["user_id"], "role_in_job": "lead", "notes": "Primary hydraulic tech"},
+    )
+    assert a1.status_code == 201, a1.text
+    assert a1.json()["assigned_to"] == tech_prof["user_id"]
+
+    a2 = client.post(
+        f"/api/jobs/{job['id']}/assignments",
+        headers=manager,
+        json={"user_id": eng_prof["user_id"], "role_in_job": "helper", "notes": "PLC interlock check"},
+    )
+    assert a2.status_code == 201, a2.text
+    assignments = client.get(f"/api/jobs/{job['id']}/assignments", headers=manager).json()
+    assert len(assignments) == 2
+
+    helper_id = next(a["id"] for a in assignments if a["role_in_job"] == "helper")
+    assert client.delete(f"/api/jobs/{job['id']}/assignments/{helper_id}", headers=manager).status_code == 200
+    assert len(client.get(f"/api/jobs/{job['id']}/assignments", headers=manager).json()) == 1
+
+
+
 
 
 

@@ -41,6 +41,7 @@ export default function JobDetail() {
   const failureCodes = useLoad(() => api.get('/api/failure-codes'), [], 'static:failureCodes')
   const bomItems = useLoad(() => (job?.asset?.id ? api.get(`/api/assets/${job.asset.id}/bom`) : Promise.resolve([])), [job?.asset?.id], `asset_bom:${job?.asset?.id}`)
   const usersList = useLoad(() => api.get('/api/users'), [], 'static:users')
+  const techProfiles = useLoad(() => api.get(`/api/technicians?job_id=${id}`).catch(() => []), [id], `techs:${id}`)
 
   const [err, setErr] = useState('')
   const [rejecting, setRejecting] = useState(false)
@@ -880,11 +881,17 @@ export default function JobDetail() {
                 <option value="">-- Select Technician / Engineer --</option>
                 {usersList.data
                   ?.filter((u) => ['technician', 'maintenance_engineer', 'maintenance_manager', 'admin'].includes(u.role))
-                  .map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.name} ({u.role.replace(/_/g, ' ')})
-                    </option>
-                  ))}
+                  .map((u) => {
+                    const prof = techProfiles.data?.find((t) => t.user_id === u.id)
+                    const extra = prof
+                      ? ` — ${prof.primary_trade} • ${prof.shift_code || 'General'} • ${prof.availability} • ${prof.open_wo_count} open`
+                      : ` (${u.role.replace(/_/g, ' ')})`
+                    return (
+                      <option key={u.id} value={u.id}>
+                        {u.name}{extra}
+                      </option>
+                    )
+                  })}
               </select>
             </div>
 

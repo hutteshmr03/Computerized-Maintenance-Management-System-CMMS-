@@ -171,6 +171,13 @@ export default function Home() {
             📅 PM Plans
           </Link>
           <Link
+            to="/workforce"
+            className="bt"
+            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
+          >
+            👷 Workforce &amp; Shifts
+          </Link>
+          <Link
             to="/scan"
             className="bt"
             style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}

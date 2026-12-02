@@ -133,6 +133,56 @@ def seed(db: Session):
         users[email] = u
     db.flush()
 
+    # 1b. Seed Default Shifts & Technician Profiles (SCR-034, SCR-036)
+    shifts_seed = [
+        ("SHIFT-A", "Shift A — Morning (06:00–14:00)", "06:00", "14:00", "Anita Manager"),
+        ("SHIFT-B", "Shift B — Afternoon (14:00–22:00)", "14:00", "22:00", "Kiran Engineer"),
+        ("SHIFT-C", "Shift C — Night (22:00–06:00)", "22:00", "06:00", "Anita Manager"),
+        ("SHIFT-GEN", "General Shift (09:00–18:00)", "09:00", "18:00", "Anita Manager"),
+    ]
+    shifts_map = {}
+    for scode, sname, stime, etime, sup in shifts_seed:
+        sh = m.Shift(
+            code=scode,
+            name=sname,
+            start_time=stime,
+            end_time=etime,
+            site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id,
+            supervisor_name=sup,
+            active=True,
+        )
+        db.add(sh)
+        db.flush()
+        shifts_map[scode] = sh
+
+    tech_user = users.get("tech@cmms.test")
+    eng_user = users.get("engineer@cmms.test")
+    if tech_user:
+        db.add(m.TechnicianProfile(
+            user_id=tech_user.id,
+            employee_code="TECH-001",
+            primary_trade="Mechanical",
+            skills=["Mechanical", "Hydraulics", "Pneumatics", "Bearings"],
+            certifications=["LOTO Level 2", "Forklift & Rigging"],
+            shift_id=shifts_map["SHIFT-A"].id,
+            availability="available",
+            hourly_rate=450.0,
+            phone=tech_user.phone or "",
+        ))
+    if eng_user:
+        db.add(m.TechnicianProfile(
+            user_id=eng_user.id,
+            employee_code="ENG-001",
+            primary_trade="Electrical & PLC",
+            skills=["Electrical", "PLC/CNC", "Instrumentation", "Vibration Analysis"],
+            certifications=["High Voltage 415V", "LOTO Level 3"],
+            shift_id=shifts_map["SHIFT-GEN"].id,
+            availability="available",
+            hourly_rate=750.0,
+            phone=eng_user.phone or "",
+        ))
+    db.flush()
+
     # Seed Default Security Settings
     if not db.query(m.SecuritySettings).first():
         db.add(m.SecuritySettings(

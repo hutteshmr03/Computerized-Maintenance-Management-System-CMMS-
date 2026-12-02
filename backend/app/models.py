@@ -466,6 +466,52 @@ class WorkOrderLOTO(Base):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class WorkOrderAssignment(Base):
+    """Multi-technician & shift assignment per Work Order (SCR-035)."""
+    __tablename__ = "work_order_assignments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    user: Mapped[User] = relationship(foreign_keys=[user_id])
+    shift_id: Mapped[int | None] = mapped_column(ForeignKey("shifts.id"), nullable=True)
+    role_in_job: Mapped[str] = mapped_column(String(30), default="lead")  # lead | helper | inspector
+    assigned_by: Mapped[str] = mapped_column(String(100), default="Manager")
+    assigned_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    notes: Mapped[str] = mapped_column(String(240), default="")
+
+
+class Shift(Base):
+    """Factory shift schedule definition (SCR-036)."""
+    __tablename__ = "shifts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(20), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    start_time: Mapped[str] = mapped_column(String(10))
+    end_time: Mapped[str] = mapped_column(String(10))
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
+    supervisor_name: Mapped[str] = mapped_column(String(100), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TechnicianProfile(Base):
+    """Technician skills, certifications, shift & availability master (SCR-034)."""
+    __tablename__ = "technician_profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    user: Mapped[User] = relationship()
+    employee_code: Mapped[str] = mapped_column(String(30), default="")
+    primary_trade: Mapped[str] = mapped_column(String(60), default="Multi-Skill")
+    skills: Mapped[list] = mapped_column(JSON, default=list)
+    certifications: Mapped[list] = mapped_column(JSON, default=list)
+    shift_id: Mapped[int | None] = mapped_column(ForeignKey("shifts.id"), nullable=True)
+    shift: Mapped[Shift | None] = relationship()
+    availability: Mapped[str] = mapped_column(String(20), default="available")  # available | busy | off_shift | on_leave
+    hourly_rate: Mapped[float] = mapped_column(Float, default=450.0)
+    phone: Mapped[str] = mapped_column(String(40), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class JobPart(Base):
     __tablename__ = "job_parts"
     id: Mapped[int] = mapped_column(primary_key=True)

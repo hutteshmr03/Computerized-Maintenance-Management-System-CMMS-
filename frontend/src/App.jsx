@@ -29,6 +29,7 @@ import Audit from './pages/Audit.jsx'
 import Scan from './pages/Scan.jsx'
 import Calibration from './pages/Calibration.jsx'
 import Security from './pages/Security.jsx'
+import Workforce from './pages/Workforce.jsx'
 
 const TAB_MAP = {
   home: { to: '/', label: '🏠 Home', end: true },
@@ -244,6 +245,7 @@ export default function App() {
         <Route path="scan" element={<Scan />} />
         <Route path="calibration" element={<Calibration />} />
         <Route path="security" element={<Security />} />
+        <Route path="workforce" element={<Workforce />} />
         <Route path="scan/:code" element={<Scan />} />
         <Route
           path="*"
