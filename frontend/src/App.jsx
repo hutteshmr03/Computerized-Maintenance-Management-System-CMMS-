@@ -31,20 +31,52 @@ import Calibration from './pages/Calibration.jsx'
 import Security from './pages/Security.jsx'
 import Workforce from './pages/Workforce.jsx'
 
-const TAB_MAP = {
-  home: { to: '/', label: '🏠 Home', end: true },
-  dashboard: { to: '/dashboard', label: 'Dashboard' },
-  assets: { to: '/assets', label: 'Assets' },
-  transfers: { to: '/transfers', label: 'Transfers' },
-  jobs: { to: '/jobs', label: 'Work Orders' },
-  parts: { to: '/parts', label: 'Spare Parts' },
-  procurement: { to: '/procurement', label: 'Procurement' },
-  reports: { to: '/reports', label: 'Reports & KPIs' },
-  audit: { to: '/audit', label: 'Audit Log' },
-  calibration: { to: '/calibration', label: 'Calibration' },
-  users: { to: '/users', label: 'Users & Roles' },
-  security: { to: '/security', label: 'Security' },
-}
+const SIDEBAR_GROUPS = [
+  {
+    title: 'Overview',
+    items: [
+      { to: '/', label: 'Home', icon: '🏠', end: true, always: true },
+      { to: '/dashboard', label: 'Dashboard', icon: '📊', menuKey: 'dashboard' },
+    ],
+  },
+  {
+    title: 'Maintenance Ops',
+    items: [
+      { to: '/requests', label: 'Operator Requests', icon: '⚡', menuKeys: ['jobs', 'assets'] },
+      { to: '/jobs', label: 'Work Orders', icon: '🔧', menuKey: 'jobs' },
+      { to: '/kanban', label: 'Kanban Board', icon: '📌', menuKey: 'jobs' },
+      { to: '/breakdowns', label: 'Breakdown & RCA', icon: '📉', menuKeys: ['jobs', 'reports'] },
+      { to: '/plans', label: 'PM Plans & Calendar', icon: '📅', menuKey: 'jobs' },
+      { to: '/workforce', label: 'Workforce & Shifts', icon: '👷', menuKeys: ['jobs', 'users'] },
+      { to: '/scan', label: 'Scan QR', icon: '📷', menuKeys: ['assets', 'jobs'] },
+    ],
+  },
+  {
+    title: 'Assets & Reliability',
+    items: [
+      { to: '/assets', label: 'Assets', icon: '🏭', menuKey: 'assets' },
+      { to: '/transfers', label: 'Plant Transfers', icon: '🔄', menuKey: 'transfers' },
+      { to: '/readings', label: 'Condition Sensors', icon: '📡', menuKey: 'assets' },
+      { to: '/calibration', label: 'Calibration', icon: '🔬', menuKey: 'calibration' },
+    ],
+  },
+  {
+    title: 'Inventory & Buying',
+    items: [
+      { to: '/parts', label: 'Spare Parts & Stores', icon: '📦', menuKey: 'parts' },
+      { to: '/procurement', label: 'Procurement', icon: '🛒', menuKey: 'procurement' },
+    ],
+  },
+  {
+    title: 'Governance & Admin',
+    items: [
+      { to: '/reports', label: 'Reports & KPIs', icon: '📈', menuKey: 'reports' },
+      { to: '/audit', label: 'Audit Log', icon: '📋', menuKey: 'audit' },
+      { to: '/users', label: 'Users, Roles & Sites', icon: '👥', menuKey: 'users' },
+      { to: '/security', label: 'Security', icon: '🔒', menuKey: 'security' },
+    ],
+  },
+]
 
 const ROLE_LABELS = {
   admin: 'Admin',
@@ -141,6 +173,8 @@ function Bell() {
 function Shell() {
   const { user, ready, logout } = useAuth()
   const loc = useLocation()
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cmms_sidebar_collapsed') === '1')
+  const [mobileOpen, setMobileOpen] = useState(false)
 
   // Keep-alive heartbeat: pings backend /api/health every 3 minutes to prevent Render free instance sleep
   useEffect(() => {
@@ -157,13 +191,37 @@ function Shell() {
     }
   }, [])
 
+  // Close mobile drawer on route change
+  useEffect(() => {
+    setMobileOpen(false)
+  }, [loc.pathname])
+
   if (!ready) return <div className="page"><Loading /></div>
   if (!user) return <Navigate to="/login" state={{ from: loc.pathname }} replace />
   if (user.must_reset_password) return <Navigate to="/reset-password" replace />
 
-  const allowedTabs = ['home', ...(user.menu || [])]
-    .map((k) => TAB_MAP[k])
-    .filter(Boolean)
+  const userMenus = new Set(user.menu || [])
+  const visibleGroups = SIDEBAR_GROUPS.map((g) => ({
+    ...g,
+    items: g.items.filter(
+      (item) =>
+        item.always ||
+        (item.menuKey && userMenus.has(item.menuKey)) ||
+        (item.menuKeys && item.menuKeys.some((k) => userMenus.has(k)))
+    ),
+  })).filter((g) => g.items.length > 0)
+
+  const handleToggleSidebar = () => {
+    if (window.innerWidth <= 900) {
+      setMobileOpen((v) => !v)
+    } else {
+      setCollapsed((v) => {
+        const next = !v
+        localStorage.setItem('cmms_sidebar_collapsed', next ? '1' : '0')
+        return next
+      })
+    }
+  }
 
   const roleDisplay = ROLE_LABELS[user.role] || user.role.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
 
@@ -171,12 +229,23 @@ function Shell() {
     <div className="cmms-layout">
       {/* TOP HEADER (fixed, full width) */}
       <header className="top-header">
-        <Link to="/" className="top-header-left" title="Sumant Cloud CMMS">
-          <div className="brand-text-wrap">
-            <span className="brand-title">Sumant Cloud CMMS</span>
-            <span className="brand-subtitle">Equipment Maintenance Management for Manufacturing</span>
-          </div>
-        </Link>
+        <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
+          <button
+            type="button"
+            className="sidebar-toggle-btn"
+            onClick={handleToggleSidebar}
+            aria-label="Toggle navigation sidebar"
+            title="Toggle navigation sidebar"
+          >
+            ☰
+          </button>
+          <Link to="/" className="top-header-left" title="Sumant Cloud CMMS">
+            <div className="brand-text-wrap">
+              <span className="brand-title">Sumant Cloud CMMS</span>
+              <span className="brand-subtitle">Equipment Maintenance Management for Manufacturing</span>
+            </div>
+          </Link>
+        </div>
 
         <div className="top-header-right">
           <div className="role-badge">
@@ -192,25 +261,39 @@ function Shell() {
         </div>
       </header>
 
-      {/* SUB-NAV (below header, full width, sticky) */}
-      <nav className="sub-nav" aria-label="Main navigation">
-        {allowedTabs.map((tab) => (
-          <NavLink
-            key={tab.to}
-            to={tab.to}
-            end={tab.end}
-            className={({ isActive }) => `nav-tab ${isActive ? 'on active' : ''}`}
-          >
-            {tab.label}
-          </NavLink>
-        ))}
-      </nav>
+      <div className="cmms-body">
+        <div className={`sidebar-backdrop ${mobileOpen ? 'open' : ''}`} onClick={() => setMobileOpen(false)} />
 
-      {/* MAIN CONTENT AREA */}
-      <main className="main-content">
-        <OfflineBanner />
-        <Outlet />
-      </main>
+        {/* INDUSTRIAL LEFT SIDEBAR */}
+        <aside
+          className={`cmms-sidebar ${collapsed ? 'collapsed' : ''} ${mobileOpen ? 'mobile-open' : ''}`}
+          aria-label="Main navigation"
+        >
+          {visibleGroups.map((group) => (
+            <div key={group.title} className="sidebar-group">
+              <div className="sidebar-group-title">{group.title}</div>
+              {group.items.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  title={collapsed ? item.label : undefined}
+                  className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
+                >
+                  <span className="sidebar-icon" aria-hidden="true">{item.icon}</span>
+                  <span className="sidebar-label">{item.label}</span>
+                </NavLink>
+              ))}
+            </div>
+          ))}
+        </aside>
+
+        {/* MAIN CONTENT AREA */}
+        <main className="main-content">
+          <OfflineBanner />
+          <Outlet />
+        </main>
+      </div>
     </div>
   )
 }
