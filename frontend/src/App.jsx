@@ -31,49 +31,207 @@ import Calibration from './pages/Calibration.jsx'
 import Security from './pages/Security.jsx'
 import Workforce from './pages/Workforce.jsx'
 
+function NavIcon({ name }) {
+  const props = {
+    width: 17,
+    height: 17,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.85,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  }
+  switch (name) {
+    case 'home':
+      return (
+        <svg {...props}>
+          <path d="M3 10.5 12 3l9 7.5" />
+          <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" />
+        </svg>
+      )
+    case 'dashboard':
+      return (
+        <svg {...props}>
+          <rect x="3" y="3" width="7" height="9" rx="1.5" />
+          <rect x="14" y="3" width="7" height="5" rx="1.5" />
+          <rect x="14" y="12" width="7" height="9" rx="1.5" />
+          <rect x="3" y="16" width="7" height="5" rx="1.5" />
+        </svg>
+      )
+    case 'requests':
+      return (
+        <svg {...props}>
+          <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" />
+        </svg>
+      )
+    case 'jobs':
+      return (
+        <svg {...props}>
+          <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+        </svg>
+      )
+    case 'kanban':
+      return (
+        <svg {...props}>
+          <rect x="3" y="4" width="5" height="16" rx="1" />
+          <rect x="10" y="4" width="5" height="11" rx="1" />
+          <rect x="17" y="4" width="4" height="14" rx="1" />
+        </svg>
+      )
+    case 'breakdowns':
+      return (
+        <svg {...props}>
+          <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+        </svg>
+      )
+    case 'plans':
+      return (
+        <svg {...props}>
+          <rect x="3" y="4" width="18" height="18" rx="2" />
+          <path d="M16 2v4M8 2v4M3 10h18" />
+          <path d="M9 16l2 2 4-4" />
+        </svg>
+      )
+    case 'workforce':
+      return (
+        <svg {...props}>
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </svg>
+      )
+    case 'scan':
+      return (
+        <svg {...props}>
+          <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
+          <path d="M7 12h10" />
+        </svg>
+      )
+    case 'assets':
+      return (
+        <svg {...props}>
+          <rect x="4" y="4" width="16" height="16" rx="2" />
+          <rect x="9" y="9" width="6" height="6" />
+          <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+        </svg>
+      )
+    case 'transfers':
+      return (
+        <svg {...props}>
+          <path d="M17 3l4 4-4 4" />
+          <path d="M3 7h18" />
+          <path d="M7 21l-4-4 4-4" />
+          <path d="M21 17H3" />
+        </svg>
+      )
+    case 'readings':
+      return (
+        <svg {...props}>
+          <path d="M12 14l4-4" />
+          <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+        </svg>
+      )
+    case 'calibration':
+      return (
+        <svg {...props}>
+          <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
+        </svg>
+      )
+    case 'parts':
+      return (
+        <svg {...props}>
+          <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+          <path d="M3.3 7l8.7 5 8.7-5M12 22V12" />
+        </svg>
+      )
+    case 'procurement':
+      return (
+        <svg {...props}>
+          <circle cx="8" cy="21" r="1" />
+          <circle cx="19" cy="21" r="1" />
+          <path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12" />
+        </svg>
+      )
+    case 'reports':
+      return (
+        <svg {...props}>
+          <path d="M3 3v18h18" />
+          <path d="M18 17V9M13 17V5M8 17v-3" />
+        </svg>
+      )
+    case 'audit':
+      return (
+        <svg {...props}>
+          <rect x="8" y="2" width="8" height="4" rx="1" />
+          <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+          <path d="M9 14l2 2 4-4" />
+        </svg>
+      )
+    case 'users':
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="8" r="4" />
+          <path d="M4 21a8 8 0 0 1 16 0" />
+        </svg>
+      )
+    case 'security':
+      return (
+        <svg {...props}>
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          <path d="M9 12l2 2 4-4" />
+        </svg>
+      )
+    default:
+      return null
+  }
+}
+
 const SIDEBAR_GROUPS = [
   {
     title: 'Overview',
     items: [
-      { to: '/', label: 'Home', icon: '🏠', end: true, always: true },
-      { to: '/dashboard', label: 'Dashboard', icon: '📊', menuKey: 'dashboard' },
+      { to: '/', label: 'Home', icon: 'home', end: true, always: true },
+      { to: '/dashboard', label: 'Dashboard', icon: 'dashboard', menuKey: 'dashboard' },
     ],
   },
   {
     title: 'Maintenance Ops',
     items: [
-      { to: '/requests', label: 'Operator Requests', icon: '⚡', menuKeys: ['jobs', 'assets'] },
-      { to: '/jobs', label: 'Work Orders', icon: '🔧', menuKey: 'jobs' },
-      { to: '/kanban', label: 'Kanban Board', icon: '📌', menuKey: 'jobs' },
-      { to: '/breakdowns', label: 'Breakdown & RCA', icon: '📉', menuKeys: ['jobs', 'reports'] },
-      { to: '/plans', label: 'PM Plans & Calendar', icon: '📅', menuKey: 'jobs' },
-      { to: '/workforce', label: 'Workforce & Shifts', icon: '👷', menuKeys: ['jobs', 'users'] },
-      { to: '/scan', label: 'Scan QR', icon: '📷', menuKeys: ['assets', 'jobs'] },
+      { to: '/requests', label: 'Operator Requests', icon: 'requests', menuKeys: ['jobs', 'assets'] },
+      { to: '/jobs', label: 'Work Orders', icon: 'jobs', menuKey: 'jobs' },
+      { to: '/kanban', label: 'Kanban Board', icon: 'kanban', menuKey: 'jobs' },
+      { to: '/breakdowns', label: 'Breakdown & RCA', icon: 'breakdowns', menuKeys: ['jobs', 'reports'] },
+      { to: '/plans', label: 'PM Plans & Calendar', icon: 'plans', menuKey: 'jobs' },
+      { to: '/workforce', label: 'Workforce & Shifts', icon: 'workforce', menuKeys: ['jobs', 'users'] },
+      { to: '/scan', label: 'Scan QR', icon: 'scan', menuKeys: ['assets', 'jobs'] },
     ],
   },
   {
     title: 'Assets & Reliability',
     items: [
-      { to: '/assets', label: 'Assets', icon: '🏭', menuKey: 'assets' },
-      { to: '/transfers', label: 'Plant Transfers', icon: '🔄', menuKey: 'transfers' },
-      { to: '/readings', label: 'Condition Sensors', icon: '📡', menuKey: 'assets' },
-      { to: '/calibration', label: 'Calibration', icon: '🔬', menuKey: 'calibration' },
+      { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets' },
+      { to: '/transfers', label: 'Plant Transfers', icon: 'transfers', menuKey: 'transfers' },
+      { to: '/readings', label: 'Condition Sensors', icon: 'readings', menuKey: 'assets' },
+      { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
     ],
   },
   {
     title: 'Inventory & Buying',
     items: [
-      { to: '/parts', label: 'Spare Parts & Stores', icon: '📦', menuKey: 'parts' },
-      { to: '/procurement', label: 'Procurement', icon: '🛒', menuKey: 'procurement' },
+      { to: '/parts', label: 'Spare Parts & Stores', icon: 'parts', menuKey: 'parts' },
+      { to: '/procurement', label: 'Procurement', icon: 'procurement', menuKey: 'procurement' },
     ],
   },
   {
     title: 'Governance & Admin',
     items: [
-      { to: '/reports', label: 'Reports & KPIs', icon: '📈', menuKey: 'reports' },
-      { to: '/audit', label: 'Audit Log', icon: '📋', menuKey: 'audit' },
-      { to: '/users', label: 'Users, Roles & Sites', icon: '👥', menuKey: 'users' },
-      { to: '/security', label: 'Security', icon: '🔒', menuKey: 'security' },
+      { to: '/reports', label: 'Reports & KPIs', icon: 'reports', menuKey: 'reports' },
+      { to: '/audit', label: 'Audit Log', icon: 'audit', menuKey: 'audit' },
+      { to: '/users', label: 'Users, Roles & Sites', icon: 'users', menuKey: 'users' },
+      { to: '/security', label: 'Security', icon: 'security', menuKey: 'security' },
     ],
   },
 ]
@@ -280,7 +438,7 @@ function Shell() {
                   title={collapsed ? item.label : undefined}
                   className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
                 >
-                  <span className="sidebar-icon" aria-hidden="true">{item.icon}</span>
+                  <span className="sidebar-icon" aria-hidden="true"><NavIcon name={item.icon} /></span>
                   <span className="sidebar-label">{item.label}</span>
                 </NavLink>
               ))}

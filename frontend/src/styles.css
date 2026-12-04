@@ -496,10 +496,11 @@ nav button.on {
 }
 
 .sidebar-icon {
-  font-size: 15px;
-  line-height: 1;
-  width: 20px;
-  text-align: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 
