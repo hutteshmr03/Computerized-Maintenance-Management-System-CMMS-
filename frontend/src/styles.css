@@ -435,10 +435,9 @@ nav button.on {
 }
 
 .cmms-sidebar.collapsed {
-  width: 0;
-  padding: 0;
-  border-right: none;
-  overflow: hidden;
+  width: 64px;
+  padding: 12px 8px;
+  align-items: center;
 }
 
 .sidebar-group {

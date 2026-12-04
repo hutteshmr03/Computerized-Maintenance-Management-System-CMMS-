@@ -280,6 +280,7 @@ function Shell() {
                   title={collapsed ? item.label : undefined}
                   className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
                 >
+                  <span className="sidebar-icon" aria-hidden="true">{item.icon}</span>
                   <span className="sidebar-label">{item.label}</span>
                 </NavLink>
               ))}
