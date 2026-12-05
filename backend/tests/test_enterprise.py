@@ -1020,6 +1020,92 @@ def test_technician_shifts_skills_and_wo_assignment(client):
     assert len(client.get(f"/api/jobs/{job['id']}/assignments", headers=manager).json()) == 1
 
 
+def test_utilities_iot_sensors_and_alert_workflow(client):
+    """Verify SCR-043 to SCR-047 Utility Register, Meters, IoT Sensor Master, Gateway Ingestion, and Alert Workflow."""
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    # 1. Create a fresh utility chiller asset
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    chiller = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "Process Chiller Plant-B IoT", "location_id": loc_id, "criticality": "A", "utility_type": "chiller"},
+    ).json()
+
+    ov = client.get("/api/utilities/overview", headers=manager)
+    assert ov.status_code == 200, ov.text
+    assert any(u["id"] == chiller["id"] for u in ov.json()["utilities"])
+
+    # 2. SCR-044: Utility meter logging & delta calculation
+    m1 = client.post(
+        "/api/utilities/meters",
+        headers=tech,
+        json={"asset_id": chiller["id"], "meter_name": "Chiller Energy kWh", "reading_value": 1000.0, "unit": "kWh"},
+    )
+    assert m1.status_code == 201, m1.text
+    m2 = client.post(
+        "/api/utilities/meters",
+        headers=tech,
+        json={"asset_id": chiller["id"], "meter_name": "Chiller Energy kWh", "reading_value": 1145.5, "unit": "kWh"},
+    )
+    assert m2.status_code == 201, m2.text
+    assert m2.json()["delta_consumption"] == 145.5
+
+    # 3. SCR-045: Register IoT Sensor
+    sns_res = client.post(
+        "/api/iot/sensors",
+        headers=manager,
+        json={
+            "sensor_code": "SNS-CHIL-TEMP",
+            "name": "Chiller Coolant Supply Temp",
+            "asset_id": chiller["id"],
+            "metric": "temperature",
+            "unit": "°C",
+            "operator": ">=",
+            "warning_threshold": 9.5,
+            "critical_threshold": 12.0,
+            "gateway_id": "GW-CHILLER-01",
+        },
+    )
+    assert sns_res.status_code == 201, sns_res.text
+    sns_id = sns_res.json()["id"]
+
+    # 4. SCR-046: Ingest normal then critical reading -> auto-creates Alert + Emergency WO
+    ok_ing = client.post(
+        "/api/iot/ingest",
+        headers=tech,
+        json={"sensor_code": "SNS-CHIL-TEMP", "value": 6.5, "notes": "Normal chiller operation"},
+    )
+    assert ok_ing.status_code == 201
+    assert ok_ing.json()["status"] == "normal"
+    assert ok_ing.json()["alert_id"] is None
+
+    crit_ing = client.post(
+        "/api/iot/ingest",
+        headers=tech,
+        json={"sensor_code": "SNS-CHIL-TEMP", "value": 15.2, "notes": "Coolant pump trip spike"},
+    )
+    assert crit_ing.status_code == 201, crit_ing.text
+    cdata = crit_ing.json()
+    assert cdata["status"] == "critical"
+    assert cdata["alert_id"] is not None
+    assert cdata["auto_wo_id"] is not None
+
+    # 5. SCR-046 Dashboard time-series
+    dash = client.get(f"/api/iot/dashboard?sensor_id={sns_id}", headers=manager)
+    assert dash.status_code == 200
+    assert len(dash.json()["history"]) >= 2
+
+    # 6. SCR-047 Alert acknowledge & resolve + RBAC
+    alert_id = cdata["alert_id"]
+    assert client.post(f"/api/iot/alerts/{alert_id}/action/acknowledge", headers=auditor, json={}).status_code == 403
+    assert client.post(f"/api/iot/alerts/{alert_id}/action/acknowledge", headers=manager, json={}).json()["status"] == "acknowledged"
+    assert client.post(f"/api/iot/alerts/{alert_id}/action/resolve", headers=manager, json={}).json()["status"] == "resolved"
+
+
+
 
 
 

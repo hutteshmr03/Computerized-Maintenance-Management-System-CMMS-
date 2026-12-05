@@ -3735,6 +3735,580 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     }
 
 
+# ---------------------------------------------------------------- UTILITIES & IOT TELEMETRY (SCR-043 to SCR-047)
+def _eval_sensor_status(value: float, operator: str, warn_th: float | None, crit_th: float | None) -> tuple[str, float | None]:
+    op = (operator or ">=").strip()
+    if op == "<=":
+        if crit_th is not None and value <= crit_th:
+            return "critical", crit_th
+        if warn_th is not None and value <= warn_th:
+            return "warning", warn_th
+        return "normal", None
+    if crit_th is not None and value >= crit_th:
+        return "critical", crit_th
+    if warn_th is not None and value >= warn_th:
+        return "warning", warn_th
+    return "normal", None
+
+
+def ensure_iot_telemetry_seeded(db: Session):
+    """Ensure utility asset tags, default IoT sensors, and initial meter readings exist."""
+    created = False
+    assets = db.scalars(select(m.Asset).order_by(m.Asset.id.asc())).all()
+    for a in assets:
+        if not a.utility_type:
+            lname = (a.name or "").lower()
+            if "compressor" in lname:
+                a.utility_type = "compressor"
+                created = True
+            elif "generator" in lname:
+                a.utility_type = "generator"
+                created = True
+            elif "boiler" in lname:
+                a.utility_type = "boiler"
+                created = True
+            elif "chiller" in lname:
+                a.utility_type = "chiller"
+                created = True
+
+    if not db.scalar(select(m.IoTSensor.id)) and assets:
+        now = utcnow()
+        comp = next((a for a in assets if a.utility_type == "compressor"), assets[0])
+        gen = next((a for a in assets if a.utility_type == "generator"), assets[0])
+        seed_sensors = [
+            ("SNS-COMP-VIB", "Compressor Bearing Vibration", comp.id, "vibration", "mm/s", ">=", 4.5, 7.1, "GW-PLANT-A-01", 2.8),
+            ("SNS-COMP-TEMP", "Compressor Discharge Temp", comp.id, "temperature", "°C", ">=", 75.0, 90.0, "GW-PLANT-A-01", 62.5),
+            ("SNS-GEN-OIL", "Generator Lube Oil Pressure", gen.id, "oil_pressure", "bar", "<=", 2.5, 1.5, "GW-POWER-01", 3.8),
+        ]
+        for code, name, aid, metric, unit, op, wth, cth, gw, val in seed_sensors:
+            db.add(
+                m.IoTSensor(
+                    sensor_code=code,
+                    name=name,
+                    asset_id=aid,
+                    metric=metric,
+                    unit=unit,
+                    operator=op,
+                    warning_threshold=wth,
+                    critical_threshold=cth,
+                    gateway_id=gw,
+                    last_value=val,
+                    last_status="normal",
+                    last_seen_at=now,
+                    active=True,
+                )
+            )
+            db.add(
+                m.ConditionReading(
+                    asset_id=aid,
+                    metric=metric,
+                    value=val,
+                    unit=unit,
+                    threshold_warning=wth,
+                    threshold_critical=cth,
+                    status="normal",
+                    recorded_by=gw,
+                    recorded_at=now,
+                    notes=f"Initial gateway baseline ({code})",
+                )
+            )
+        created = True
+
+    if not db.scalar(select(m.UtilityMeterReading.id)) and assets:
+        util_assets = [a for a in assets if a.utility_type] or assets[:1]
+        for a in util_assets[:2]:
+            db.add(
+                m.UtilityMeterReading(
+                    asset_id=a.id,
+                    utility_type=a.utility_type or "compressor",
+                    meter_name="Main kWh Energy Meter",
+                    reading_value=14250.0,
+                    delta_consumption=185.0,
+                    unit="kWh",
+                    recorded_by="Shift Operator",
+                    notes="Initial shift meter baseline",
+                )
+            )
+        created = True
+
+    if created:
+        db.flush()
+
+
+@app.get("/api/utilities/overview")
+def get_utilities_overview(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """SCR-043 & SCR-044: Utility Asset Register & Monitoring overview."""
+    ensure_iot_telemetry_seeded(db)
+    db.commit()
+
+    util_assets = db.scalars(
+        select(m.Asset)
+        .options(joinedload(m.Asset.location))
+        .where(m.Asset.utility_type.is_not(None))
+        .order_by(m.Asset.code)
+    ).all()
+    sensors = db.scalars(select(m.IoTSensor)).all()
+    alerts = db.scalars(select(m.SensorAlert).where(m.SensorAlert.status == "active")).all()
+    meters = db.scalars(
+        select(m.UtilityMeterReading)
+        .options(joinedload(m.UtilityMeterReading.asset))
+        .order_by(m.UtilityMeterReading.recorded_at.desc(), m.UtilityMeterReading.id.desc())
+        .limit(30)
+    ).all()
+
+    utilities_out = []
+    for a in util_assets:
+        a_sensors = [s for s in sensors if s.asset_id == a.id]
+        a_alerts = [al for al in alerts if al.asset_id == a.id]
+        latest_m = next((mr for mr in meters if mr.asset_id == a.id), None)
+        utilities_out.append({
+            "id": a.id,
+            "code": a.code,
+            "name": a.name,
+            "utility_type": a.utility_type,
+            "status": a.status,
+            "criticality": a.criticality,
+            "location": a.location.name if a.location else "Plant",
+            "running_hours": float(a.running_hours or 0.0),
+            "sensor_count": len(a_sensors),
+            "active_alerts": len(a_alerts),
+            "latest_meter": {
+                "meter_name": latest_m.meter_name,
+                "reading_value": latest_m.reading_value,
+                "delta_consumption": latest_m.delta_consumption,
+                "unit": latest_m.unit,
+                "recorded_at": latest_m.recorded_at.isoformat(),
+            } if latest_m else None,
+        })
+
+    return {
+        "summary": {
+            "total_utilities": len(utilities_out),
+            "active_sensors": sum(1 for s in sensors if s.active),
+            "active_alerts": len(alerts),
+            "critical_alerts": sum(1 for al in alerts if al.severity == "critical"),
+        },
+        "utilities": utilities_out,
+        "meter_readings": [
+            {
+                "id": mr.id,
+                "asset_id": mr.asset_id,
+                "asset_code": mr.asset.code if mr.asset else "",
+                "asset_name": mr.asset.name if mr.asset else "Utility",
+                "utility_type": mr.utility_type,
+                "meter_name": mr.meter_name,
+                "reading_value": mr.reading_value,
+                "delta_consumption": mr.delta_consumption,
+                "unit": mr.unit,
+                "recorded_by": mr.recorded_by,
+                "recorded_at": mr.recorded_at.isoformat() if mr.recorded_at else None,
+                "notes": mr.notes,
+            }
+            for mr in meters
+        ],
+    }
+
+
+class UtilityMeterIn(BaseModel):
+    asset_id: int
+    meter_name: str = "Main kWh Energy Meter"
+    reading_value: float
+    unit: str = "kWh"
+    notes: str = ""
+
+
+@app.post("/api/utilities/meters", status_code=201)
+def log_utility_meter(
+    body: UtilityMeterIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("reading.log")),
+):
+    asset = db.get(m.Asset, body.asset_id)
+    if not asset:
+        raise HTTPException(404, "Utility asset not found.")
+    if body.reading_value < 0:
+        raise HTTPException(422, "Meter reading cannot be negative.")
+
+    prev = db.scalar(
+        select(m.UtilityMeterReading)
+        .where(
+            m.UtilityMeterReading.asset_id == asset.id,
+            m.UtilityMeterReading.meter_name == body.meter_name.strip(),
+        )
+        .order_by(m.UtilityMeterReading.id.desc())
+    )
+    delta = round(max(0.0, float(body.reading_value) - float(prev.reading_value)), 2) if prev else 0.0
+    mr = m.UtilityMeterReading(
+        asset_id=asset.id,
+        utility_type=asset.utility_type or "utility",
+        meter_name=body.meter_name.strip(),
+        reading_value=float(body.reading_value),
+        delta_consumption=delta,
+        unit=body.unit.strip() or "kWh",
+        recorded_by=user.name,
+        notes=body.notes.strip(),
+    )
+    db.add(mr)
+    db.flush()
+    audit(db, user, "utility_meter_log", "utility_meter", mr.id, f"Logged {mr.meter_name}={mr.reading_value} {mr.unit} (+{delta}) on {asset.code}")
+    db.commit()
+    return {
+        "id": mr.id,
+        "asset_id": mr.asset_id,
+        "meter_name": mr.meter_name,
+        "reading_value": mr.reading_value,
+        "delta_consumption": mr.delta_consumption,
+        "unit": mr.unit,
+    }
+
+
+@app.get("/api/iot/sensors")
+def list_iot_sensors(
+    asset_id: int | None = None,
+    status: str = "",
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    ensure_iot_telemetry_seeded(db)
+    db.commit()
+    stmt = select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)).order_by(m.IoTSensor.sensor_code)
+    if asset_id:
+        stmt = stmt.where(m.IoTSensor.asset_id == asset_id)
+    if status and status != "all":
+        stmt = stmt.where(m.IoTSensor.last_status == status)
+    return [
+        {
+            "id": s.id,
+            "sensor_code": s.sensor_code,
+            "name": s.name,
+            "asset_id": s.asset_id,
+            "asset_code": s.asset.code if s.asset else "",
+            "asset_name": s.asset.name if s.asset else "Equipment",
+            "metric": s.metric,
+            "unit": s.unit,
+            "operator": s.operator,
+            "warning_threshold": s.warning_threshold,
+            "critical_threshold": s.critical_threshold,
+            "gateway_id": s.gateway_id,
+            "polling_interval_sec": s.polling_interval_sec,
+            "last_value": s.last_value,
+            "last_status": s.last_status,
+            "last_seen_at": s.last_seen_at.isoformat() if s.last_seen_at else None,
+            "active": s.active,
+        }
+        for s in db.scalars(stmt).all()
+    ]
+
+
+class IoTSensorIn(BaseModel):
+    sensor_code: str
+    name: str
+    asset_id: int
+    metric: str
+    unit: str = ""
+    operator: str = ">="
+    warning_threshold: float | None = None
+    critical_threshold: float | None = None
+    gateway_id: str = "GW-PLANT-A-01"
+    polling_interval_sec: int = 60
+
+
+@app.post("/api/iot/sensors", status_code=201)
+def create_iot_sensor(
+    body: IoTSensorIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("reading.log")),
+):
+    code = body.sensor_code.strip().upper()
+    if not code or not body.name.strip():
+        raise HTTPException(422, "Sensor code and name are required.")
+    if db.scalar(select(m.IoTSensor).where(m.IoTSensor.sensor_code == code)):
+        raise HTTPException(409, f"Sensor '{code}' already exists.")
+    asset = db.get(m.Asset, body.asset_id)
+    if not asset:
+        raise HTTPException(404, "Target asset not found.")
+    sns = m.IoTSensor(
+        sensor_code=code,
+        name=body.name.strip(),
+        asset_id=asset.id,
+        metric=body.metric.strip(),
+        unit=body.unit.strip(),
+        operator=(body.operator or ">=").strip(),
+        warning_threshold=body.warning_threshold,
+        critical_threshold=body.critical_threshold,
+        gateway_id=body.gateway_id.strip() or "GW-PLANT-A-01",
+        polling_interval_sec=max(5, int(body.polling_interval_sec or 60)),
+    )
+    db.add(sns)
+    db.flush()
+    audit(db, user, "create_sensor", "iot_sensor", sns.id, f"Registered IoT sensor {sns.sensor_code} on {asset.code}")
+    db.commit()
+    db.refresh(sns)
+    return {"id": sns.id, "sensor_code": sns.sensor_code, "name": sns.name, "asset_id": sns.asset_id}
+
+
+class IoTSensorUpdateIn(BaseModel):
+    warning_threshold: float | None = None
+    critical_threshold: float | None = None
+    operator: str | None = None
+    gateway_id: str | None = None
+    active: bool | None = None
+
+
+@app.put("/api/iot/sensors/{sensor_id}")
+def update_iot_sensor(
+    sensor_id: int,
+    body: IoTSensorUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer"):
+        raise HTTPException(403, "Only Maintenance Managers or Engineers can modify sensor thresholds.")
+    sns = db.get(m.IoTSensor, sensor_id)
+    if not sns:
+        raise HTTPException(404, "Sensor not found.")
+    if body.warning_threshold is not None:
+        sns.warning_threshold = body.warning_threshold
+    if body.critical_threshold is not None:
+        sns.critical_threshold = body.critical_threshold
+    if body.operator is not None:
+        sns.operator = body.operator.strip()
+    if body.gateway_id is not None:
+        sns.gateway_id = body.gateway_id.strip()
+    if body.active is not None:
+        sns.active = body.active
+    audit(db, user, "update_sensor", "iot_sensor", sns.id, f"Updated thresholds for {sns.sensor_code}")
+    db.commit()
+    return {"id": sns.id, "sensor_code": sns.sensor_code, "active": sns.active}
+
+
+class IoTIngestIn(BaseModel):
+    sensor_code: str
+    value: float
+    notes: str = ""
+
+
+@app.post("/api/iot/ingest", status_code=201)
+def ingest_iot_telemetry(
+    body: IoTIngestIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("reading.log")),
+):
+    """SCR-046 & SCR-047: Ingest IoT gateway reading, store telemetry, create alerts, and auto-trigger WOs on critical breach."""
+    sns = db.scalar(
+        select(m.IoTSensor)
+        .options(joinedload(m.IoTSensor.asset))
+        .where(m.IoTSensor.sensor_code == body.sensor_code.strip().upper())
+    )
+    if not sns:
+        raise HTTPException(404, f"IoT sensor '{body.sensor_code}' not found.")
+    asset = sns.asset or db.get(m.Asset, sns.asset_id)
+    now = utcnow()
+    val = float(body.value)
+    status_str, breached_th = _eval_sensor_status(val, sns.operator, sns.warning_threshold, sns.critical_threshold)
+
+    sns.last_value = val
+    sns.last_status = status_str
+    sns.last_seen_at = now
+
+    reading = m.ConditionReading(
+        asset_id=sns.asset_id,
+        metric=sns.metric,
+        value=val,
+        unit=sns.unit,
+        threshold_warning=sns.warning_threshold,
+        threshold_critical=sns.critical_threshold,
+        status=status_str,
+        recorded_by=sns.gateway_id or user.name,
+        recorded_at=now,
+        notes=body.notes.strip() or f"IoT gateway {sns.sensor_code}",
+    )
+    db.add(reading)
+    db.flush()
+
+    pm_eval = evaluate_pm_plans_logic(db, user, asset_id=sns.asset_id, include_escalation=False)
+
+    alert = None
+    auto_wo = None
+    if status_str in ("warning", "critical"):
+        if status_str == "critical":
+            existing = open_job_for(db, sns.asset_id)
+            if not existing:
+                n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
+                auto_wo = m.Job(
+                    wo_number=f"WO-{date.today().year}-{n:04d}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=sns.asset_id,
+                    title=f"[IoT Alert] {sns.sensor_code}: {sns.metric} = {val} {sns.unit}",
+                    description=f"Auto-created from IoT sensor {sns.sensor_code} ({sns.gateway_id}). Value {val} {sns.unit} breached critical limit {breached_th} {sns.unit}.",
+                    priority="critical",
+                    status="approved",
+                    due_date=date.today(),
+                    created_by=user.id,
+                    loto_required=True,
+                )
+                db.add(auto_wo)
+                db.flush()
+                audit(db, user, "auto_iot_wo", "job", auto_wo.id, f"IoT critical breach on {sns.sensor_code} created {auto_wo.wo_number}")
+
+        aname = asset.name if asset else "Equipment"
+        alert = m.SensorAlert(
+            sensor_id=sns.id,
+            asset_id=sns.asset_id,
+            severity=status_str,
+            metric=sns.metric,
+            value=val,
+            threshold=breached_th,
+            unit=sns.unit,
+            message=f"{sns.sensor_code} ({aname}): {sns.metric} reached {val} {sns.unit} ({status_str.upper()} threshold: {breached_th})",
+            status="active",
+            job_id=auto_wo.id if auto_wo else None,
+        )
+        db.add(alert)
+        db.flush()
+        recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin")
+        notify(db, recips, f"IoT {status_str.upper()} Alert: {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities")
+
+    audit(db, user, "iot_ingest", "iot_sensor", sns.id, f"Ingested {sns.sensor_code}={val} {sns.unit} ({status_str})")
+    db.commit()
+    return {
+        "reading_id": reading.id,
+        "sensor_code": sns.sensor_code,
+        "value": val,
+        "status": status_str,
+        "alert_id": alert.id if alert else None,
+        "auto_wo_id": auto_wo.id if auto_wo else None,
+        "auto_wo_number": auto_wo.wo_number if auto_wo else None,
+        "generated_pm_wos": pm_eval["generated_wos"],
+    }
+
+
+@app.get("/api/iot/dashboard")
+def get_iot_dashboard(
+    sensor_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-046: Live IoT telemetry dashboard with time-series history."""
+    ensure_iot_telemetry_seeded(db)
+    db.commit()
+
+    sensors = db.scalars(select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)).order_by(m.IoTSensor.sensor_code)).all()
+    selected = next((s for s in sensors if s.id == sensor_id), None) if sensor_id else (sensors[0] if sensors else None)
+    history = []
+    if selected:
+        rows = db.scalars(
+            select(m.ConditionReading)
+            .where(m.ConditionReading.asset_id == selected.asset_id, m.ConditionReading.metric == selected.metric)
+            .order_by(m.ConditionReading.recorded_at.desc(), m.ConditionReading.id.desc())
+            .limit(30)
+        ).all()
+        history = [
+            {
+                "id": r.id,
+                "time": r.recorded_at.strftime("%H:%M") if r.recorded_at else "",
+                "recorded_at": r.recorded_at.isoformat() if r.recorded_at else None,
+                "value": r.value,
+                "status": r.status,
+            }
+            for r in reversed(rows)
+        ]
+
+    active_alerts = db.scalar(select(func.count(m.SensorAlert.id)).where(m.SensorAlert.status == "active")) or 0
+    return {
+        "summary": {
+            "total_sensors": len(sensors),
+            "healthy_sensors": sum(1 for s in sensors if s.last_status == "normal"),
+            "warning_sensors": sum(1 for s in sensors if s.last_status == "warning"),
+            "critical_sensors": sum(1 for s in sensors if s.last_status == "critical"),
+            "active_alerts": active_alerts,
+        },
+        "selected_sensor": {
+            "id": selected.id,
+            "sensor_code": selected.sensor_code,
+            "name": selected.name,
+            "metric": selected.metric,
+            "unit": selected.unit,
+            "warning_threshold": selected.warning_threshold,
+            "critical_threshold": selected.critical_threshold,
+        } if selected else None,
+        "history": history,
+    }
+
+
+@app.get("/api/iot/alerts")
+def list_iot_alerts(
+    status: str = "",
+    severity: str = "",
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-047: Sensor Alerts list."""
+    stmt = (
+        select(m.SensorAlert)
+        .options(joinedload(m.SensorAlert.sensor), joinedload(m.SensorAlert.asset))
+        .order_by(m.SensorAlert.created_at.desc(), m.SensorAlert.id.desc())
+    )
+    if status and status != "all":
+        stmt = stmt.where(m.SensorAlert.status == status)
+    if severity and severity != "all":
+        stmt = stmt.where(m.SensorAlert.severity == severity)
+    alerts = db.scalars(stmt.limit(100)).all()
+    return [
+        {
+            "id": a.id,
+            "sensor_id": a.sensor_id,
+            "sensor_code": a.sensor.sensor_code if a.sensor else "",
+            "asset_id": a.asset_id,
+            "asset_code": a.asset.code if a.asset else "",
+            "asset_name": a.asset.name if a.asset else "Equipment",
+            "severity": a.severity,
+            "metric": a.metric,
+            "value": a.value,
+            "threshold": a.threshold,
+            "unit": a.unit,
+            "message": a.message,
+            "status": a.status,
+            "acknowledged_by": a.acknowledged_by,
+            "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
+            "resolved_by": a.resolved_by,
+            "resolved_at": a.resolved_at.isoformat() if a.resolved_at else None,
+            "job_id": a.job_id,
+            "created_at": a.created_at.isoformat() if a.created_at else None,
+        }
+        for a in alerts
+    ]
+
+
+@app.post("/api/iot/alerts/{alert_id}/action/{action}")
+def sensor_alert_action(
+    alert_id: int,
+    action: str,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "technician", "production_manager"):
+        raise HTTPException(403, "Not authorized to update sensor alerts.")
+    alert = db.get(m.SensorAlert, alert_id)
+    if not alert:
+        raise HTTPException(404, "Sensor alert not found.")
+    now = utcnow()
+    if action == "acknowledge":
+        alert.status = "acknowledged"
+        alert.acknowledged_by = user.name
+        alert.acknowledged_at = now
+    elif action == "resolve":
+        alert.status = "resolved"
+        alert.resolved_by = user.name
+        alert.resolved_at = now
+    else:
+        raise HTTPException(422, "Invalid alert action. Use acknowledge or resolve.")
+    audit(db, user, f"sensor_alert_{action}", "sensor_alert", alert.id, f"{action.title()}d alert #{alert.id}")
+    db.commit()
+    return {"id": alert.id, "status": alert.status}
+
+
 # ---------------------------------------------------------------- DOCUMENT MANAGEMENT (Version History)
 @app.get("/api/assets/{asset_id}/documents")
 def list_asset_documents(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):

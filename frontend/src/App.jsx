@@ -30,6 +30,7 @@ import Scan from './pages/Scan.jsx'
 import Calibration from './pages/Calibration.jsx'
 import Security from './pages/Security.jsx'
 import Workforce from './pages/Workforce.jsx'
+import Utilities from './pages/Utilities.jsx'
 
 function NavIcon({ name }) {
   const props = {
@@ -134,6 +135,12 @@ function NavIcon({ name }) {
           <path d="M3.34 19a10 10 0 1 1 17.32 0" />
         </svg>
       )
+    case 'utilities':
+      return (
+        <svg {...props}>
+          <path d="M12 2v6l4-2-4 8v6l-4-2 4-8V2z" />
+        </svg>
+      )
     case 'calibration':
       return (
         <svg {...props}>
@@ -215,6 +222,7 @@ const SIDEBAR_GROUPS = [
       { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets' },
       { to: '/transfers', label: 'Plant Transfers', icon: 'transfers', menuKey: 'transfers' },
       { to: '/readings', label: 'Condition Sensors', icon: 'readings', menuKey: 'assets' },
+      { to: '/utilities', label: 'Utilities & IoT', icon: 'utilities', menuKeys: ['assets', 'reports'] },
       { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
     ],
   },
@@ -487,6 +495,7 @@ export default function App() {
         <Route path="calibration" element={<Calibration />} />
         <Route path="security" element={<Security />} />
         <Route path="workforce" element={<Workforce />} />
+        <Route path="utilities" element={<Utilities />} />
         <Route path="scan/:code" element={<Scan />} />
         <Route
           path="*"
