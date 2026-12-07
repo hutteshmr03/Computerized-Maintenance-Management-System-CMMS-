@@ -30,6 +30,7 @@ export default function Utilities() {
   const { user, can } = useAuth()
   const toast = useToast()
   const canLog = can('reading.log') || ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer', 'technician'].includes(user?.role)
+  const canEditSensor = ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer'].includes(user?.role)
   const canActAlert = ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer', 'technician', 'production_manager'].includes(user?.role)
 
   const { data: overview, error, loading, reload } = useLoad(() => api.get('/api/utilities/overview'), [])
@@ -45,6 +46,7 @@ export default function Utilities() {
 
   const [showMeterModal, setShowMeterModal] = useState(false)
   const [showSensorModal, setShowSensorModal] = useState(false)
+  const [editingSensor, setEditingSensor] = useState(null)
   const [showIngestModal, setShowIngestModal] = useState(false)
 
   const loadDashboard = async (sid = selectedSensorId) => {
@@ -376,13 +378,14 @@ export default function Utilities() {
                 <th>Gateway</th>
                 <th>Last Reading</th>
                 <th>Status</th>
+                <th />
               </tr>
             </thead>
             <tbody>
               {(sensors || []).map((s) => {
                 const sm = STATUS_BADGE[s.last_status] || STATUS_BADGE.normal
                 return (
-                  <tr key={s.id}>
+                  <tr key={s.id} style={{ opacity: s.active ? 1 : 0.6 }}>
                     <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{s.sensor_code}</td>
                     <td>
                       <strong>{s.name}</strong>
@@ -398,6 +401,18 @@ export default function Utilities() {
                       <span className="b" style={{ background: sm.bg, color: sm.color, border: `1px solid ${sm.border}` }}>
                         {sm.label}
                       </span>
+                    </td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      {canEditSensor && (
+                        <button
+                          type="button"
+                          className="bt"
+                          style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                          onClick={() => setEditingSensor(s)}
+                        >
+                          Edit Thresholds
+                        </button>
+                      )}
                     </td>
                   </tr>
                 )
@@ -511,6 +526,18 @@ export default function Utilities() {
             setShowSensorModal(false)
             reloadAll()
             toast('IoT sensor registered.', 'ok')
+          }}
+        />
+      )}
+
+      {editingSensor && (
+        <EditSensorModal
+          sensor={editingSensor}
+          onClose={() => setEditingSensor(null)}
+          onSaved={() => {
+            setEditingSensor(null)
+            reloadAll()
+            toast('Sensor thresholds updated.', 'ok')
           }}
         />
       )}
@@ -675,6 +702,76 @@ function IngestModal({ sensors, onClose, onSaved }) {
         <div className="row" style={{ justifyContent: 'flex-end' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving}>{saving ? 'Streaming…' : 'Send Telemetry'}</button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
+function EditSensorModal({ sensor, onClose, onSaved }) {
+  const [operator, setOperator] = useState(sensor.operator || '>=')
+  const [warnTh, setWarnTh] = useState(sensor.warning_threshold != null ? String(sensor.warning_threshold) : '')
+  const [critTh, setCritTh] = useState(sensor.critical_threshold != null ? String(sensor.critical_threshold) : '')
+  const [gatewayId, setGatewayId] = useState(sensor.gateway_id || '')
+  const [active, setActive] = useState(Boolean(sensor.active))
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    setErr('')
+    try {
+      await api.put(`/api/iot/sensors/${sensor.id}`, {
+        operator,
+        warning_threshold: warnTh !== '' ? Number(warnTh) : null,
+        critical_threshold: critTh !== '' ? Number(critTh) : null,
+        gateway_id: gatewayId,
+        active,
+      })
+      onSaved()
+    } catch (ex) {
+      setErr(ex.message || 'Failed to update sensor thresholds')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title={`Edit Thresholds: ${sensor.sensor_code}`} onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <ErrorNote error={err} />
+        <div className="small muted">
+          {sensor.name} &bull; {sensor.asset_code} ({sensor.metric} in {sensor.unit})
+        </div>
+        <div className="grid2">
+          <div className="field">
+            <label>Rule Operator</label>
+            <select value={operator} onChange={(e) => setOperator(e.target.value)}>
+              <option value=">=">&gt;= (High Breach)</option>
+              <option value="<=">&lt;= (Low Drop Breach)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Gateway ID</label>
+            <input type="text" value={gatewayId} onChange={(e) => setGatewayId(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Warning Threshold ({sensor.unit})</label>
+            <input type="number" step="0.1" value={warnTh} onChange={(e) => setWarnTh(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Critical Threshold ({sensor.unit})</label>
+            <input type="number" step="0.1" value={critTh} onChange={(e) => setCritTh(e.target.value)} />
+          </div>
+        </div>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
+          <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} style={{ width: 'auto' }} />
+          <strong>Sensor Active</strong>
+        </label>
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Save Thresholds'}</button>
         </div>
       </form>
     </Modal>
