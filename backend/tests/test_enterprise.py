@@ -1105,6 +1105,78 @@ def test_utilities_iot_sensors_and_alert_workflow(client):
     assert client.post(f"/api/iot/alerts/{alert_id}/action/resolve", headers=manager, json={}).json()["status"] == "resolved"
 
 
+def test_vendor_amc_warranty_and_costing_summary(client):
+    """Verify SCR-048 Vendor Register, SCR-049/050 AMC & Expiry Checks, and SCR-051/052 Costing & Budgets."""
+    from datetime import date, timedelta
+
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    # 1. SCR-048: Vendors list & create RBAC
+    vendors = client.get("/api/vendors", headers=manager).json()
+    assert len(vendors) >= 4
+    assert client.post("/api/vendors", headers=auditor, json={"code": "VND-BLK", "name": "Blocked"}).status_code == 403
+
+    v_res = client.post(
+        "/api/vendors",
+        headers=manager,
+        json={"code": "VND-TEST-99", "name": "Bosch Rexroth Hydraulics", "service_category": "AMC Service", "contact_person": "Vikram Rao"},
+    )
+    assert v_res.status_code == 201, v_res.text
+    vendor = v_res.json()
+
+    # 2. SCR-049: Register expiring AMC contract & check expiry alert endpoint
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "CNC Machining Center AMC-Test", "location_id": loc_id, "criticality": "A"},
+    ).json()
+
+    start_d = (date.today() - timedelta(days=355)).isoformat()
+    end_d = (date.today() + timedelta(days=10)).isoformat()
+    c_res = client.post(
+        "/api/contracts",
+        headers=admin,
+        json={
+            "asset_id": asset["id"],
+            "vendor_id": vendor["id"],
+            "vendor_name": vendor["name"],
+            "contract_type": "annual_amc",
+            "start_date": start_d,
+            "end_date": end_d,
+            "sla_response_hours": 4.0,
+            "visit_frequency": "quarterly",
+            "cost": 45000.0,
+            "terms": "Full preventive & breakdown AMC",
+        },
+    )
+    assert c_res.status_code == 201, c_res.text
+    cnum = c_res.json()["contract_number"]
+
+    exp_res = client.post("/api/contracts/check-expiry", headers=manager, json={})
+    assert exp_res.status_code == 200, exp_res.text
+    assert any(item["contract_number"] == cnum for item in exp_res.json()["items"])
+
+    # 3. SCR-052: Budget Cost Centre creation & SCR-051 Costing Summary
+    cc_res = client.post(
+        "/api/cost-centres",
+        headers=manager,
+        json={"code": "CC-CNC-TEST", "name": "CNC Machining Budget", "budget_annual": 500000.0},
+    )
+    assert cc_res.status_code == 201, cc_res.text
+
+    cost_res = client.get("/api/costing/summary", headers=manager)
+    assert cost_res.status_code == 200, cost_res.text
+    cdata = cost_res.json()
+    assert cdata["summary"]["total_amc_spend"] >= 45000.0
+    assert cdata["summary"]["total_maintenance_cost"] >= 45000.0
+    assert any(a["asset_id"] == asset["id"] and a["amc_cost"] >= 45000.0 for a in cdata["by_asset"])
+    assert any(cc["code"] == "CC-CNC-TEST" for cc in cdata["cost_centres"])
+
+
+
 
 
 

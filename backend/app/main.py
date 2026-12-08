@@ -4369,10 +4369,135 @@ def upload_asset_document(
     return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
 
 
-# ---------------------------------------------------------------- WARRANTY & SLA CONTRACTS
+# ---------------------------------------------------------------- VENDOR REGISTER, AMC, WARRANTY & COSTING (SCR-048 to SCR-052)
+def ensure_vendors_seeded(db: Session):
+    """Guarantee default industrial service vendors exist and backfill contract numbers."""
+    created = False
+    if not db.scalar(select(m.Vendor.id)):
+        vendors_seed = [
+            ("VND-001", "Siemens Energy Service GmbH", "Electrical & PLC", "Markus Weber", "+49 711 5500-101", "service@siemens-partner.test", 4.8),
+            ("VND-002", "Atlas Copco Airpower", "AMC Service", "Rohan Deshmukh", "+91 20 6700-220", "amc@atlascopco-partner.test", 4.7),
+            ("VND-003", "SKF Reliability Services", "Calibration", "Dr. Elena Klein", "+49 9721 560-44", "reliability@skf-partner.test", 4.9),
+            ("VND-004", "Schuler Press Service", "OEM", "Thomas Becker", "+49 7161 660-12", "press@schuler-partner.test", 4.6),
+        ]
+        for code, name, cat, contact, phone, email, rating in vendors_seed:
+            db.add(m.Vendor(
+                code=code,
+                name=name,
+                service_category=cat,
+                contact_person=contact,
+                phone=phone,
+                email=email,
+                sla_rating=rating,
+                active=True,
+            ))
+        created = True
+
+    for idx, c in enumerate(db.scalars(select(m.Contract).order_by(m.Contract.id)).all(), start=1):
+        if not getattr(c, "contract_number", ""):
+            prefix = "WRT" if c.contract_type == "warranty" else "AMC"
+            c.contract_number = f"{prefix}-{date.today().year}-{idx:04d}"
+            created = True
+
+    if created:
+        db.flush()
+
+
+@app.get("/api/vendors")
+def list_vendors(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """SCR-048: Vendor Register."""
+    ensure_vendors_seeded(db)
+    db.commit()
+    vendors = db.scalars(select(m.Vendor).order_by(m.Vendor.code)).all()
+    contracts = db.scalars(select(m.Contract)).all()
+    return [
+        {
+            "id": v.id,
+            "code": v.code,
+            "name": v.name,
+            "service_category": v.service_category,
+            "contact_person": v.contact_person,
+            "phone": v.phone,
+            "email": v.email,
+            "tax_id": v.tax_id,
+            "address": v.address,
+            "sla_rating": v.sla_rating,
+            "active": v.active,
+            "contract_count": sum(1 for c in contracts if c.vendor_id == v.id or c.vendor_name.lower() == v.name.lower()),
+        }
+        for v in vendors
+    ]
+
+
+class VendorIn(BaseModel):
+    code: str
+    name: str
+    service_category: str = "AMC Service"
+    contact_person: str = ""
+    phone: str = ""
+    email: str = ""
+    tax_id: str = ""
+    address: str = ""
+    sla_rating: float = 4.5
+    active: bool = True
+
+
+@app.post("/api/vendors", status_code=201)
+def create_vendor(body: VendorIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "purchase_manager", "store_manager"):
+        raise HTTPException(403, "Not authorized to register vendors.")
+    code = body.code.strip().upper()
+    if not code or not body.name.strip():
+        raise HTTPException(422, "Vendor code and name are required.")
+    if db.scalar(select(m.Vendor).where(m.Vendor.code == code)):
+        raise HTTPException(409, f"Vendor code '{code}' already exists.")
+    v = m.Vendor(
+        code=code,
+        name=body.name.strip(),
+        service_category=body.service_category.strip() or "AMC Service",
+        contact_person=body.contact_person.strip(),
+        phone=body.phone.strip(),
+        email=body.email.strip(),
+        tax_id=body.tax_id.strip(),
+        address=body.address.strip(),
+        sla_rating=float(body.sla_rating or 4.5),
+        active=body.active,
+    )
+    db.add(v)
+    db.flush()
+    audit(db, user, "create_vendor", "vendor", v.id, f"Registered vendor {v.code}: {v.name}")
+    db.commit()
+    db.refresh(v)
+    return {"id": v.id, "code": v.code, "name": v.name, "service_category": v.service_category, "sla_rating": v.sla_rating, "active": v.active}
+
+
+@app.put("/api/vendors/{vendor_id}")
+def update_vendor(vendor_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "purchase_manager", "store_manager"):
+        raise HTTPException(403, "Not authorized to update vendors.")
+    v = db.get(m.Vendor, vendor_id)
+    if not v:
+        raise HTTPException(404, "Vendor not found.")
+    for fld in ("name", "service_category", "contact_person", "phone", "email", "tax_id", "address"):
+        if fld in body and body[fld] is not None:
+            setattr(v, fld, str(body[fld]).strip())
+    if "sla_rating" in body and body["sla_rating"] is not None:
+        v.sla_rating = float(body["sla_rating"])
+    if "active" in body and body["active"] is not None:
+        v.active = bool(body["active"])
+    audit(db, user, "update_vendor", "vendor", v.id, f"Updated vendor {v.code}")
+    db.commit()
+    return {"id": v.id, "code": v.code, "name": v.name, "active": v.active}
+
+
 @app.get("/api/contracts")
-def list_contracts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    contracts = db.scalars(select(m.Contract).order_by(m.Contract.end_date)).all()
+def list_contracts(contract_type: str = "", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    ensure_vendors_seeded(db)
+    db.commit()
+    stmt = select(m.Contract).options(joinedload(m.Contract.asset)).order_by(m.Contract.end_date)
+    if contract_type and contract_type != "all":
+        stmt = stmt.where(m.Contract.contract_type == contract_type)
+    contracts = db.scalars(stmt).all()
     today = date.today()
     out = []
     for c in contracts:
@@ -4380,13 +4505,17 @@ def list_contracts(db: Session = Depends(get_db), user: m.User = Depends(current
         status = "expired" if days_left < 0 else "warning" if days_left <= 30 else "active"
         out.append({
             "id": c.id,
+            "contract_number": getattr(c, "contract_number", "") or f"AMC-{c.id:04d}",
             "asset": {"id": c.asset.id, "code": c.asset.code, "name": c.asset.name},
+            "vendor_id": getattr(c, "vendor_id", None),
             "vendor_name": c.vendor_name,
             "contract_type": c.contract_type,
             "start_date": c.start_date.isoformat(),
             "end_date": c.end_date.isoformat(),
             "days_left": days_left,
             "sla_response_hours": c.sla_response_hours,
+            "visit_frequency": getattr(c, "visit_frequency", "quarterly") or "quarterly",
+            "auto_renew": bool(getattr(c, "auto_renew", False)),
             "cost": c.cost,
             "status": status,
             "terms": c.terms,
@@ -4397,22 +4526,65 @@ def list_contracts(db: Session = Depends(get_db), user: m.User = Depends(current
 @app.post("/api/contracts", status_code=201)
 def create_contract(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("contract.manage"))):
     asset_id = int(body["asset_id"])
+    vendor_id = int(body["vendor_id"]) if body.get("vendor_id") else None
+    vname = body.get("vendor_name", "").strip()
+    if vendor_id and not vname:
+        v = db.get(m.Vendor, vendor_id)
+        if v:
+            vname = v.name
+    if not vname:
+        raise HTTPException(422, "Vendor name is required.")
+    ctype = body.get("contract_type", "warranty")
+    n = (db.scalar(select(func.max(m.Contract.id))) or 0) + 1
+    prefix = "WRT" if ctype == "warranty" else "AMC"
+    cnum = body.get("contract_number", "").strip() or f"{prefix}-{date.today().year}-{n:04d}"
+
     c = m.Contract(
+        contract_number=cnum,
         asset_id=asset_id,
-        vendor_name=body["vendor_name"].strip(),
-        contract_type=body.get("contract_type", "warranty"),
+        vendor_id=vendor_id,
+        vendor_name=vname,
+        contract_type=ctype,
         start_date=date.fromisoformat(body["start_date"]),
         end_date=date.fromisoformat(body["end_date"]),
         sla_response_hours=float(body.get("sla_response_hours", 4.0)),
+        visit_frequency=body.get("visit_frequency", "quarterly"),
+        auto_renew=bool(body.get("auto_renew", False)),
         cost=float(body.get("cost", 0.0)),
         terms=body.get("terms", ""),
     )
     db.add(c)
+    db.flush()
+    audit(db, user, "create_contract", "contract", c.id, f"Registered {c.contract_number} ({c.contract_type}) for asset #{asset_id}")
     db.commit()
-    return {"id": c.id, "message": "Contract saved."}
+    return {"id": c.id, "contract_number": c.contract_number, "message": "Contract saved."}
 
 
-# ---------------------------------------------------------------- COST CENTRE BUDGETING
+@app.post("/api/contracts/check-expiry")
+def check_expiring_contracts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """SCR-049 / SCR-050: Detect expiring/expired AMC & Warranty contracts and notify management."""
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "purchase_manager", "plant_head"):
+        raise HTTPException(403, "Not authorized to run contract expiry checks.")
+    today = date.today()
+    now = utcnow()
+    contracts = db.scalars(select(m.Contract).options(joinedload(m.Contract.asset))).all()
+    recipients = users_with_role(db, "maintenance_manager", "purchase_manager", "plant_head", "admin")
+    alerts = []
+    for c in contracts:
+        days_left = (c.end_date - today).days
+        if days_left <= 30:
+            c.status = "expired" if days_left < 0 else "warning"
+            c.last_alert_sent_at = now
+            aname = c.asset.name if c.asset else "Equipment"
+            cnum = getattr(c, "contract_number", "") or f"AMC-{c.id:04d}"
+            alerts.append({"id": c.id, "contract_number": cnum, "asset_name": aname, "days_left": days_left, "status": c.status})
+            msg = f"Contract {cnum} ({c.vendor_name} - {aname}) {'EXPIRED' if days_left < 0 else f'expires in {days_left} day(s)'}."
+            notify(db, recipients, msg, "/contracts")
+    db.commit()
+    return {"checked": len(contracts), "expiring_or_expired": len(alerts), "items": alerts}
+
+
+# ---------------------------------------------------------------- MAINTENANCE COSTING & BUDGET CONTROL (SCR-051, SCR-052)
 @app.get("/api/cost-centres")
 def list_cost_centres(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     ccs = db.scalars(select(m.CostCentre).order_by(m.CostCentre.code)).all()
@@ -4425,9 +4597,136 @@ def list_cost_centres(db: Session = Depends(get_db), user: m.User = Depends(curr
             "budget_spent": round(c.budget_spent, 2),
             "variance": round(c.budget_annual - c.budget_spent, 2),
             "utilization_pct": round((c.budget_spent / c.budget_annual * 100), 1) if c.budget_annual > 0 else 0,
+            "over_budget": c.budget_annual > 0 and c.budget_spent > c.budget_annual,
         }
         for c in ccs
     ]
+
+
+class CostCentreIn(BaseModel):
+    code: str
+    name: str
+    budget_annual: float = 0.0
+
+
+@app.post("/api/cost-centres", status_code=201)
+def create_cost_centre(body: CostCentreIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "plant_head", "maintenance_manager"):
+        raise HTTPException(403, "Not authorized to manage maintenance budgets.")
+    code = body.code.strip().upper()
+    if not code or not body.name.strip():
+        raise HTTPException(422, "Cost centre code and name are required.")
+    if db.scalar(select(m.CostCentre).where(m.CostCentre.code == code)):
+        raise HTTPException(409, f"Cost centre '{code}' already exists.")
+    cc = m.CostCentre(code=code, name=body.name.strip(), budget_annual=float(body.budget_annual or 0.0), budget_spent=0.0)
+    db.add(cc)
+    db.flush()
+    audit(db, user, "create_cost_centre", "cost_centre", cc.id, f"Created budget cost centre {cc.code}: {cc.budget_annual}")
+    db.commit()
+    return {"id": cc.id, "code": cc.code, "name": cc.name, "budget_annual": cc.budget_annual}
+
+
+@app.put("/api/cost-centres/{cc_id}")
+def update_cost_centre(cc_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "plant_head", "maintenance_manager"):
+        raise HTTPException(403, "Not authorized to update maintenance budgets.")
+    cc = db.get(m.CostCentre, cc_id)
+    if not cc:
+        raise HTTPException(404, "Cost centre not found.")
+    if "name" in body and body["name"]:
+        cc.name = str(body["name"]).strip()
+    if "budget_annual" in body and body["budget_annual"] is not None:
+        cc.budget_annual = float(body["budget_annual"])
+    audit(db, user, "update_cost_centre", "cost_centre", cc.id, f"Updated budget for {cc.code} to {cc.budget_annual}")
+    db.commit()
+    return {"id": cc.id, "code": cc.code, "name": cc.name, "budget_annual": cc.budget_annual}
+
+
+@app.get("/api/costing/summary")
+def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """SCR-051 & SCR-052: Plant-wide and per-asset Maintenance Costing (Parts + Labour + Vendor + AMC) & Budgets."""
+    jobs = db.scalars(
+        select(m.Job).options(joinedload(m.Job.asset), selectinload(m.Job.parts))
+    ).all()
+    contracts = db.scalars(select(m.Contract).options(joinedload(m.Contract.asset))).all()
+    ccs = list_cost_centres(db, user)
+
+    asset_map: dict[int, dict] = {}
+    total_parts = 0.0
+    total_labour = 0.0
+    total_vendor = 0.0
+
+    for j in jobs:
+        p_cost = sum((p.qty or 0) * (p.unit_cost or 0.0) for p in j.parts)
+        l_cost = (j.labour_hours or 0.0) * (j.labour_rate or 0.0)
+        v_cost = j.contractor_invoice_amount or 0.0
+        total_parts += p_cost
+        total_labour += l_cost
+        total_vendor += v_cost
+
+        if j.asset_id not in asset_map:
+            asset_map[j.asset_id] = {
+                "asset_id": j.asset_id,
+                "asset_code": j.asset.code if j.asset else "",
+                "asset_name": j.asset.name if j.asset else f"Asset #{j.asset_id}",
+                "wo_count": 0,
+                "parts_cost": 0.0,
+                "labour_cost": 0.0,
+                "vendor_cost": 0.0,
+                "amc_cost": 0.0,
+                "total_cost": 0.0,
+            }
+        row = asset_map[j.asset_id]
+        row["wo_count"] += 1
+        row["parts_cost"] += p_cost
+        row["labour_cost"] += l_cost
+        row["vendor_cost"] += v_cost
+
+    total_amc = 0.0
+    for c in contracts:
+        ccost = float(c.cost or 0.0)
+        total_amc += ccost
+        if c.asset_id not in asset_map:
+            asset_map[c.asset_id] = {
+                "asset_id": c.asset_id,
+                "asset_code": c.asset.code if c.asset else "",
+                "asset_name": c.asset.name if c.asset else f"Asset #{c.asset_id}",
+                "wo_count": 0,
+                "parts_cost": 0.0,
+                "labour_cost": 0.0,
+                "vendor_cost": 0.0,
+                "amc_cost": 0.0,
+                "total_cost": 0.0,
+            }
+        asset_map[c.asset_id]["amc_cost"] += ccost
+
+    by_asset = []
+    for row in asset_map.values():
+        row["parts_cost"] = round(row["parts_cost"], 2)
+        row["labour_cost"] = round(row["labour_cost"], 2)
+        row["vendor_cost"] = round(row["vendor_cost"], 2)
+        row["amc_cost"] = round(row["amc_cost"], 2)
+        row["total_cost"] = round(row["parts_cost"] + row["labour_cost"] + row["vendor_cost"] + row["amc_cost"], 2)
+        by_asset.append(row)
+    by_asset.sort(key=lambda x: -x["total_cost"])
+
+    total_maint = round(total_parts + total_labour + total_vendor + total_amc, 2)
+    total_budget = round(sum(cc["budget_annual"] for cc in ccs), 2)
+    total_spent = round(sum(cc["budget_spent"] for cc in ccs), 2)
+    return {
+        "summary": {
+            "total_parts_cost": round(total_parts, 2),
+            "total_labour_cost": round(total_labour, 2),
+            "total_vendor_cost": round(total_vendor, 2),
+            "total_amc_spend": round(total_amc, 2),
+            "total_maintenance_cost": total_maint,
+            "total_budget_annual": total_budget,
+            "total_budget_spent": total_spent,
+            "budget_utilization_pct": round((total_spent / total_budget * 100), 1) if total_budget > 0 else 0.0,
+        },
+        "by_asset": by_asset,
+        "cost_centres": ccs,
+    }
 
 
 # ---------------------------------------------------------------- CONTRACTOR PORTAL (External Limited Access)

@@ -108,6 +108,14 @@ def run_schema_self_heal():
             ("status", "VARCHAR(20) DEFAULT 'reserved'"),
         ])
 
+        add_missing_columns("contracts", [
+            ("contract_number", "VARCHAR(40) DEFAULT ''"),
+            ("vendor_id", "INTEGER"),
+            ("visit_frequency", "VARCHAR(30) DEFAULT 'quarterly'"),
+            ("auto_renew", bool_false_def),
+            ("last_alert_sent_at", ts_type),
+        ])
+
         conn.commit()
 
 

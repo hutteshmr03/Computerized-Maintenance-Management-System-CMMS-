@@ -163,20 +163,43 @@ class AssetDocument(Base):
     notes: Mapped[str] = mapped_column(Text, default="")
 
 
+class Vendor(Base):
+    """External maintenance vendors & spare part suppliers (SCR-048)."""
+    __tablename__ = "vendors"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(30), unique=True)
+    name: Mapped[str] = mapped_column(String(140))
+    service_category: Mapped[str] = mapped_column(String(60), default="AMC Service")
+    contact_person: Mapped[str] = mapped_column(String(100), default="")
+    phone: Mapped[str] = mapped_column(String(40), default="")
+    email: Mapped[str] = mapped_column(String(120), default="")
+    tax_id: Mapped[str] = mapped_column(String(60), default="")
+    address: Mapped[str] = mapped_column(String(200), default="")
+    sla_rating: Mapped[float] = mapped_column(Float, default=4.5)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Contract(Base):
-    """Warranty & SLA service contracts linked to assets."""
+    """Warranty, AMC & SLA service contracts linked to assets and vendors (SCR-049, SCR-050)."""
     __tablename__ = "contracts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    contract_number: Mapped[str] = mapped_column(String(40), default="")
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship(back_populates="contracts")
+    vendor_id: Mapped[int | None] = mapped_column(ForeignKey("vendors.id"), nullable=True)
+    vendor: Mapped[Vendor | None] = relationship()
     vendor_name: Mapped[str] = mapped_column(String(120))
-    contract_type: Mapped[str] = mapped_column(String(40))  # warranty | service_sla | preventive_sla
+    contract_type: Mapped[str] = mapped_column(String(40))  # annual_amc | warranty | service_sla | preventive_sla
     start_date: Mapped[date] = mapped_column(Date)
     end_date: Mapped[date] = mapped_column(Date)
     sla_response_hours: Mapped[float] = mapped_column(Float, default=4.0)
+    visit_frequency: Mapped[str] = mapped_column(String(30), default="quarterly")
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
     cost: Mapped[float] = mapped_column(Float, default=0.0)
     terms: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="active")  # active | expired | warning
+    last_alert_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

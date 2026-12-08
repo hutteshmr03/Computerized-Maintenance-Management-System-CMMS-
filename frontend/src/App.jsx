@@ -162,6 +162,13 @@ function NavIcon({ name }) {
           <path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12" />
         </svg>
       )
+    case 'contracts':
+      return (
+        <svg {...props}>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6M16 13H8M16 17H8M10 9H8" />
+        </svg>
+      )
     case 'reports':
       return (
         <svg {...props}>
@@ -231,6 +238,7 @@ const SIDEBAR_GROUPS = [
     items: [
       { to: '/parts', label: 'Spare Parts & Stores', icon: 'parts', menuKey: 'parts' },
       { to: '/procurement', label: 'Procurement', icon: 'procurement', menuKey: 'procurement' },
+      { to: '/contracts', label: 'Vendors, AMC & Costing', icon: 'contracts', menuKeys: ['procurement', 'reports', 'assets'] },
     ],
   },
   {
