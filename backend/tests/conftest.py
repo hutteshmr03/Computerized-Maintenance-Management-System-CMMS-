@@ -1,10 +1,12 @@
 import os
 import tempfile
 
-# Use a throwaway database and upload folder for every test run.
+# Use a throwaway database, upload folder, strong JWT secret, and disable global auth rate limit for tests.
 _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
 os.environ["CMMS_UPLOADS"] = f"{_tmp}/uploads"
+os.environ.setdefault("CMMS_SECRET", "test-suite-strong-hmac-secret-minimum-32-chars")
+os.environ.setdefault("CMMS_RATE_LIMIT_DISABLED", "1")
 
 import pytest
 from fastapi.testclient import TestClient

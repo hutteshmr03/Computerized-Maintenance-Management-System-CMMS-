@@ -1,0 +1,247 @@
+"""Security Hardening Round 2 Tests: Per-User DB Idempotency, Secrets, CORS & Auth Rate Limiting."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from fastapi.testclient import TestClient
+
+from conftest import login
+from app import main as main_mod
+from app import models as m
+from app.db import SessionLocal
+
+
+BACKEND_DIR = str(Path(__file__).resolve().parents[1])
+
+
+def _get_plant_a_asset_id(client, admin_headers) -> int:
+    locs = client.get("/api/locations", headers=admin_headers).json()
+    loc_id = next((l["id"] for l in locs if l["name"] == "Plant A"), locs[0]["id"])
+    r = client.post(
+        "/api/assets",
+        headers=admin_headers,
+        json={"name": "Sec Hardening Pump", "location_id": loc_id, "criticality": "B"},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_idempotency_isolated_across_different_users_same_key_and_path(client, admin, manager):
+    """(a) Two different users sending identical path + X-Idempotency-Key both execute independently."""
+    asset_id = _get_plant_a_asset_id(client, admin)
+    shared_key = "shared-client-key-001"
+
+    p_admin = {
+        "asset_id": asset_id,
+        "title": "Admin request payload",
+        "description": "Submitted by admin",
+        "category": "breakdown",
+        "severity": "high",
+        "machine_stopped": False,
+    }
+    p_mgr = {
+        "asset_id": asset_id,
+        "title": "Manager request payload",
+        "description": "Submitted by manager",
+        "category": "breakdown",
+        "severity": "medium",
+        "machine_stopped": False,
+    }
+
+    r1 = client.post("/api/requests", headers={**admin, "X-Idempotency-Key": shared_key}, json=p_admin)
+    r2 = client.post("/api/requests", headers={**manager, "X-Idempotency-Key": shared_key}, json=p_mgr)
+
+    assert r1.status_code == 201, r1.text
+    assert r2.status_code == 201, r2.text
+    assert r1.json()["id"] != r2.json()["id"]
+    assert r1.json()["title"] == "Admin request payload"
+    assert r2.json()["title"] == "Manager request payload"
+    assert r1.headers.get("X-Idempotent-Replay") is None
+    assert r2.headers.get("X-Idempotent-Replay") is None
+
+
+def test_idempotency_same_user_same_body_replays_and_persists_across_restart(client, admin, production):
+    """(b) & (d) Same user + same key + same body creates one record and replays across a fresh TestClient."""
+    asset_id = _get_plant_a_asset_id(client, admin)
+    key = "persist-replay-key-002"
+    payload = {
+        "asset_id": asset_id,
+        "title": "Persistent vibration alert",
+        "description": "Same body replay",
+        "category": "abnormal_noise",
+        "severity": "medium",
+        "machine_stopped": False,
+    }
+    headers = {**production, "X-Idempotency-Key": key}
+
+    first = client.post("/api/requests", headers=headers, json=payload)
+    assert first.status_code == 201, first.text
+    assert first.headers.get("X-Idempotent-Replay") is None
+
+    second = client.post("/api/requests", headers=headers, json=payload)
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] == first.json()["id"]
+    assert second.headers.get("X-Idempotent-Replay") == "true"
+
+    # Simulate process restart / second worker via a brand-new TestClient on the same DB
+    with TestClient(main_mod.app) as fresh_client:
+        third = fresh_client.post("/api/requests", headers=headers, json=payload)
+        assert third.status_code == 201, third.text
+        assert third.json()["id"] == first.json()["id"]
+        assert third.headers.get("X-Idempotent-Replay") == "true"
+
+    matching = [r for r in client.get("/api/requests", headers=production).json() if r["asset_id"] == asset_id]
+    assert len(matching) == 1
+
+
+def test_idempotency_same_user_different_body_returns_422(client, admin, production):
+    """(c) Same user reusing an X-Idempotency-Key with a different request body gets 422."""
+    asset_id = _get_plant_a_asset_id(client, admin)
+    key = "mismatch-body-key-003"
+    headers = {**production, "X-Idempotency-Key": key}
+
+    r1 = client.post(
+        "/api/requests",
+        headers=headers,
+        json={"asset_id": asset_id, "title": "Original summary", "category": "breakdown", "severity": "high"},
+    )
+    assert r1.status_code == 201, r1.text
+
+    r2 = client.post(
+        "/api/requests",
+        headers=headers,
+        json={"asset_id": asset_id, "title": "Tampered different summary", "category": "breakdown", "severity": "high"},
+    )
+    assert r2.status_code == 422
+    assert "different request" in r2.json()["detail"].lower()
+
+
+def test_unauthenticated_idempotency_requests_are_not_cached(client):
+    """Middleware skips idempotency when there is no valid Bearer JWT."""
+    headers = {"X-Idempotency-Key": "unauth-key-004"}
+    r1 = client.post("/api/login", headers=headers, json={"email": "nobody@cmms.test", "password": "wrong"})
+    r2 = client.post("/api/login", headers=headers, json={"email": "nobody@cmms.test", "password": "different"})
+    assert r1.status_code == 401
+    assert r2.status_code == 401
+    assert r2.headers.get("X-Idempotent-Replay") is None
+
+
+def test_production_startup_requires_strong_secret_and_explicit_cors():
+    """Production startup exits with clear error when CMMS_SECRET or CORS_ORIGINS is missing/insecure."""
+    base_env = os.environ.copy()
+    base_env["CMMS_ENV"] = "production"
+
+    # 1. Missing CMMS_SECRET in production -> fails clearly
+    env_no_sec = base_env.copy()
+    env_no_sec.pop("CMMS_SECRET", None)
+    env_no_sec["CORS_ORIGINS"] = "https://example.com"
+    proc1 = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=BACKEND_DIR,
+        env=env_no_sec,
+        capture_output=True,
+        text=True,
+    )
+    assert proc1.returncode != 0
+    assert "CMMS_SECRET" in proc1.stderr
+
+    # 2. Placeholder / short CMMS_SECRET in production -> fails clearly
+    env_bad_sec = base_env.copy()
+    env_bad_sec["CMMS_SECRET"] = "change-me-in-production"
+    env_bad_sec["CORS_ORIGINS"] = "https://example.com"
+    proc2 = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=BACKEND_DIR,
+        env=env_bad_sec,
+        capture_output=True,
+        text=True,
+    )
+    assert proc2.returncode != 0
+    assert "CMMS_SECRET" in proc2.stderr
+
+    # 3. Wildcard CORS_ORIGINS in production -> fails clearly
+    env_bad_cors = base_env.copy()
+    env_bad_cors["CMMS_SECRET"] = "prod-valid-secret-that-is-longer-than-32-chars!"
+    env_bad_cors["CORS_ORIGINS"] = "*"
+    proc3 = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=BACKEND_DIR,
+        env=env_bad_cors,
+        capture_output=True,
+        text=True,
+    )
+    assert proc3.returncode != 0
+    assert "CORS_ORIGINS" in proc3.stderr
+
+
+def test_development_ephemeral_secret_warning_and_uniqueness():
+    """Dev mode without CMMS_SECRET generates unique per-process random secrets and logs WARNING."""
+    env = os.environ.copy()
+    env["CMMS_ENV"] = "development"
+    env.pop("CMMS_SECRET", None)
+
+    cmd = "import logging; logging.basicConfig(level=logging.WARNING); from app import security; print('SECRET:' + security.SECRET)"
+    p1 = subprocess.run([sys.executable, "-c", cmd], cwd=BACKEND_DIR, env=env, capture_output=True, text=True)
+    p2 = subprocess.run([sys.executable, "-c", cmd], cwd=BACKEND_DIR, env=env, capture_output=True, text=True)
+    assert p1.returncode == 0 and p2.returncode == 0
+    assert "WARNING" in p1.stderr and "ephemeral" in p1.stderr.lower()
+    s1 = [line for line in p1.stdout.splitlines() if line.startswith("SECRET:")][0]
+    s2 = [line for line in p2.stdout.splitlines() if line.startswith("SECRET:")][0]
+    assert s1 != s2 and len(s1) >= 40
+
+
+def test_login_and_reset_rate_limiting_and_window_reset(client, monkeypatch):
+    """Rate limit blocks 11th attempt with 429 + Retry-After, separates emails, honors proxy trust, resets after 5m."""
+    main_mod._reset_rate_limit_state()
+    monkeypatch.setenv("CMMS_RATE_LIMIT_DISABLED", "0")
+    monkeypatch.setenv("TRUSTED_PROXY", "0")
+
+    fake_now = [1_700_000_000.0]
+    monkeypatch.setattr(main_mod, "_rate_limit_now", lambda: fake_now[0])
+
+    # 1. 10 attempts for email A -> 401; 11th attempt -> 429 with Retry-After
+    for _ in range(10):
+        r = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
+        assert r.status_code == 401
+
+    r11 = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
+    assert r11.status_code == 429
+    assert int(r11.headers["Retry-After"]) >= 1
+
+    # 2. Different email from the SAME IP is counted separately (does not 429)
+    r_other = client.post("/api/login", json={"email": "rl_user_b@cmms.test", "password": "wrong"})
+    assert r_other.status_code == 401
+
+    # 3. Spoofed X-Forwarded-For is ignored when TRUSTED_PROXY=0
+    r_spoof = client.post(
+        "/api/login",
+        headers={"X-Forwarded-For": "203.0.113.50"},
+        json={"email": "rl_user_a@cmms.test", "password": "wrong"},
+    )
+    assert r_spoof.status_code == 429
+
+    # 4. With TRUSTED_PROXY=1, a different forwarded IP has its own bucket
+    monkeypatch.setenv("TRUSTED_PROXY", "1")
+    r_proxy = client.post(
+        "/api/login",
+        headers={"X-Forwarded-For": "203.0.113.50"},
+        json={"email": "rl_user_a@cmms.test", "password": "wrong"},
+    )
+    assert r_proxy.status_code == 401
+
+    # 5. Advancing past 5 minutes (300s) resets window cleanly
+    fake_now[0] += 301.0
+    r_after_window = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
+    assert r_after_window.status_code == 401
+
+    # 6. POST /api/auth/reset-password is also limited to 10 attempts / 5 min
+    main_mod._reset_rate_limit_state()
+    tech_hdrs = login(client, "tech@cmms.test", "Tech@123")
+    for _ in range(10):
+        rr = client.post("/api/auth/reset-password", headers=tech_hdrs, json={"new_password": "123"})
+        assert rr.status_code == 400
+    rr11 = client.post("/api/auth/reset-password", headers=tech_hdrs, json={"new_password": "123"})
+    assert rr11.status_code == 429
+    assert int(rr11.headers["Retry-After"]) >= 1
+    main_mod._reset_rate_limit_state()

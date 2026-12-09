@@ -1,7 +1,12 @@
 import asyncio
+import base64
+import hashlib
 import json
+import math
 import os
 import shutil
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
@@ -16,11 +21,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select, update, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import models as m
 from .db import Base, SessionLocal, engine, get_db, utcnow
 from .security import (
+    CMMS_ENV,
     DEFAULT_BUILTIN_ROLES,
     MENUS,
     PERMISSIONS,
@@ -28,6 +35,7 @@ from .security import (
     PRIVILEGE_GROUPS,
     assert_same_tenant,
     current_user,
+    decode_token_user_id,
     hash_password,
     is_admin_user,
     load_in_tenant,
@@ -178,40 +186,268 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-cors_origins_env = os.getenv("CORS_ORIGINS", "*")
+def _resolve_cors_settings() -> tuple[list[str], bool]:
+    """Parse CORS_ORIGINS; disallow '*' or empty list in production."""
+    raw = (os.getenv("CORS_ORIGINS", "") or "").strip()
+    if CMMS_ENV == "production":
+        origins = [o.strip() for o in raw.split(",") if o.strip()]
+        if not origins or "*" in origins:
+            raise RuntimeError(
+                "Invalid CORS_ORIGINS for production: must be a non-empty comma-separated list without '*'."
+            )
+        return origins, True
+
+    if not raw:
+        origins = ["http://localhost:5173"]
+    else:
+        origins = [o.strip() for o in raw.split(",") if o.strip()] or ["http://localhost:5173"]
+    allow_creds = "*" not in origins
+    return origins, allow_creds
+
+
+_cors_origins, _cors_credentials = _resolve_cors_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if cors_origins_env == "*" else [o.strip() for o in cors_origins_env.split(",") if o.strip()],
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-_IDEMPOTENCY_CACHE: dict[str, tuple[int, bytes, str]] = {}
+_IDEMPOTENCY_TTL_HOURS = 24
+_REDIS_CLIENT = None
+_REDIS_CHECKED = False
+
+
+def _get_redis_client():
+    global _REDIS_CLIENT, _REDIS_CHECKED
+    if _REDIS_CHECKED:
+        return _REDIS_CLIENT
+    _REDIS_CHECKED = True
+    redis_url = (os.getenv("REDIS_URL", "") or "").strip()
+    if not redis_url:
+        return None
+    try:
+        import redis  # type: ignore
+        _REDIS_CLIENT = redis.Redis.from_url(redis_url, decode_responses=False)
+    except Exception:
+        _REDIS_CLIENT = None
+    return _REDIS_CLIENT
+
+
+def _cache_get_idempotency(user_id: int, key_hash: str) -> dict | None:
+    rds = _get_redis_client()
+    if rds is not None:
+        raw = rds.get(f"cmms:idem:{user_id}:{key_hash}")
+        if not raw:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+        return {
+            "request_hash": doc["request_hash"],
+            "status_code": int(doc["status_code"]),
+            "response_body": base64.b64decode(doc["response_body_b64"]),
+            "content_type": doc.get("content_type") or "application/json",
+        }
+
+    cutoff = utcnow() - timedelta(hours=_IDEMPOTENCY_TTL_HOURS)
+    with SessionLocal() as idem_db:
+        # Opportunistically delete entries older than 24h instead of global clearing
+        idem_db.execute(delete(m.IdempotencyKey).where(m.IdempotencyKey.created_at < cutoff))
+        idem_db.commit()
+        rec = idem_db.scalar(
+            select(m.IdempotencyKey).where(
+                m.IdempotencyKey.user_id == user_id,
+                m.IdempotencyKey.key_hash == key_hash,
+            )
+        )
+        if not rec:
+            return None
+        return {
+            "request_hash": rec.request_hash,
+            "status_code": rec.status_code,
+            "response_body": bytes(rec.response_body),
+            "content_type": rec.content_type or "application/json",
+        }
+
+
+def _cache_set_idempotency(
+    user_id: int,
+    key_hash: str,
+    request_hash: str,
+    status_code: int,
+    body_bytes: bytes,
+    content_type: str,
+) -> None:
+    rds = _get_redis_client()
+    if rds is not None:
+        payload = json.dumps({
+            "request_hash": request_hash,
+            "status_code": status_code,
+            "response_body_b64": base64.b64encode(body_bytes).decode("ascii"),
+            "content_type": content_type,
+        }).encode("utf-8")
+        rds.set(f"cmms:idem:{user_id}:{key_hash}", payload, ex=_IDEMPOTENCY_TTL_HOURS * 3600)
+        return
+
+    with SessionLocal() as idem_db:
+        idem_db.add(
+            m.IdempotencyKey(
+                user_id=user_id,
+                key_hash=key_hash,
+                request_hash=request_hash,
+                status_code=status_code,
+                response_body=body_bytes,
+                content_type=content_type,
+                created_at=utcnow(),
+            )
+        )
+        try:
+            idem_db.commit()
+        except IntegrityError:
+            idem_db.rollback()
 
 
 @app.middleware("http")
 async def offline_sync_idempotency_middleware(request: Request, call_next):
-    """Deduplicate replayed offline queue mutations carrying X-Idempotency-Key (TC-013)."""
-    idem_key = request.headers.get("X-Idempotency-Key")
+    """Per-user persistent deduplication for replayed mutations with X-Idempotency-Key."""
+    idem_key = (request.headers.get("X-Idempotency-Key") or "").strip()
     if not idem_key or request.method not in ("POST", "PUT", "PATCH"):
         return await call_next(request)
-    cache_key = f"{request.headers.get('Authorization', '')[:32]}:{request.method}:{request.url.path}:{idem_key}"
-    if cache_key in _IDEMPOTENCY_CACHE:
-        status_code, raw_body, media_type = _IDEMPOTENCY_CACHE[cache_key]
+
+    auth_hdr = request.headers.get("Authorization") or ""
+    token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else None
+    user_id = decode_token_user_id(token)
+    if user_id is None:
+        # Never cache or deduplicate unauthenticated / invalid-token calls
+        return await call_next(request)
+
+    req_bytes = await request.body()
+
+    async def _rearm_receive():
+        return {"type": "http.request", "body": req_bytes, "more_body": False}
+
+    request._receive = _rearm_receive
+
+    key_hash = hashlib.sha256(f"{request.method}:{request.url.path}:{idem_key}".encode("utf-8")).hexdigest()
+    request_hash = hashlib.sha256(req_bytes).hexdigest()
+
+    cached = _cache_get_idempotency(user_id, key_hash)
+    if cached is not None:
+        if cached["request_hash"] != request_hash:
+            return Response(
+                content=json.dumps({"detail": "Idempotency key reused with a different request."}),
+                status_code=422,
+                media_type="application/json",
+            )
         return Response(
-            content=raw_body,
-            status_code=status_code,
-            media_type=media_type,
+            content=cached["response_body"],
+            status_code=cached["status_code"],
+            media_type=cached["content_type"],
             headers={"X-Idempotent-Replay": "true"},
         )
+
     response = await call_next(request)
     if 200 <= response.status_code < 300:
         body_bytes = b"".join([chunk async for chunk in response.body_iterator])
-        if len(_IDEMPOTENCY_CACHE) >= 500:
-            _IDEMPOTENCY_CACHE.clear()
-        _IDEMPOTENCY_CACHE[cache_key] = (response.status_code, body_bytes, response.media_type or "application/json")
+        ctype = response.media_type or "application/json"
+        _cache_set_idempotency(user_id, key_hash, request_hash, response.status_code, body_bytes, ctype)
         return Response(content=body_bytes, status_code=response.status_code, media_type=response.media_type)
     return response
+
+
+# ---------------------------------------------------------------- AUTH RATE LIMITING
+AUTH_RATE_LIMIT_MAX = 10
+AUTH_RATE_LIMIT_IP_BURST = 50
+AUTH_RATE_LIMIT_WINDOW_SEC = 300
+_RATE_LIMIT_LOCK = threading.Lock()
+_AUTH_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def _rate_limit_now() -> float:
+    return time.time()
+
+
+def _reset_rate_limit_state() -> None:
+    with _RATE_LIMIT_LOCK:
+        _AUTH_RATE_BUCKETS.clear()
+
+
+def get_client_ip(request: Request) -> str:
+    if (os.getenv("TRUSTED_PROXY", "") or "").strip() == "1":
+        xff = request.headers.get("X-Forwarded-For", "")
+        if xff:
+            first_ip = xff.split(",")[0].strip()
+            if first_ip:
+                return first_ip
+    return request.client.host if request.client else "unknown"
+
+
+def _consume_rate_bucket(bucket_key: str, limit: int, window_sec: int, now: float) -> tuple[bool, int]:
+    rds = _get_redis_client()
+    if rds is not None:
+        r_key = f"cmms:rl:{bucket_key}"
+        cutoff = now - window_sec
+        pipe = rds.pipeline()
+        pipe.zremrangebyscore(r_key, 0, cutoff)
+        pipe.zcard(r_key)
+        _, current_count = pipe.execute()
+        if int(current_count or 0) >= limit:
+            oldest = rds.zrange(r_key, 0, 0, withscores=True)
+            earliest = float(oldest[0][1]) if oldest else now
+            retry_after = max(1, int(math.ceil(earliest + window_sec - now)))
+            return False, retry_after
+        member = f"{now}:{uuid.uuid4().hex[:8]}"
+        pipe2 = rds.pipeline()
+        pipe2.zadd(r_key, {member: now})
+        pipe2.expire(r_key, window_sec)
+        pipe2.execute()
+        return True, 0
+
+    cutoff = now - window_sec
+    with _RATE_LIMIT_LOCK:
+        hits = [ts for ts in _AUTH_RATE_BUCKETS.get(bucket_key, []) if ts > cutoff]
+        if len(hits) >= limit:
+            _AUTH_RATE_BUCKETS[bucket_key] = hits
+            retry_after = max(1, int(math.ceil(hits[0] + window_sec - now)))
+            return False, retry_after
+        hits.append(now)
+        _AUTH_RATE_BUCKETS[bucket_key] = hits
+        return True, 0
+
+
+def enforce_auth_rate_limit(scope_name: str, request: Request, identifier: str) -> None:
+    """Enforce 10 attempts / 5 min per (IP, email) + 50/5m IP burst cap with Retry-After."""
+    if (os.getenv("CMMS_RATE_LIMIT_DISABLED", "") or "").strip() == "1":
+        return
+    ip = get_client_ip(request)
+    ident = (identifier or "").strip().lower() or "anonymous"
+    now = _rate_limit_now()
+
+    ok_pair, retry_pair = _consume_rate_bucket(
+        f"{scope_name}:pair:{ip}:{ident}",
+        AUTH_RATE_LIMIT_MAX,
+        AUTH_RATE_LIMIT_WINDOW_SEC,
+        now,
+    )
+    if not ok_pair:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many attempts. Try again in {retry_pair} seconds.",
+            headers={"Retry-After": str(retry_pair)},
+        )
+
+    ok_ip, retry_ip = _consume_rate_bucket(
+        f"{scope_name}:ip:{ip}",
+        AUTH_RATE_LIMIT_IP_BURST,
+        AUTH_RATE_LIMIT_WINDOW_SEC,
+        now,
+    )
+    if not ok_ip:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many attempts from this IP. Try again in {retry_ip} seconds.",
+            headers={"Retry-After": str(retry_ip)},
+        )
 
 
 @app.get("/api/uat/readiness")
@@ -722,8 +958,9 @@ class LoginIn(BaseModel):
 
 
 @app.post("/api/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     req_email = body.email.strip().lower()
+    enforce_auth_rate_limit("login", request, req_email)
     user = db.scalar(select(m.User).where(func.lower(m.User.email) == req_email))
     if not user and req_email in ("super@cmms.test", "superadmin@cmms.test"):
         user = db.scalar(select(m.User).where(func.lower(m.User.email).in_(["superadmin@cmms.test", "super@cmms.test"])))
@@ -767,9 +1004,11 @@ class SelfPasswordResetIn(BaseModel):
 @app.post("/api/auth/reset-password")
 def self_reset_password(
     body: SelfPasswordResetIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
+    enforce_auth_rate_limit("reset_password", request, user.email)
     new_pw = body.new_password.strip()
     if len(new_pw) < 6:
         raise HTTPException(400, "New password must be at least 6 characters long.")

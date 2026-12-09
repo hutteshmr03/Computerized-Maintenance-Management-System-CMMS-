@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta
@@ -12,9 +13,43 @@ from sqlalchemy.orm import Session
 from .db import apply_pg_rls_context, get_db, utcnow
 from .models import User
 
-SECRET = os.getenv("CMMS_SECRET", "change-me-in-production")
+_logger = logging.getLogger("cmms.security")
+_WEAK_SECRETS = {"", "change-me-in-production", "your-strong-random-secret-here"}
+
+
+def _resolve_jwt_secret() -> tuple[str, str]:
+    env = (os.getenv("CMMS_ENV", "development") or "development").strip().lower()
+    raw_secret = (os.getenv("CMMS_SECRET", "") or "").strip()
+    if env == "production":
+        if not raw_secret or len(raw_secret) < 32 or raw_secret in _WEAK_SECRETS:
+            raise RuntimeError(
+                "Invalid CMMS_SECRET for production: set CMMS_SECRET to a strong random secret of at least 32 characters."
+            )
+        return env, raw_secret
+    if not raw_secret or raw_secret in _WEAK_SECRETS:
+        _logger.warning(
+            "CMMS_SECRET is not configured; generated an ephemeral per-process secret for '%s'. "
+            "All issued JWT tokens will be invalidated on restart.",
+            env,
+        )
+        return env, secrets.token_urlsafe(48)
+    return env, raw_secret
+
+
+CMMS_ENV, SECRET = _resolve_jwt_secret()
 ALGO = "HS256"
 bearer = HTTPBearer(auto_error=False)
+
+
+def decode_token_user_id(token: str | None) -> int | None:
+    """Decode and verify a Bearer JWT, returning the numeric user_id or None if invalid."""
+    if not token:
+        return None
+    try:
+        data = jwt.decode(token, SECRET, algorithms=[ALGO])
+        return int(data["sub"])
+    except (jwt.PyJWTError, KeyError, TypeError, ValueError):
+        return None
 
 # Comprehensive RBAC for German Industrial Enterprise CMMS (DIN 31051, EN 13306, ISO 55001)
 PERMISSIONS = {

@@ -9,5 +9,11 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: CMMS_ENV
+        value: production
+      - key: CMMS_SECRET
+        generateValue: true
       - key: CORS_ORIGINS
-        value: "*"
+        value: https://computerized-maintenance-management.vercel.app
+      - key: TRUSTED_PROXY
+        value: "1"

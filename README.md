@@ -16,6 +16,8 @@ python -m uvicorn app.main:app --reload --port 8000
 
 The first run seeds the database with demo data automatically (`cmms.db` created in `backend/`).
 
+> **Security Note:** Seeded demo user credentials (`@cmms.test`) are strictly for local/development testing and **must be changed or removed in any real or production deployment**.
+
 ### 2. Frontend (dev mode)
 
 ```bash
