@@ -295,3 +295,32 @@ def test_login_and_reset_rate_limiting_and_window_reset(client, monkeypatch):
     assert rr51.status_code == 429
     assert int(rr51.headers["Retry-After"]) >= 1
     main_mod._reset_rate_limit_state()
+
+
+def test_app_boots_on_empty_database(tmp_path):
+    """App lifespan creates schema and boots cleanly on a brand-new empty DB without running alembic CLI first."""
+    empty_db = tmp_path / "empty_boot.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite:///{empty_db.as_posix()}"
+    env["CMMS_ENV"] = "production"
+    env["CMMS_SECRET"] = "boot-test-secret-with-more-than-thirty-two-characters"
+    env["CORS_ORIGINS"] = "https://computerized-maintenance-management.vercel.app"
+
+    script = "\n".join([
+        "from fastapi.testclient import TestClient",
+        "import app.main as m",
+        "with TestClient(m.app) as c:",
+        "    h = c.get('/api/health')",
+        "    assert h.status_code == 200, h.text",
+        "    l = c.post('/api/login', json={'email': 'tech@cmms.test', 'password': 'Tech@123'})",
+        "    assert l.status_code == 200, l.text",
+    ])
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert empty_db.exists()

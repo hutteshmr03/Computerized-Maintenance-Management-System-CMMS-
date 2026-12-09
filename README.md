@@ -69,6 +69,11 @@ Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_ap
 - Set `TRUSTED_PROXY=1` when deployed behind a reverse proxy (e.g., Render). When `TRUSTED_PROXY=0` (default), `X-Forwarded-For` is ignored and `request.client.host` is used directly.
 - Set `TRUSTED_PROXY_HOPS=1` (default) to extract the real client IP appended `TRUSTED_PROXY_HOPS` positions from the **right** of `X-Forwarded-For` (Render only = `1`; add `1` more for each additional trusted proxy sitting in front, e.g., CDN/WAF -> Render = `2`). Anything to the left of that position is treated as untrusted client input and ignored.
 
+### Empty-Database Boot & Render Startup (`render.yaml`)
+
+- `render.yaml` launches `uvicorn app.main:app --host 0.0.0.0 --port $PORT` directly without pre-running `alembic upgrade head`.
+- `app.main` runs `run_all_migrations()` and `Base.metadata.create_all(engine)` inside its FastAPI `lifespan`, so the app boots and initializes schema cleanly on an empty database (whereas standalone `alembic upgrade head` on an empty DB fails at revision `0002` with `NoSuchTableError: users`). For pre-existing PostgreSQL databases managed via Alembic, create/stamp tables before upgrading.
+
 ---
 
 ## Project structure
