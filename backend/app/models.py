@@ -163,6 +163,28 @@ class AssetDocument(Base):
     notes: Mapped[str] = mapped_column(Text, default="")
 
 
+class SOPDocument(Base):
+    """Controlled Standard Operating Procedures (SOP) with approval & revision workflow (SCR-054)."""
+    __tablename__ = "sop_documents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sop_code: Mapped[str] = mapped_column(String(40), unique=True)
+    title: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(60), default="Maintenance")
+    asset_id: Mapped[int | None] = mapped_column(ForeignKey("assets.id"), nullable=True)
+    asset: Mapped[Asset | None] = relationship()
+    version: Mapped[str] = mapped_column(String(20), default="1.0")
+    purpose: Mapped[str] = mapped_column(Text, default="")
+    safety_precautions: Mapped[str] = mapped_column(Text, default="")
+    procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft | approved | archived
+    author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
+    approved_by: Mapped[str] = mapped_column(String(100), default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Vendor(Base):
     """External maintenance vendors & spare part suppliers (SCR-048)."""
     __tablename__ = "vendors"

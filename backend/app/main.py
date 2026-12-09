@@ -4369,6 +4369,320 @@ def upload_asset_document(
     return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
 
 
+# ---------------------------------------------------------------- DOCUMENT REGISTER & SOP VAULT (SCR-053, SCR-054)
+def ensure_sops_seeded(db: Session):
+    """Guarantee default industrial SOPs exist in the Document & SOP Vault."""
+    if db.scalar(select(m.SOPDocument.id)):
+        return
+    now = utcnow()
+    today = date.today()
+    sops_seed = [
+        (
+            "SOP-LOTO-001",
+            "415V Electrical & Hydraulic Lockout/Tagout (LOTO) Procedure",
+            "Safety & LOTO",
+            None,
+            "1.0",
+            "Ensure zero-energy mechanical, electrical, and hydraulic isolation prior to invasive maintenance.",
+            "Wear insulated arc-flash gloves (Class 0), safety goggles, and verify zero voltage with calibrated multimeter.",
+            [
+                "Notify Production Supervisor and halt equipment cleanly.",
+                "Isolate main 415V MCC breaker and apply personal padlock & danger tag.",
+                "Bleed residual hydraulic/pneumatic accumulator pressure to 0 bar.",
+                "Perform try-start verification before opening guards or enclosures.",
+            ],
+            "approved",
+            "Anita Manager",
+            "Vikram Quality",
+            now,
+            today + timedelta(days=180),
+        ),
+        (
+            "SOP-COMP-002",
+            "Rotary Screw Compressor 500h Filter & Separator Servicing",
+            "Maintenance",
+            None,
+            "1.2",
+            "Standardize air intake filter, oil separator, and lubricant inspection on plant compressors.",
+            "Allow sump oil temperature to drop below 45°C before draining; depower and tag out starter panel.",
+            [
+                "Record pre-service differential pressure across air/oil separator.",
+                "Inspect and replace intake air filter element if ΔP > 0.5 bar.",
+                "Check synthetic oil sight glass and top up to full mark.",
+                "Verify belt tension, run 10-minute trial load, and inspect for leaks.",
+            ],
+            "approved",
+            "Kiran Engineer",
+            "Anita Manager",
+            now,
+            today + timedelta(days=120),
+        ),
+        (
+            "SOP-CAL-003",
+            "CNC High-Speed Spindle Runout & Vibration Verification",
+            "Quality / GMP",
+            None,
+            "1.0",
+            "Verify ISO 17025 spindle concentricity and bearing vibration limits after overhaul.",
+            "Use certified test arbor; lock spindle jog speed under 300 RPM during dial gauge setup.",
+            [
+                "Mount certified 300mm test mandrel cleanly in HSK-63 taper.",
+                "Measure radial runout at nose (< 2 µm) and 300mm tip (< 5 µm).",
+                "Log vibration spectrum at 6,000 RPM and attach certificate to Asset Vault.",
+            ],
+            "draft",
+            "Kiran Engineer",
+            "",
+            None,
+            today + timedelta(days=30),
+        ),
+    ]
+    for code, title, cat, aid, ver, purp, safe, steps, st, auth, app_by, app_at, rev_d in sops_seed:
+        db.add(
+            m.SOPDocument(
+                sop_code=code,
+                title=title,
+                category=cat,
+                asset_id=aid,
+                version=ver,
+                purpose=purp,
+                safety_precautions=safe,
+                procedure_steps=steps,
+                status=st,
+                author_name=auth,
+                approved_by=app_by,
+                approved_at=app_at,
+                review_due_date=rev_d,
+            )
+        )
+    db.flush()
+
+
+@app.get("/api/documents")
+def list_all_documents(
+    doc_type: str = "",
+    asset_id: int | None = None,
+    q: str = "",
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-053: Plant-wide Document Register across all equipment manuals, certificates, and schematics."""
+    ensure_sops_seeded(db)
+    db.commit()
+
+    stmt = (
+        select(m.AssetDocument)
+        .options(joinedload(m.AssetDocument.asset))
+        .order_by(m.AssetDocument.uploaded_at.desc(), m.AssetDocument.id.desc())
+    )
+    if doc_type and doc_type != "all":
+        stmt = stmt.where(m.AssetDocument.doc_type == doc_type)
+    if asset_id:
+        stmt = stmt.where(m.AssetDocument.asset_id == asset_id)
+
+    docs = db.scalars(stmt).all()
+    ql = q.strip().lower()
+    items = []
+    for d in docs:
+        if ql and ql not in (d.title or "").lower() and ql not in (d.notes or "").lower() and ql not in (d.asset.name if d.asset else "").lower():
+            continue
+        items.append({
+            "id": d.id,
+            "asset_id": d.asset_id,
+            "asset_code": d.asset.code if d.asset else "",
+            "asset_name": d.asset.name if d.asset else "Equipment",
+            "title": d.title,
+            "doc_type": d.doc_type,
+            "version": d.version,
+            "filename": d.filename,
+            "url": f"/uploads/{d.filename}",
+            "file_size_bytes": d.file_size_bytes,
+            "uploaded_by": d.uploaded_by,
+            "uploaded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
+            "notes": d.notes,
+        })
+
+    all_docs = db.scalars(select(m.AssetDocument)).all()
+    all_sops = db.scalars(select(m.SOPDocument)).all()
+    return {
+        "summary": {
+            "total_docs": len(all_docs),
+            "manuals_count": sum(1 for d in all_docs if d.doc_type in ("manual", "schematic")),
+            "certs_count": sum(1 for d in all_docs if d.doc_type in ("ce_certificate", "calibration")),
+            "total_sops": len(all_sops),
+            "approved_sops": sum(1 for s in all_sops if s.status == "approved"),
+        },
+        "items": items,
+    }
+
+
+@app.post("/api/documents", status_code=201)
+def upload_central_document(
+    file: UploadFile = File(...),
+    asset_id: int = Form(...),
+    title: str = Form(...),
+    doc_type: str = Form("manual"),
+    version: str = Form("1.0"),
+    notes: str = Form(""),
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    perms = get_user_permissions(user, db)
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager") and "doc.manage" not in perms and "*" not in perms:
+        raise HTTPException(403, "Not authorized to upload controlled documents.")
+    asset = db.get(m.Asset, asset_id)
+    if not asset:
+        raise HTTPException(404, "Target equipment not found.")
+
+    ext = Path(file.filename or "").suffix or ".pdf"
+    safe_name = f"doc_{asset.id}_{uuid.uuid4().hex[:8]}{ext}"
+    dest = UPLOAD_DIR / safe_name
+    with dest.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    size = dest.stat().st_size
+
+    doc = m.AssetDocument(
+        asset_id=asset.id,
+        title=title.strip(),
+        doc_type=doc_type.strip(),
+        version=version.strip() or "1.0",
+        filename=safe_name,
+        file_size_bytes=size,
+        uploaded_by=user.name,
+        notes=notes.strip(),
+    )
+    db.add(doc)
+    db.flush()
+    audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.code}")
+    db.commit()
+    return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
+
+
+@app.get("/api/sops")
+def list_sops(
+    status: str = "",
+    category: str = "",
+    asset_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """SCR-054: List Standard Operating Procedures (SOPs)."""
+    ensure_sops_seeded(db)
+    db.commit()
+    stmt = select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)).order_by(m.SOPDocument.sop_code)
+    if status and status != "all":
+        stmt = stmt.where(m.SOPDocument.status == status)
+    if category and category != "all":
+        stmt = stmt.where(m.SOPDocument.category == category)
+    if asset_id:
+        stmt = stmt.where(m.SOPDocument.asset_id == asset_id)
+
+    return [
+        {
+            "id": s.id,
+            "sop_code": s.sop_code,
+            "title": s.title,
+            "category": s.category,
+            "asset_id": s.asset_id,
+            "asset_code": s.asset.code if s.asset else None,
+            "asset_name": s.asset.name if s.asset else "Plant-Wide Standard",
+            "version": s.version,
+            "purpose": s.purpose,
+            "safety_precautions": s.safety_precautions,
+            "procedure_steps": list(s.procedure_steps or []),
+            "status": s.status,
+            "author_name": s.author_name,
+            "approved_by": s.approved_by,
+            "approved_at": s.approved_at.isoformat() if s.approved_at else None,
+            "review_due_date": s.review_due_date.isoformat() if s.review_due_date else None,
+            "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+        }
+        for s in db.scalars(stmt).all()
+    ]
+
+
+class SOPIn(BaseModel):
+    sop_code: str
+    title: str
+    category: str = "Maintenance"
+    asset_id: int | None = None
+    version: str = "1.0"
+    purpose: str = ""
+    safety_precautions: str = ""
+    procedure_steps: list[str] = []
+    review_due_date: date | None = None
+
+
+@app.post("/api/sops", status_code=201)
+def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager"):
+        raise HTTPException(403, "Not authorized to author SOPs.")
+    code = body.sop_code.strip().upper()
+    if not code or not body.title.strip():
+        raise HTTPException(422, "SOP code and title are required.")
+    if db.scalar(select(m.SOPDocument).where(m.SOPDocument.sop_code == code)):
+        raise HTTPException(409, f"SOP code '{code}' already exists.")
+
+    sop = m.SOPDocument(
+        sop_code=code,
+        title=body.title.strip(),
+        category=body.category.strip() or "Maintenance",
+        asset_id=body.asset_id or None,
+        version=body.version.strip() or "1.0",
+        purpose=body.purpose.strip(),
+        safety_precautions=body.safety_precautions.strip(),
+        procedure_steps=[st.strip() for st in body.procedure_steps if st.strip()],
+        status="draft",
+        author_name=user.name,
+        review_due_date=body.review_due_date or (date.today() + timedelta(days=180)),
+    )
+    db.add(sop)
+    db.flush()
+    audit(db, user, "create_sop", "sop_document", sop.id, f"Created {sop.sop_code} v{sop.version}")
+    db.commit()
+    return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version}
+
+
+@app.post("/api/sops/{sop_id}/action/{action}")
+def sop_workflow_action(
+    sop_id: int,
+    action: str,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    sop = db.get(m.SOPDocument, sop_id)
+    if not sop:
+        raise HTTPException(404, "SOP not found.")
+    now = utcnow()
+    if action == "approve":
+        if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager", "plant_head"):
+            raise HTTPException(403, "Only Maintenance Manager, Quality Manager, Plant Head, or Admin can approve SOPs.")
+        sop.status = "approved"
+        sop.approved_by = user.name
+        sop.approved_at = now
+    elif action == "revise":
+        if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager"):
+            raise HTTPException(403, "Not authorized to revise SOPs.")
+        parts = (sop.version or "1.0").split(".")
+        try:
+            minor = int(parts[-1]) + 1
+            sop.version = f"{parts[0]}.{minor}"
+        except Exception:
+            sop.version = f"{sop.version}.1"
+        sop.status = "draft"
+    elif action == "archive":
+        if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager"):
+            raise HTTPException(403, "Not authorized to archive SOPs.")
+        sop.status = "archived"
+    else:
+        raise HTTPException(422, "Invalid SOP action. Use approve, revise, or archive.")
+
+    sop.updated_at = now
+    audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})")
+    db.commit()
+    return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version, "approved_by": sop.approved_by}
+
+
 # ---------------------------------------------------------------- VENDOR REGISTER, AMC, WARRANTY & COSTING (SCR-048 to SCR-052)
 def ensure_vendors_seeded(db: Session):
     """Guarantee default industrial service vendors exist and backfill contract numbers."""

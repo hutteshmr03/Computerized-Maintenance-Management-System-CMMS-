@@ -1,0 +1,527 @@
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { api, resolveUrl } from '../api'
+import { useAuth } from '../auth.jsx'
+import {
+  Empty,
+  ErrorNote,
+  Loading,
+  Modal,
+  fmtDate,
+  fmtDateTime,
+  useLoad,
+  useToast,
+} from '../ui.jsx'
+
+const DOC_TYPES = {
+  manual: { label: 'Manual', bg: '#eff6ff', color: '#1d4ed8' },
+  ce_certificate: { label: 'CE Certificate', bg: '#ecfdf5', color: '#047857' },
+  calibration: { label: 'Calibration', bg: '#f5f3ff', color: '#6d28d9' },
+  schematic: { label: 'Schematic', bg: '#fffbeb', color: '#b45309' },
+  report: { label: 'Report', bg: '#f1f5f9', color: '#475569' },
+}
+
+const SOP_STATUS = {
+  approved: { label: 'Approved', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
+  draft: { label: 'Draft / Review', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
+  archived: { label: 'Archived', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+}
+
+function fmtSize(bytes) {
+  const b = Number(bytes || 0)
+  if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`
+  return `${b} B`
+}
+
+export default function Documents() {
+  const { user } = useAuth()
+  const toast = useToast()
+  const canUpload = ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer', 'quality_manager'].includes(user?.role)
+  const canApproveSop = ['admin', 'super_admin', 'maintenance_manager', 'quality_manager', 'plant_head'].includes(user?.role)
+
+  const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
+  const { data: sops, reload: reloadSops } = useLoad(() => api.get('/api/sops'), [])
+  const { data: assets } = useLoad(() => api.get('/api/assets'), [])
+
+  const [tab, setTab] = useState('docs') // docs | sops
+  const [docTypeFilter, setDocTypeFilter] = useState('all')
+  const [sopStatusFilter, setSopStatusFilter] = useState('all')
+  const [searchTerm, setSearchTerm] = useState('')
+
+  const [showUploadModal, setShowUploadModal] = useState(false)
+  const [showSopModal, setShowSopModal] = useState(false)
+  const [viewSop, setViewSop] = useState(null)
+
+  const reloadAll = () => {
+    reload()
+    reloadSops()
+  }
+
+  const handleSopAction = async (sopId, action) => {
+    try {
+      const res = await api.post(`/api/sops/${sopId}/action/${action}`, {})
+      toast(`SOP ${res.sop_code} is now ${res.status} (v${res.version}).`, 'ok')
+      reloadAll()
+      if (viewSop && viewSop.id === sopId) {
+        setViewSop(null)
+      }
+    } catch (e) {
+      toast(e.message || 'Failed to update SOP', 'bad')
+    }
+  }
+
+  const sum = docsData?.summary || {}
+  const allDocs = docsData?.items || []
+  const allSops = sops || []
+
+  const filteredDocs = allDocs.filter((d) => {
+    const q = searchTerm.trim().toLowerCase()
+    const matchType = docTypeFilter === 'all' || d.doc_type === docTypeFilter
+    const matchQ =
+      !q ||
+      d.title?.toLowerCase().includes(q) ||
+      d.asset_name?.toLowerCase().includes(q) ||
+      d.asset_code?.toLowerCase().includes(q) ||
+      d.notes?.toLowerCase().includes(q)
+    return matchType && matchQ
+  })
+
+  const filteredSops = allSops.filter((s) => {
+    const q = searchTerm.trim().toLowerCase()
+    const matchSt = sopStatusFilter === 'all' || s.status === sopStatusFilter
+    const matchQ =
+      !q ||
+      s.sop_code?.toLowerCase().includes(q) ||
+      s.title?.toLowerCase().includes(q) ||
+      s.category?.toLowerCase().includes(q)
+    return matchSt && matchQ
+  })
+
+  return (
+    <div className="stack" style={{ maxWidth: '100%' }}>
+      {/* Header */}
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700 }}>
+            Document &amp; SOP Vault
+          </h1>
+          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px' }}>
+            Controlled equipment manuals, CE certificates, schematics &amp; Standard Operating Procedures with version control (SCR-053 &amp; SCR-054).
+          </p>
+        </div>
+
+        <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+          {canUpload && (
+            <button type="button" className="bt" onClick={() => setShowUploadModal(true)}>
+              + Upload Document
+            </button>
+          )}
+          {canUpload && (
+            <button type="button" className="bt p" style={{ fontWeight: 600 }} onClick={() => setShowSopModal(true)}>
+              + Author New SOP
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="kpi-grid">
+        <div className="kp" style={{ borderTopColor: '#2563eb' }}>
+          <span>Controlled Documents</span>
+          <b>{sum.total_docs ?? allDocs.length}</b>
+          <div className="small muted">{sum.manuals_count ?? 0} manuals &amp; schematics</div>
+        </div>
+        <div className="kp" style={{ borderTopColor: '#059669' }}>
+          <span>Approved SOPs</span>
+          <b>{sum.approved_sops ?? 0}</b>
+          <div className="small muted">{sum.total_sops ?? allSops.length} total standard procedures</div>
+        </div>
+        <div className="kp" style={{ borderTopColor: '#7c3aed' }}>
+          <span>Certificates &amp; Calibration</span>
+          <b>{sum.certs_count ?? 0}</b>
+          <div className="small muted">CE &amp; ISO 17025 compliance files</div>
+        </div>
+        <div className="kp" style={{ borderTopColor: '#d97706' }}>
+          <span>SOPs Under Review</span>
+          <b>{allSops.filter((s) => s.status === 'draft').length}</b>
+          <div className="small muted">Awaiting QA / Manager sign-off</div>
+        </div>
+      </div>
+
+      {/* Mode Tabs */}
+      <div className="chips" role="tablist" aria-label="Document Vault views" style={{ marginBottom: '2px' }}>
+        <button type="button" className="chip" aria-pressed={tab === 'docs'} onClick={() => setTab('docs')}>
+          📁 Document Register (SCR-053)
+        </button>
+        <button type="button" className="chip" aria-pressed={tab === 'sops'} onClick={() => setTab('sops')}>
+          📘 SOP Management (SCR-054)
+        </button>
+      </div>
+
+      <ErrorNote error={error} />
+
+      {/* TAB 1: DOCUMENT REGISTER (SCR-053) */}
+      {tab === 'docs' && (
+        <>
+          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <select value={docTypeFilter} onChange={(e) => setDocTypeFilter(e.target.value)} style={{ width: 'auto', minWidth: '185px' }}>
+              <option value="all">All Document Types</option>
+              <option value="manual">Manuals</option>
+              <option value="ce_certificate">CE Certificates</option>
+              <option value="calibration">Calibration Reports</option>
+              <option value="schematic">Schematics / Drawings</option>
+              <option value="report">Other Reports</option>
+            </select>
+            <input
+              type="search"
+              placeholder="Search document title, machine..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              style={{ minWidth: '240px', maxWidth: '320px' }}
+            />
+          </div>
+
+          {loading && !docsData && <Loading />}
+          {docsData && filteredDocs.length === 0 && (
+            <Empty title="No documents match your filter">Upload a manual, schematic, or certificate to populate the vault.</Empty>
+          )}
+          {docsData && filteredDocs.length > 0 && (
+            <div className="card table-wrap" style={{ padding: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Document Title</th>
+                    <th>Equipment</th>
+                    <th>Type</th>
+                    <th>Version</th>
+                    <th>Size</th>
+                    <th>Uploaded</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredDocs.map((d) => {
+                    const tm = DOC_TYPES[d.doc_type] || DOC_TYPES.report
+                    return (
+                      <tr key={d.id}>
+                        <td>
+                          <strong>{d.title}</strong>
+                          {d.notes && <div className="small muted">{d.notes}</div>}
+                        </td>
+                        <td>
+                          <Link to={`/assets/${d.asset_id}`} style={{ fontWeight: 600 }}>{d.asset_name}</Link>
+                          <div className="small muted" style={{ fontFamily: 'monospace' }}>{d.asset_code}</div>
+                        </td>
+                        <td>
+                          <span className="b" style={{ background: tm.bg, color: tm.color, fontSize: '11px' }}>
+                            {tm.label}
+                          </span>
+                        </td>
+                        <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>v{d.version}</td>
+                        <td style={{ fontSize: '12px' }}>{fmtSize(d.file_size_bytes)}</td>
+                        <td style={{ fontSize: '12px' }}>
+                          {d.uploaded_by}
+                          <div className="muted">{fmtDateTime(d.uploaded_at)}</div>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <a href={resolveUrl(d.url)} target="_blank" rel="noreferrer" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', textDecoration: 'none' }}>
+                            Open File
+                          </a>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* TAB 2: SOP MANAGEMENT (SCR-054) */}
+      {tab === 'sops' && (
+        <>
+          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div className="chips" style={{ marginBottom: 0 }}>
+              {[
+                ['all', 'All SOPs'],
+                ['approved', 'Approved'],
+                ['draft', 'Draft / Review'],
+                ['archived', 'Archived'],
+              ].map(([k, label]) => (
+                <button key={k} type="button" className="chip" aria-pressed={sopStatusFilter === k} onClick={() => setSopStatusFilter(k)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              placeholder="Search SOP code, title, category..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              style={{ minWidth: '240px', maxWidth: '320px' }}
+            />
+          </div>
+
+          {filteredSops.length === 0 ? (
+            <Empty title="No SOPs match your filter">Click + Author New SOP to create a controlled maintenance procedure.</Empty>
+          ) : (
+            <div className="card table-wrap" style={{ padding: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>SOP Code</th>
+                    <th>Title &amp; Scope</th>
+                    <th>Category</th>
+                    <th>Version</th>
+                    <th>Review Due</th>
+                    <th>Status</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSops.map((s) => {
+                    const sm = SOP_STATUS[s.status] || SOP_STATUS.draft
+                    return (
+                      <tr key={s.id}>
+                        <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{s.sop_code}</td>
+                        <td>
+                          <strong>{s.title}</strong>
+                          <div className="small muted">{s.asset_name} &bull; {(s.procedure_steps || []).length} step(s)</div>
+                        </td>
+                        <td>{s.category}</td>
+                        <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>v{s.version}</td>
+                        <td style={{ fontSize: '12px' }}>{s.review_due_date ? fmtDate(s.review_due_date) : '—'}</td>
+                        <td>
+                          <span className="b" style={{ background: sm.bg, color: sm.color, border: `1px solid ${sm.border}`, fontSize: '11px' }}>
+                            {sm.label}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
+                            View Steps
+                          </button>
+                          {canApproveSop && s.status === 'draft' && (
+                            <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'approve')}>
+                              Approve
+                            </button>
+                          )}
+                          {canUpload && s.status === 'approved' && (
+                            <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'revise')}>
+                              New Rev
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {showUploadModal && (
+        <UploadDocModal
+          assets={assets || []}
+          onClose={() => setShowUploadModal(false)}
+          onSaved={() => {
+            setShowUploadModal(false)
+            reloadAll()
+            toast('Document uploaded to vault.', 'ok')
+          }}
+        />
+      )}
+
+      {showSopModal && (
+        <CreateSopModal
+          assets={assets || []}
+          onClose={() => setShowSopModal(false)}
+          onSaved={() => {
+            setShowSopModal(false)
+            reloadAll()
+            toast('SOP created in Draft status.', 'ok')
+          }}
+        />
+      )}
+
+      {viewSop && (
+        <Modal title={`${viewSop.sop_code} (v${viewSop.version}) — ${viewSop.title}`} onClose={() => setViewSop(null)}>
+          <div className="stack" style={{ gap: '12px' }}>
+            <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
+              <div><strong>Category:</strong> {viewSop.category} &bull; <strong>Scope:</strong> {viewSop.asset_name}</div>
+              <div><strong>Author:</strong> {viewSop.author_name} {viewSop.approved_by ? `• Approved by ${viewSop.approved_by}` : ''}</div>
+            </div>
+            {viewSop.purpose && (
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '12.5px' }}>Purpose &amp; Scope</div>
+                <p style={{ margin: '4px 0 0', fontSize: '13px' }}>{viewSop.purpose}</p>
+              </div>
+            )}
+            {viewSop.safety_precautions && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '8px 12px' }}>
+                <div style={{ fontWeight: 700, fontSize: '12px', color: '#b45309' }}>⚠️ Mandatory Safety / PPE Precautions</div>
+                <div style={{ fontSize: '12.5px', marginTop: '3px' }}>{viewSop.safety_precautions}</div>
+              </div>
+            )}
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '12.5px', marginBottom: '6px' }}>Standard Procedure Steps</div>
+              <ol style={{ margin: 0, paddingLeft: '20px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {(viewSop.procedure_steps || []).map((st, idx) => (
+                  <li key={idx}>{st}</li>
+                ))}
+              </ol>
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
+              {canApproveSop && viewSop.status === 'draft' && (
+                <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
+                  Approve &amp; Publish SOP
+                </button>
+              )}
+              <button type="button" className="bt" onClick={() => setViewSop(null)}>Close</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </div>
+  )
+}
+
+function UploadDocModal({ assets, onClose, onSaved }) {
+  const [assetId, setAssetId] = useState(assets[0]?.id ? String(assets[0].id) : '')
+  const [title, setTitle] = useState('')
+  const [docType, setDocType] = useState('manual')
+  const [version, setVersion] = useState('1.0')
+  const [notes, setNotes] = useState('')
+  const [file, setFile] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const submit = async (e) => {
+    e.preventDefault()
+    if (!file) {
+      setErr('Please choose a file to upload.')
+      return
+    }
+    setSaving(true)
+    setErr('')
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      form.append('asset_id', assetId)
+      form.append('title', title)
+      form.append('doc_type', docType)
+      form.append('version', version)
+      form.append('notes', notes)
+      await api.upload('/api/documents', form)
+      onSaved()
+    } catch (ex) {
+      setErr(ex.message || 'Upload failed')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="Upload Controlled Document (SCR-053)" onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <ErrorNote error={err} />
+        <div className="field">
+          <label>Equipment *</label>
+          <select required value={assetId} onChange={(e) => setAssetId(e.target.value)}>
+            {assets.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
+          </select>
+        </div>
+        <div className="grid2">
+          <div className="field"><label>Document Title *</label><input required placeholder="e.g. Hydraulic Circuit Diagram" value={title} onChange={(e) => setTitle(e.target.value)} /></div>
+          <div className="field">
+            <label>Document Type</label>
+            <select value={docType} onChange={(e) => setDocType(e.target.value)}>
+              <option value="manual">Equipment Manual</option>
+              <option value="ce_certificate">CE Certificate</option>
+              <option value="calibration">Calibration Report</option>
+              <option value="schematic">Electrical / Hydraulic Schematic</option>
+              <option value="report">Inspection Report</option>
+            </select>
+          </div>
+          <div className="field"><label>Version</label><input value={version} onChange={(e) => setVersion(e.target.value)} /></div>
+          <div className="field"><label>File *</label><input required type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} /></div>
+        </div>
+        <div className="field"><label>Notes</label><input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Revision notes or standard ref..." /></div>
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt p" disabled={saving}>{saving ? 'Uploading…' : 'Upload Document'}</button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
+function CreateSopModal({ assets, onClose, onSaved }) {
+  const [f, setF] = useState({ sop_code: '', title: '', category: 'Maintenance', asset_id: '', version: '1.0', purpose: '', safety_precautions: '', stepsText: '' })
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    setErr('')
+    try {
+      await api.post('/api/sops', {
+        sop_code: f.sop_code,
+        title: f.title,
+        category: f.category,
+        asset_id: f.asset_id ? Number(f.asset_id) : null,
+        version: f.version,
+        purpose: f.purpose,
+        safety_precautions: f.safety_precautions,
+        procedure_steps: f.stepsText.split('\n').map((x) => x.trim()).filter(Boolean),
+      })
+      onSaved()
+    } catch (ex) {
+      setErr(ex.message || 'Failed to save SOP')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="Author Standard Operating Procedure (SCR-054)" onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <ErrorNote error={err} />
+        <div className="grid2">
+          <div className="field"><label>SOP Code *</label><input required placeholder="e.g. SOP-HYD-004" value={f.sop_code} onChange={(e) => setF({ ...f, sop_code: e.target.value })} /></div>
+          <div className="field"><label>Version</label><input value={f.version} onChange={(e) => setF({ ...f, version: e.target.value })} /></div>
+        </div>
+        <div className="field"><label>SOP Title *</label><input required placeholder="e.g. Hydraulic Press Seal Replacement SOP" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} /></div>
+        <div className="grid2">
+          <div className="field">
+            <label>Category</label>
+            <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
+              <option value="Maintenance">Maintenance</option>
+              <option value="Safety & LOTO">Safety &amp; LOTO</option>
+              <option value="Calibration">Calibration</option>
+              <option value="Quality / GMP">Quality / GMP</option>
+              <option value="Emergency">Emergency</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Linked Equipment (Optional)</label>
+            <select value={f.asset_id} onChange={(e) => setF({ ...f, asset_id: e.target.value })}>
+              <option value="">Plant-Wide Standard</option>
+              {assets.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="field"><label>Safety / PPE Precautions</label><input value={f.safety_precautions} onChange={(e) => setF({ ...f, safety_precautions: e.target.value })} placeholder="e.g. Wear arc-flash PPE & lock out 415V breaker" /></div>
+        <div className="field"><label>Procedure Steps (One step per line)</label><textarea rows="4" value={f.stepsText} onChange={(e) => setF({ ...f, stepsText: e.target.value })} placeholder="Step 1: Isolate power&#10;Step 2: Depressurize line&#10;Step 3: Replace seal" /></div>
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Save Draft SOP'}</button>
+        </div>
+      </form>
+    </Modal>
+  )
+}

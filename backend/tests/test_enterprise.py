@@ -1176,6 +1176,81 @@ def test_vendor_amc_warranty_and_costing_summary(client):
     assert any(cc["code"] == "CC-CNC-TEST" for cc in cdata["cost_centres"])
 
 
+def test_document_register_and_sop_vault_workflow(client):
+    """Verify SCR-053 central Document Register and SCR-054 SOP authoring, approval, and revisioning."""
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    engineer = login(client, "engineer@cmms.test", "Engineer@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    # 1. SCR-053: Central Document Register & upload RBAC
+    docs_res = client.get("/api/documents", headers=manager)
+    assert docs_res.status_code == 200, docs_res.text
+    assert "summary" in docs_res.json()
+
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post(
+        "/api/assets",
+        headers=manager,
+        json={"name": "Hydraulic Press Docs-Test", "location_id": loc_id, "criticality": "A"},
+    ).json()
+
+    forb_up = client.post(
+        "/api/documents",
+        headers=auditor,
+        data={"asset_id": str(asset["id"]), "title": "Unauthorized", "doc_type": "schematic", "version": "1.0"},
+        files={"file": ("unauth.pdf", b"%PDF-1.4 dummy", "application/pdf")},
+    )
+    assert forb_up.status_code == 403
+
+    up_res = client.post(
+        "/api/documents",
+        headers=engineer,
+        data={"asset_id": str(asset["id"]), "title": "Press Hydraulic Circuit Schematic", "doc_type": "schematic", "version": "2.0", "notes": "ISO 1219"},
+        files={"file": ("circuit.pdf", b"%PDF-1.4 schematic content", "application/pdf")},
+    )
+    assert up_res.status_code == 201, up_res.text
+
+    sch = client.get("/api/documents?doc_type=schematic", headers=auditor).json()
+    assert any(d["title"] == "Press Hydraulic Circuit Schematic" for d in sch["items"])
+
+    # 2. SCR-054: SOP authoring, approval & revision bump
+    sops = client.get("/api/sops", headers=tech).json()
+    assert len(sops) >= 3
+
+    assert client.post("/api/sops", headers=tech, json={"sop_code": "SOP-BLK", "title": "Blocked"}).status_code == 403
+
+    sop_res = client.post(
+        "/api/sops",
+        headers=engineer,
+        json={
+            "sop_code": "SOP-HYD-TEST",
+            "title": "Hydraulic Accumulator Bleed & Seal Check",
+            "category": "Safety & LOTO",
+            "asset_id": asset["id"],
+            "version": "1.0",
+            "safety_precautions": "Wear face shield and verify 0 bar gauge pressure.",
+            "procedure_steps": ["Isolate main pump", "Open bleed valve", "Verify zero pressure"],
+        },
+    )
+    assert sop_res.status_code == 201, sop_res.text
+    sop_id = sop_res.json()["id"]
+    assert sop_res.json()["status"] == "draft"
+
+    # Engineer cannot self-approve; Manager approves
+    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={}).status_code == 403
+    app_res = client.post(f"/api/sops/{sop_id}/action/approve", headers=manager, json={})
+    assert app_res.status_code == 200
+    assert app_res.json()["status"] == "approved"
+
+    # Revision bump 1.0 -> 1.1 returns to draft
+    rev_res = client.post(f"/api/sops/{sop_id}/action/revise", headers=engineer, json={})
+    assert rev_res.status_code == 200
+    assert rev_res.json()["version"] == "1.1"
+    assert rev_res.json()["status"] == "draft"
+
+
+
 
 
 
