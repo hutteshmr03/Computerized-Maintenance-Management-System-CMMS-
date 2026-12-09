@@ -65,7 +65,7 @@ export async function flushOfflineQueue(onProgress) {
   for (const item of queue) {
     try {
       if (onProgress) onProgress(item)
-      await request(item.method, item.url, item.body, false, true)
+      await request(item.method, item.url, item.body, false, true, { 'X-Idempotency-Key': item.id })
       processed++
     } catch (err) {
       console.warn('Failed to replay offline item', item, err)
@@ -83,8 +83,8 @@ export async function flushOfflineQueue(onProgress) {
   return { processed, failed, remaining: remaining.length }
 }
 
-async function request(method, url, body, isForm = false, skipQueue = false) {
-  const headers = {}
+async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}) {
+  const headers = { ...extraHeaders }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
   if (body && !isForm) headers['Content-Type'] = 'application/json'
