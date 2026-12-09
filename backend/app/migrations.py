@@ -109,12 +109,56 @@ def run_schema_self_heal():
         ])
 
         add_missing_columns("contracts", [
+            ("organization_id", "INTEGER DEFAULT 1"),
+            ("site_id", "INTEGER"),
             ("contract_number", "VARCHAR(40) DEFAULT ''"),
             ("vendor_id", "INTEGER"),
             ("visit_frequency", "VARCHAR(30) DEFAULT 'quarterly'"),
             ("auto_renew", bool_false_def),
             ("last_alert_sent_at", ts_type),
         ])
+
+        for tbl_with_org_site in (
+            "asset_documents",
+            "sop_documents",
+            "maintenance_plans",
+            "condition_readings",
+            "iot_sensors",
+            "sensor_alerts",
+            "utility_meter_readings",
+            "location_history",
+            "transfers",
+            "inventory_stock",
+            "inventory_transactions",
+            "purchase_requests",
+            "jobs",
+            "technician_profiles",
+            "calibrations",
+        ):
+            add_missing_columns(tbl_with_org_site, [
+                ("organization_id", "INTEGER DEFAULT 1"),
+                ("site_id", "INTEGER"),
+            ])
+
+        for tbl_with_org_only in (
+            "cost_centres",
+            "locations",
+            "vendors",
+            "warehouses",
+            "spare_parts",
+            "bom_items",
+            "work_order_checklists",
+            "work_order_loto",
+            "work_order_assignments",
+            "shifts",
+            "job_parts",
+            "job_photos",
+            "audit_log",
+            "notifications",
+        ):
+            add_missing_columns(tbl_with_org_only, [
+                ("organization_id", "INTEGER DEFAULT 1"),
+            ])
 
         conn.commit()
 

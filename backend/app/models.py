@@ -39,7 +39,7 @@ class Site(Base):
     """
     __tablename__ = "sites"
     id: Mapped[int] = mapped_column(primary_key=True)
-    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(140))
     city: Mapped[str] = mapped_column(String(100), default="")
@@ -69,7 +69,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(200))
     # Built-in or custom roles
     role: Mapped[str] = mapped_column(String(60))
-    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     locations: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     units: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
@@ -92,6 +92,7 @@ class User(Base):
 class CostCentre(Base):
     __tablename__ = "cost_centres"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     budget_annual: Mapped[float] = mapped_column(Float, default=0.0)
@@ -102,6 +103,7 @@ class Location(Base):
     __tablename__ = "locations"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100), unique=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
 
 
@@ -131,7 +133,7 @@ class Asset(Base):
     location_id: Mapped[int] = mapped_column(ForeignKey("locations.id"), default=1)
     location: Mapped[Location] = relationship()
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
-    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     cost_centre_id: Mapped[int | None] = mapped_column(ForeignKey("cost_centres.id"), nullable=True)
     cost_centre: Mapped[CostCentre | None] = relationship()
     # Utility type enum: compressor | boiler | chiller | generator | other | None
@@ -151,6 +153,8 @@ class AssetDocument(Base):
     """Document management for manuals, CE certificates, calibration records per asset."""
     __tablename__ = "asset_documents"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship(back_populates="documents")
     title: Mapped[str] = mapped_column(String(160))
@@ -167,6 +171,8 @@ class SOPDocument(Base):
     """Controlled Standard Operating Procedures (SOP) with approval & revision workflow (SCR-054)."""
     __tablename__ = "sop_documents"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     sop_code: Mapped[str] = mapped_column(String(40), unique=True)
     title: Mapped[str] = mapped_column(String(180))
     category: Mapped[str] = mapped_column(String(60), default="Maintenance")
@@ -189,6 +195,7 @@ class Vendor(Base):
     """External maintenance vendors & spare part suppliers (SCR-048)."""
     __tablename__ = "vendors"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(140))
     service_category: Mapped[str] = mapped_column(String(60), default="AMC Service")
@@ -206,6 +213,8 @@ class Contract(Base):
     """Warranty, AMC & SLA service contracts linked to assets and vendors (SCR-049, SCR-050)."""
     __tablename__ = "contracts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     contract_number: Mapped[str] = mapped_column(String(40), default="")
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship(back_populates="contracts")
@@ -245,6 +254,8 @@ class MaintenancePlan(Base):
     """
     __tablename__ = "maintenance_plans"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship()
@@ -279,6 +290,8 @@ class ConditionReading(Base):
     """Condition monitoring manual or sensor readings."""
     __tablename__ = "condition_readings"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship(back_populates="readings")
     metric: Mapped[str] = mapped_column(String(50))  # vibration | temperature | pressure | running_hours | oil_level
@@ -296,6 +309,8 @@ class IoTSensor(Base):
     """IoT & Gateway Sensor Master (SCR-045)."""
     __tablename__ = "iot_sensors"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     sensor_code: Mapped[str] = mapped_column(String(40), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
@@ -318,6 +333,8 @@ class SensorAlert(Base):
     """Threshold breach alerts generated by IoT sensors & condition monitoring (SCR-047)."""
     __tablename__ = "sensor_alerts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     sensor_id: Mapped[int | None] = mapped_column(ForeignKey("iot_sensors.id"), nullable=True)
     sensor: Mapped[IoTSensor | None] = relationship()
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
@@ -341,6 +358,8 @@ class UtilityMeterReading(Base):
     """Utility consumption & meter monitoring log for compressors, chillers, boilers, generators (SCR-043, SCR-044)."""
     __tablename__ = "utility_meter_readings"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship()
     utility_type: Mapped[str] = mapped_column(String(30), default="compressor")
@@ -356,6 +375,8 @@ class UtilityMeterReading(Base):
 class LocationHistory(Base):
     __tablename__ = "location_history"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     from_location: Mapped[str] = mapped_column(String(100), default="")
     to_location: Mapped[str] = mapped_column(String(100))
@@ -365,6 +386,8 @@ class LocationHistory(Base):
 class Transfer(Base):
     __tablename__ = "transfers"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship()
     to_location_id: Mapped[int] = mapped_column(ForeignKey("locations.id"))
@@ -380,6 +403,7 @@ class Warehouse(Base):
     """Multi-warehouse master for spare parts storerooms across plant sites (SCR-032)."""
     __tablename__ = "warehouses"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
@@ -392,6 +416,7 @@ class Warehouse(Base):
 class SparePart(Base):
     __tablename__ = "spare_parts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     sku: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     category: Mapped[str] = mapped_column(String(60), default="General")
@@ -408,6 +433,8 @@ class InventoryStock(Base):
     """Per-warehouse stock balance & Work Order reservation tracking (SCR-030)."""
     __tablename__ = "inventory_stock"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"))
     warehouse: Mapped[Warehouse] = relationship()
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
@@ -422,6 +449,8 @@ class InventoryTransaction(Base):
     """Immutable inventory movement ledger: stock_in, reserve, unreserve, issue, return, transfer (SCR-031)."""
     __tablename__ = "inventory_transactions"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     tx_type: Mapped[str] = mapped_column(String(30))
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
     part: Mapped[SparePart] = relationship()
@@ -441,6 +470,7 @@ class BOMItem(Base):
     """Bill of Materials linking SpareParts to an Asset node."""
     __tablename__ = "bom_items"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship(back_populates="boms")
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
@@ -453,6 +483,8 @@ class PurchaseRequest(Base):
     """Procurement workflow: reorder -> purchase request -> approval -> ordered -> received."""
     __tablename__ = "purchase_requests"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     pr_number: Mapped[str] = mapped_column(String(30), unique=True)
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
     part: Mapped[SparePart] = relationship()
@@ -474,6 +506,8 @@ class Job(Base):
     """
     __tablename__ = "jobs"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     wo_number: Mapped[str] = mapped_column(String(30), unique=True, default="")
     # DIN 31051 activity: inspection | servicing | repair | improvement
     din_type: Mapped[str] = mapped_column(String(20), default="repair")
@@ -548,6 +582,7 @@ class WorkOrderChecklist(Base):
     """Digital step-by-step checklist task for work orders."""
     __tablename__ = "work_order_checklists"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     step_number: Mapped[int] = mapped_column(Integer, default=1)
     task_description: Mapped[str] = mapped_column(String(250))
@@ -562,6 +597,7 @@ class WorkOrderLOTO(Base):
     """Mandatory safety Permit to Work / Lockout-Tagout sign-off."""
     __tablename__ = "work_order_loto"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     step_number: Mapped[int] = mapped_column(Integer, default=1)
     hazard_description: Mapped[str] = mapped_column(String(250))
@@ -576,6 +612,7 @@ class WorkOrderAssignment(Base):
     """Multi-technician & shift assignment per Work Order (SCR-035)."""
     __tablename__ = "work_order_assignments"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     user: Mapped[User] = relationship(foreign_keys=[user_id])
@@ -590,6 +627,7 @@ class Shift(Base):
     """Factory shift schedule definition (SCR-036)."""
     __tablename__ = "shifts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     code: Mapped[str] = mapped_column(String(20), unique=True)
     name: Mapped[str] = mapped_column(String(100))
     start_time: Mapped[str] = mapped_column(String(10))
@@ -604,6 +642,8 @@ class TechnicianProfile(Base):
     """Technician skills, certifications, shift & availability master (SCR-034)."""
     __tablename__ = "technician_profiles"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
     user: Mapped[User] = relationship()
     employee_code: Mapped[str] = mapped_column(String(30), default="")
@@ -621,6 +661,7 @@ class TechnicianProfile(Base):
 class JobPart(Base):
     __tablename__ = "job_parts"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     part_id: Mapped[int] = mapped_column(ForeignKey("spare_parts.id"))
     part: Mapped[SparePart] = relationship()
@@ -634,6 +675,7 @@ class JobPart(Base):
 class JobPhoto(Base):
     __tablename__ = "job_photos"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"))
     filename: Mapped[str] = mapped_column(String(200))
     note: Mapped[str] = mapped_column(String(300), default="")
@@ -644,6 +686,7 @@ class AuditLog(Base):
     """Immutable audit trail compliant with ISO 55001 (stores before & after JSON states)."""
     __tablename__ = "audit_log"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     user_name: Mapped[str] = mapped_column(String(100))
     action: Mapped[str] = mapped_column(String(60))
@@ -657,6 +700,7 @@ class AuditLog(Base):
 class Notification(Base):
     __tablename__ = "notifications"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     message: Mapped[str] = mapped_column(String(300))
     link: Mapped[str] = mapped_column(String(100), default="")
@@ -670,6 +714,8 @@ class Calibration(Base):
     """
     __tablename__ = "calibrations"
     id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"))
     asset: Mapped[Asset] = relationship(back_populates="calibrations")
     last_calibrated_date: Mapped[date] = mapped_column(Date)
@@ -710,7 +756,7 @@ class MaintenanceRequest(Base):
     __tablename__ = "maintenance_requests"
     id: Mapped[int] = mapped_column(primary_key=True)
     req_number: Mapped[str] = mapped_column(String(30), unique=True)
-    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship()

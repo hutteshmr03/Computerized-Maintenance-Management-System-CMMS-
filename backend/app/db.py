@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 
 try:
@@ -66,6 +66,40 @@ if IS_SQLITE:
         cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def apply_pg_rls_context(db_session, org_id: int | None, is_admin: bool) -> None:
+    """Bind PostgreSQL transaction-local RLS context (app.current_org / app.is_admin).
+
+    Safe no-op on SQLite/MySQL. In production PostgreSQL deployments, connect with a
+    non-superuser role (without BYPASSRLS) so RLS policies execute on every query.
+    """
+    try:
+        bind = db_session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            db_session.execute(
+                text(
+                    "SELECT set_config('app.current_org', :org, true), "
+                    "set_config('app.is_admin', :adm, true)"
+                ),
+                {"org": str(int(org_id)) if org_id else "", "adm": "true" if is_admin else "false"},
+            )
+    except Exception:
+        pass
+
+
+@event.listens_for(SessionLocal, "after_begin")
+def _rebind_pg_rls_after_begin(session, transaction, connection):
+    if connection.dialect.name == "postgresql" and session.info.get("rls_bound"):
+        org_id = session.info.get("rls_org_id")
+        is_admin = bool(session.info.get("rls_is_admin", False))
+        connection.execute(
+            text(
+                "SELECT set_config('app.current_org', :org, true), "
+                "set_config('app.is_admin', :adm, true)"
+            ),
+            {"org": str(int(org_id)) if org_id else "", "adm": "true" if is_admin else "false"},
+        )
 
 
 class Base(DeclarativeBase):

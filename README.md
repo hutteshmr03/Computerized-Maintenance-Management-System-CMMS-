@@ -47,6 +47,21 @@ The schema is created automatically on first start. Re-run the seed manually if 
 python -c "from app.seed import seed; from app.db import SessionLocal; seed(SessionLocal())"
 ```
 
+### PostgreSQL Row-Level Security (Multi-Tenant Isolation)
+
+Migration `0012_postgresql_rls` enables PostgreSQL Row-Level Security (`RLS`) across all tenant-scoped tables using `app.current_org` and `app.is_admin` (`SET LOCAL` per transaction).
+
+Because PostgreSQL **superusers** and roles with `BYPASSRLS` automatically bypass RLS policies, run the FastAPI application in production with a dedicated **non-superuser DB role**:
+
+```sql
+CREATE ROLE cmms_app LOGIN PASSWORD 'strong-random-password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA public TO cmms_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cmms_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cmms_app;
+```
+
+Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_app:...@localhost:5432/cmms`), and keep migrations running under the table owner role (`alembic upgrade head`).
+
 ---
 
 ## Project structure

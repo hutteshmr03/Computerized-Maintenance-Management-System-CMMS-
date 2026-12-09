@@ -26,10 +26,17 @@ from .security import (
     PERMISSIONS,
     PRIVILEGE_ALIASES,
     PRIVILEGE_GROUPS,
+    assert_same_tenant,
     current_user,
     hash_password,
+    is_admin_user,
+    load_in_tenant,
     make_token,
     require,
+    require_tenant_org_id,
+    resolve_create_org,
+    resolve_create_site,
+    tenant_scope,
     verify_password,
     verify_sso_identity,
 )
@@ -207,33 +214,26 @@ async def offline_sync_idempotency_middleware(request: Request, call_next):
     return response
 
 
-def check_tenant_access(user: m.User, target_org_id: int | None):
-    """Enforce multi-tenant plant/organization isolation (TC-011 / URS-001)."""
-    if user.role in ("admin", "super_admin"):
-        return
-    if user.organization_id and target_org_id and int(user.organization_id) != int(target_org_id):
-        raise HTTPException(403, "Access denied: unauthorized plant/organization scope.")
-
-
 @app.get("/api/uat/readiness")
 def get_uat_readiness(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """Executive UAT & Regulatory Compliance readiness check (TC-001 to TC-014, 21 CFR Part 11 / EU GMP)."""
     if user.role not in ("admin", "super_admin", "plant_head", "quality_manager", "auditor", "maintenance_manager"):
         raise HTTPException(403, "Compliance readiness report requires management or audit access.")
+    org_q = tenant_scope(select(func.count(m.Organization.id)), m.Organization, user)
     return {
         "status": "ready",
         "standards": ["DIN 31051", "EN 13306", "ISO 55001", "ISO 14224", "ISO 9001", "21 CFR Part 11 / EU GMP"],
         "counts": {
-            "organizations": db.scalar(select(func.count(m.Organization.id))) or 0,
-            "sites": db.scalar(select(func.count(m.Site.id))) or 0,
-            "assets": db.scalar(select(func.count(m.Asset.id))) or 0,
-            "pm_plans": db.scalar(select(func.count(m.MaintenancePlan.id))) or 0,
-            "work_orders": db.scalar(select(func.count(m.Job.id))) or 0,
-            "warehouses": db.scalar(select(func.count(m.Warehouse.id))) or 0,
-            "iot_sensors": db.scalar(select(func.count(m.IoTSensor.id))) or 0,
-            "vendors": db.scalar(select(func.count(m.Vendor.id))) or 0,
-            "sops_approved": db.scalar(select(func.count(m.SOPDocument.id)).where(m.SOPDocument.status == "approved")) or 0,
-            "audit_events": db.scalar(select(func.count(m.AuditLog.id))) or 0,
+            "organizations": db.scalar(org_q) or 0,
+            "sites": db.scalar(tenant_scope(select(func.count(m.Site.id)), m.Site, user)) or 0,
+            "assets": db.scalar(tenant_scope(select(func.count(m.Asset.id)), m.Asset, user)) or 0,
+            "pm_plans": db.scalar(tenant_scope(select(func.count(m.MaintenancePlan.id)), m.MaintenancePlan, user)) or 0,
+            "work_orders": db.scalar(tenant_scope(select(func.count(m.Job.id)), m.Job, user)) or 0,
+            "warehouses": db.scalar(tenant_scope(select(func.count(m.Warehouse.id)), m.Warehouse, user)) or 0,
+            "iot_sensors": db.scalar(tenant_scope(select(func.count(m.IoTSensor.id)), m.IoTSensor, user)) or 0,
+            "vendors": db.scalar(tenant_scope(select(func.count(m.Vendor.id)), m.Vendor, user)) or 0,
+            "sops_approved": db.scalar(tenant_scope(select(func.count(m.SOPDocument.id)).where(m.SOPDocument.status == "approved"), m.SOPDocument, user)) or 0,
+            "audit_events": db.scalar(tenant_scope(select(func.count(m.AuditLog.id)), m.AuditLog, user)) or 0,
         },
         "controls": {
             "multi_tenant_isolation": True,
@@ -278,10 +278,13 @@ def audit(
     detail: str = "",
     before_state: dict | None = None,
     after_state: dict | None = None,
+    organization_id: int | None = None,
 ):
     """Immutable audit logging compliant with ISO 55001 (stores before and after states)."""
+    org_id = int(organization_id or (getattr(user, "organization_id", None) if user else None) or 1)
     db.add(
         m.AuditLog(
+            organization_id=org_id,
             user_name=user.name if user else "system",
             action=action,
             entity=entity,
@@ -293,14 +296,21 @@ def audit(
     )
 
 
-def notify(db: Session, user_ids, message: str, link: str = ""):
+def notify(db: Session, user_ids, message: str, link: str = "", organization_id: int | None = None):
     for uid in set(user_ids):
         if uid:
-            db.add(m.Notification(user_id=uid, message=message, link=link))
+            rec_org = organization_id
+            if rec_org is None:
+                recip = db.get(m.User, uid)
+                rec_org = getattr(recip, "organization_id", None) or 1
+            db.add(m.Notification(organization_id=int(rec_org), user_id=uid, message=message, link=link))
 
 
-def users_with_role(db: Session, *roles):
-    return [u.id for u in db.scalars(select(m.User).where(m.User.role.in_(roles)))]
+def users_with_role(db: Session, *roles, organization_id: int | None = None):
+    stmt = select(m.User).where(m.User.role.in_(roles))
+    if organization_id is not None:
+        stmt = stmt.where(m.User.organization_id == int(organization_id))
+    return [u.id for u in db.scalars(stmt)]
 
 
 def hours_between(a: datetime | None, b: datetime | None) -> float:
@@ -787,6 +797,7 @@ def sso_callback(payload: dict, db: Session = Depends(get_db)):
             email=claims["email"],
             password_hash=hash_password(uuid.uuid4().hex),
             role=claims["role"],
+            organization_id=1,
         )
         db.add(user)
         db.commit()
@@ -803,7 +814,7 @@ def me(user: m.User = Depends(current_user), db: Session = Depends(get_db)):
 
 @app.get("/api/users")
 def list_users(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    stmt = select(m.User).order_by(m.User.name)
+    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
     return [
         {
             "id": u.id,
@@ -823,7 +834,8 @@ def get_hierarchy_tree(db: Session = Depends(get_db), user: m.User = Depends(cur
     Returns full asset tree structure (Site -> Location -> System -> Asset -> Component)
     compliant with DIN 31051 and ISO 55001.
     """
-    all_nodes = db.scalars(select(m.Asset).order_by(m.Asset.tier, m.Asset.name)).all()
+    stmt = tenant_scope(select(m.Asset), m.Asset, user).order_by(m.Asset.tier, m.Asset.name)
+    all_nodes = db.scalars(stmt).all()
     nodes_by_id = {}
     for a in all_nodes:
         nodes_by_id[a.id] = {**asset_dict(db, a), "children": []}
@@ -863,20 +875,23 @@ def create_node(body: NodeIn, db: Session = Depends(get_db), user: m.User = Depe
     n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
     code = f"{prefix}-{n:04d}"
 
-    loc_id = body.location_id
-    if not loc_id and body.parent_id:
-        parent = db.get(m.Asset, body.parent_id)
-        if parent:
-            loc_id = parent.location_id
-    if not loc_id:
-        first_loc = db.scalar(select(m.Location))
-        loc_id = first_loc.id if first_loc else 1
+    parent = load_in_tenant(db, m.Asset, body.parent_id, user, allow_none=True) if body.parent_id else None
+    loc = load_in_tenant(db, m.Location, body.location_id, user) if body.location_id else None
+    if not loc and parent:
+        loc = db.get(m.Location, parent.location_id)
+    if not loc:
+        loc = db.scalar(tenant_scope(select(m.Location), m.Location, user))
+    if not loc:
+        raise HTTPException(422, "Please choose a location.")
+    cc = load_in_tenant(db, m.CostCentre, body.cost_centre_id, user, allow_none=True) if body.cost_centre_id else None
+    org_id = resolve_create_org(user, parent_org_id=(parent.organization_id if parent else loc.organization_id))
+    site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
 
     node = m.Asset(
         code=code,
         name=body.name.strip(),
         tier=body.tier,
-        parent_id=body.parent_id,
+        parent_id=parent.id if parent else None,
         criticality=body.criticality,
         category=body.category,
         replacement_value=body.replacement_value,
@@ -886,12 +901,15 @@ def create_node(body: NodeIn, db: Session = Depends(get_db), user: m.User = Depe
         manufacturer=body.manufacturer,
         is_movable=body.is_movable,
         under_warranty=body.under_warranty,
-        location_id=loc_id,
-        cost_centre_id=body.cost_centre_id,
+        location_id=loc.id,
+        site_id=site_id,
+        organization_id=org_id,
+        cost_centre_id=cc.id if cc else None,
     )
     db.add(node)
     db.flush()
-    audit(db, user, "create_node", "asset_node", node.id, f"Created {node.tier} node: {node.code} {node.name}")
+    db.add(m.LocationHistory(organization_id=org_id, site_id=site_id, asset_id=node.id, from_location="", to_location=loc.name))
+    audit(db, user, "create_node", "asset_node", node.id, f"Created {node.tier} node: {node.code} {node.name}", organization_id=org_id)
     db.commit()
     db.refresh(node)
     return asset_dict(db, node)
@@ -938,7 +956,7 @@ class SiteUpdateIn(BaseModel):
 
 @app.get("/api/organizations")
 def list_organizations(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    orgs = db.scalars(select(m.Organization).order_by(m.Organization.name)).all()
+    orgs = db.scalars(tenant_scope(select(m.Organization), m.Organization, user).order_by(m.Organization.name)).all()
     out = []
     for o in orgs:
         out.append({
@@ -976,9 +994,7 @@ def create_organization(body: OrganizationCreateIn, db: Session = Depends(get_db
 
 @app.get("/api/organizations/{org_id}")
 def get_organization(org_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    org = db.get(m.Organization, org_id)
-    if not org:
-        raise HTTPException(404, "Organization not found.")
+    org = load_in_tenant(db, m.Organization, org_id, user)
     return {
         "id": org.id,
         "code": org.code,
@@ -1004,9 +1020,7 @@ def get_organization(org_id: int, db: Session = Depends(get_db), user: m.User = 
 
 @app.put("/api/organizations/{org_id}")
 def update_organization(org_id: int, body: OrganizationUpdateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
-    org = db.get(m.Organization, org_id)
-    if not org:
-        raise HTTPException(404, "Organization not found.")
+    org = load_in_tenant(db, m.Organization, org_id, user)
     if body.name is not None:
         org.name = body.name.strip()
     if body.code is not None:
@@ -1024,8 +1038,8 @@ def update_organization(org_id: int, body: OrganizationUpdateIn, db: Session = D
 
 @app.get("/api/sites")
 def list_sites(organization_id: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    stmt = select(m.Site).options(joinedload(m.Site.organization)).order_by(m.Site.code)
-    if organization_id:
+    stmt = tenant_scope(select(m.Site).options(joinedload(m.Site.organization)), m.Site, user).order_by(m.Site.code)
+    if organization_id and is_admin_user(user):
         stmt = stmt.where(m.Site.organization_id == organization_id)
     sites = db.scalars(stmt).all()
     return [
@@ -1053,8 +1067,9 @@ def create_site(body: SiteCreateIn, db: Session = Depends(get_db), user: m.User 
     if existing:
         raise HTTPException(409, f"Site with code '{clean_code}' already exists.")
 
-    org = db.get(m.Organization, body.organization_id)
-    org_id = org.id if org else 1
+    org_id = resolve_create_org(user, body.organization_id)
+    if is_admin_user(user) and body.organization_id and not db.get(m.Organization, org_id):
+        raise HTTPException(404, "Organization not found.")
 
     site = m.Site(
         organization_id=org_id,
@@ -1071,7 +1086,7 @@ def create_site(body: SiteCreateIn, db: Session = Depends(get_db), user: m.User 
 
     loc_existing = db.scalar(select(m.Location).where(m.Location.name == site.name))
     if not loc_existing:
-        db.add(m.Location(name=site.name, site_id=site.id))
+        db.add(m.Location(name=site.name, organization_id=org_id, site_id=site.id))
 
     db.commit()
     db.refresh(site)
@@ -1090,10 +1105,7 @@ def create_site(body: SiteCreateIn, db: Session = Depends(get_db), user: m.User 
 
 @app.get("/api/sites/{site_id}")
 def get_site(site_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    site = db.get(m.Site, site_id)
-    if not site:
-        raise HTTPException(404, "Site not found.")
-    check_tenant_access(user, site.organization_id)
+    site = load_in_tenant(db, m.Site, site_id, user)
     return {
         "id": site.id,
         "organization_id": site.organization_id,
@@ -1109,9 +1121,7 @@ def get_site(site_id: int, db: Session = Depends(get_db), user: m.User = Depends
 
 @app.put("/api/sites/{site_id}")
 def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
-    site = db.get(m.Site, site_id)
-    if not site:
-        raise HTTPException(404, "Site not found.")
+    site = load_in_tenant(db, m.Site, site_id, user)
     if body.name is not None:
         old_name = site.name
         site.name = body.name.strip()
@@ -1138,22 +1148,21 @@ def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db),
 # ---------------------------------------------------------------- ASSETS (Flat / Search & Backward Compatibility)
 @app.get("/api/locations")
 def list_locations(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    return [{"id": l.id, "name": l.name} for l in db.scalars(select(m.Location).order_by(m.Location.name))]
+    stmt = tenant_scope(select(m.Location), m.Location, user).order_by(m.Location.name)
+    return [{"id": l.id, "name": l.name} for l in db.scalars(stmt)]
 
 
 @app.get("/api/assets")
 def list_assets(q: str = "", tier: str = "", utility_type: str = "", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    stmt = (
-        select(m.Asset)
-        .options(joinedload(m.Asset.location), joinedload(m.Asset.cost_centre))
-        .order_by(m.Asset.code)
-    )
+    stmt = tenant_scope(
+        select(m.Asset).options(joinedload(m.Asset.location), joinedload(m.Asset.cost_centre)),
+        m.Asset,
+        user,
+    ).order_by(m.Asset.code)
     if tier:
         stmt = stmt.where(m.Asset.tier == tier)
     if utility_type:
         stmt = stmt.where(m.Asset.utility_type == utility_type)
-    if user.role not in ("admin", "super_admin") and user.organization_id:
-        stmt = stmt.where(or_(m.Asset.organization_id == user.organization_id, m.Asset.organization_id.is_(None)))
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(
@@ -1183,9 +1192,10 @@ class AssetIn(BaseModel):
 def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = Depends(require("asset.create"))):
     if not body.name.strip():
         raise HTTPException(422, "Please enter the asset name.")
-    loc = db.get(m.Location, body.location_id)
-    if not loc:
-        raise HTTPException(422, "Please choose a location.")
+    loc = load_in_tenant(db, m.Location, body.location_id, user)
+    parent = load_in_tenant(db, m.Asset, body.parent_id, user) if body.parent_id else None
+    org_id = resolve_create_org(user, parent_org_id=(parent.organization_id if parent else loc.organization_id))
+    site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
     n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
     asset = m.Asset(
         code=f"AST-{n:04d}",
@@ -1195,17 +1205,17 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
         under_warranty=body.under_warranty,
         replacement_value=body.replacement_value,
         location_id=loc.id,
-        site_id=loc.site_id or user.site_id or 1,
-        organization_id=user.organization_id or 1,
+        site_id=site_id,
+        organization_id=org_id,
         tier=body.tier,
         criticality=body.criticality,
-        parent_id=body.parent_id,
+        parent_id=parent.id if parent else None,
         utility_type=body.utility_type,
     )
     db.add(asset)
     db.flush()
-    db.add(m.LocationHistory(asset_id=asset.id, from_location="", to_location=loc.name))
-    audit(db, user, "create", "asset", asset.id, f"{asset.code} {asset.name} at {loc.name}")
+    db.add(m.LocationHistory(organization_id=org_id, site_id=site_id, asset_id=asset.id, from_location="", to_location=loc.name))
+    audit(db, user, "create", "asset", asset.id, f"{asset.code} {asset.name} at {loc.name}", organization_id=org_id)
     db.commit()
     db.refresh(asset)
     return asset_dict(db, asset)
@@ -1213,18 +1223,15 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
 
 @app.get("/api/assets/by-code/{code}")
 def asset_by_code(code: str, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    a = db.scalar(select(m.Asset).where(func.lower(m.Asset.code) == code.strip().lower()))
+    a = db.scalar(tenant_scope(select(m.Asset).where(func.lower(m.Asset.code) == code.strip().lower()), m.Asset, user))
     if not a:
-        raise HTTPException(404, f"No asset with code {code}.")
+        raise HTTPException(404, "Asset not found.")
     return asset_detail(a.id, db, user)
 
 
 @app.get("/api/assets/{asset_id}")
 def asset_detail(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    a = db.get(m.Asset, asset_id)
-    if not a:
-        raise HTTPException(404, "Asset not found.")
-    check_tenant_access(user, a.organization_id)
+    a = load_in_tenant(db, m.Asset, asset_id, user)
     history = db.scalars(
         select(m.LocationHistory).where(m.LocationHistory.asset_id == a.id).order_by(m.LocationHistory.moved_at.desc())
     )
@@ -1432,7 +1439,11 @@ def _generate_wo_from_plan(
     if extra_note:
         desc = f"{desc}\n\n[Trigger Engine ({trigger_source})]: {extra_note}".strip()
 
+    org_id = plan.organization_id
+    site_id = plan.site_id or (plan.asset.site_id if plan.asset else None)
     wo = m.Job(
+        organization_id=org_id,
+        site_id=site_id,
         wo_number=wo_number,
         din_type=plan.din_type,
         type="scheduled",
@@ -1454,15 +1465,15 @@ def _generate_wo_from_plan(
 
     tasks = json.loads(plan.checklist_template or "[]")
     for idx, task in enumerate(tasks, start=1):
-        db.add(m.WorkOrderChecklist(job_id=wo.id, step_number=idx, task_description=task, is_mandatory=True))
+        db.add(m.WorkOrderChecklist(organization_id=org_id, job_id=wo.id, step_number=idx, task_description=task, is_mandatory=True))
 
     if plan.asset:
         for bom_item in plan.asset.boms:
-            db.add(m.JobPart(job_id=wo.id, part_id=bom_item.part_id, qty=bom_item.qty_recommended, unit_cost=bom_item.part.unit_cost))
+            db.add(m.JobPart(organization_id=org_id, job_id=wo.id, part_id=bom_item.part_id, qty=bom_item.qty_recommended, unit_cost=bom_item.part.unit_cost))
 
     if plan.loto_required:
-        db.add(m.WorkOrderLOTO(job_id=wo.id, step_number=1, hazard_description="Main 415V electrical switch locked & tagged out", loto_type="electrical"))
-        db.add(m.WorkOrderLOTO(job_id=wo.id, step_number=2, hazard_description="Residual hydraulic/pneumatic pressure drained to zero", loto_type="hydraulic"))
+        db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=1, hazard_description="Main 415V electrical switch locked & tagged out", loto_type="electrical"))
+        db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=2, hazard_description="Residual hydraulic/pneumatic pressure drained to zero", loto_type="hydraulic"))
 
     plan.last_performed_at = utcnow()
     if plan.asset:
@@ -1470,9 +1481,9 @@ def _generate_wo_from_plan(
     if plan.trigger_type == "calendar" and plan.interval_days:
         plan.next_due_date = date.today() + timedelta(days=plan.interval_days)
 
-    audit(db, user, "auto_generate_wo", "job", wo.id, f"Generated {wo.wo_number} from {plan.code} ({trigger_source})")
-    recipient_ids = [plan.assigned_to] if plan.assigned_to else users_with_role(db, "maintenance_manager", "maintenance_engineer")
-    notify(db, recipient_ids, f"PM Work Order {wo.wo_number} generated from {plan.code}: {plan.title}", f"/jobs/{wo.id}")
+    audit(db, user, "auto_generate_wo", "job", wo.id, f"Generated {wo.wo_number} from {plan.code} ({trigger_source})", organization_id=org_id)
+    recipient_ids = [plan.assigned_to] if plan.assigned_to else users_with_role(db, "maintenance_manager", "maintenance_engineer", organization_id=org_id)
+    notify(db, recipient_ids, f"PM Work Order {wo.wo_number} generated from {plan.code}: {plan.title}", f"/jobs/{wo.id}", organization_id=org_id)
     return wo
 
 
@@ -1490,13 +1501,15 @@ def evaluate_pm_plans_logic(
     include_escalation: bool = True,
 ) -> dict:
     """Evaluate all 4 PM triggers (calendar, running_hours, condition, event) and escalate missed PMs (URS-021)."""
-    stmt = (
+    stmt = tenant_scope(
         select(m.MaintenancePlan)
         .options(joinedload(m.MaintenancePlan.asset))
-        .where(m.MaintenancePlan.active == True)  # noqa: E712
-        .order_by(m.MaintenancePlan.id)
-    )
+        .where(m.MaintenancePlan.active == True),  # noqa: E712
+        m.MaintenancePlan,
+        user,
+    ).order_by(m.MaintenancePlan.id)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
     plans = db.scalars(stmt).all()
 
@@ -1504,7 +1517,6 @@ def evaluate_pm_plans_logic(
     now = utcnow()
     generated = []
     escalated = []
-    esc_recipients = users_with_role(db, "maintenance_manager", "plant_head", "admin")
 
     for plan in plans:
         asset = plan.asset
@@ -1531,8 +1543,9 @@ def evaluate_pm_plans_logic(
                     plan.last_escalated_at = now
                     plan.escalation_count = int(getattr(plan, "escalation_count", 0) or 0) + 1
                     escalated.append({"plan_id": plan.id, "plan_code": plan.code, "wo_number": wo.wo_number, "days_overdue": (today - due_was).days})
-                    notify(db, esc_recipients, f"ESCALATION: Missed PM {plan.code} ({wo.wo_number}) overdue since {due_was.isoformat()} on {asset.name}", f"/jobs/{wo.id}")
-                    audit(db, user, "pm_escalated", "maintenance_plan", plan.id, f"Escalated overdue PM {plan.code} due {due_was.isoformat()}")
+                    esc_recips = users_with_role(db, "maintenance_manager", "plant_head", "admin", organization_id=plan.organization_id)
+                    notify(db, esc_recips, f"ESCALATION: Missed PM {plan.code} ({wo.wo_number}) overdue since {due_was.isoformat()} on {asset.name}", f"/jobs/{wo.id}", organization_id=plan.organization_id)
+                    audit(db, user, "pm_escalated", "maintenance_plan", plan.id, f"Escalated overdue PM {plan.code} due {due_was.isoformat()}", organization_id=plan.organization_id)
 
         elif trigger == "running_hours" and plan.interval_hours and plan.interval_hours > 0:
             baseline = float(plan.last_reading_value or 0.0)
@@ -1578,10 +1591,12 @@ def evaluate_pm_plans_logic(
 
     # Also escalate already-open scheduled PM Work Orders past due_date (URS-021)
     if include_escalation:
-        overdue_stmt = (
+        overdue_stmt = tenant_scope(
             select(m.Job)
             .options(joinedload(m.Job.asset))
-            .where(m.Job.type == "scheduled", m.Job.status.in_(OPEN_STATES), m.Job.due_date < today)
+            .where(m.Job.type == "scheduled", m.Job.status.in_(OPEN_STATES), m.Job.due_date < today),
+            m.Job,
+            user,
         )
         if asset_id:
             overdue_stmt = overdue_stmt.where(m.Job.asset_id == asset_id)
@@ -1596,8 +1611,9 @@ def evaluate_pm_plans_logic(
                 days_late = (today - ojob.due_date).days if ojob.due_date else 0
                 aname = ojob.asset.name if ojob.asset else "Equipment"
                 escalated.append({"job_id": ojob.id, "wo_number": ojob.wo_number, "plan_code": plan.code if plan else ojob.wo_number, "days_overdue": days_late})
-                notify(db, esc_recipients, f"ESCALATION: Scheduled PM {ojob.wo_number} is overdue by {days_late} day(s) on {aname}", f"/jobs/{ojob.id}")
-                audit(db, user, "pm_escalated", "job", ojob.id, f"Escalated overdue PM {ojob.wo_number} ({days_late}d late)")
+                esc_recips = users_with_role(db, "maintenance_manager", "plant_head", "admin", organization_id=ojob.organization_id)
+                notify(db, esc_recips, f"ESCALATION: Scheduled PM {ojob.wo_number} is overdue by {days_late} day(s) on {aname}", f"/jobs/{ojob.id}", organization_id=ojob.organization_id)
+                audit(db, user, "pm_escalated", "job", ojob.id, f"Escalated overdue PM {ojob.wo_number} ({days_late}d late)", organization_id=ojob.organization_id)
 
     return {"checked_plans": len(plans), "generated_wos": generated, "escalated_pms": escalated}
 
@@ -1610,14 +1626,16 @@ def list_maintenance_plans(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = (
+    stmt = tenant_scope(
         select(m.MaintenancePlan)
-        .options(joinedload(m.MaintenancePlan.asset).joinedload(m.Asset.location))
-        .order_by(m.MaintenancePlan.code)
-    )
+        .options(joinedload(m.MaintenancePlan.asset).joinedload(m.Asset.location)),
+        m.MaintenancePlan,
+        user,
+    ).order_by(m.MaintenancePlan.code)
     if trigger_type and trigger_type != "all":
         stmt = stmt.where(m.MaintenancePlan.trigger_type == trigger_type)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
     if active_only:
         stmt = stmt.where(m.MaintenancePlan.active == True)  # noqa: E712
@@ -1650,8 +1668,10 @@ def get_pm_calendar(
         end_d = date(start_d.year, start_d.month + 1, 1) - timedelta(days=1)
 
     events = []
+    if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
     # 1. Scheduled Work Orders with due_date in range (or overdue open PM WOs)
-    wo_stmt = (
+    wo_stmt = tenant_scope(
         select(m.Job)
         .options(joinedload(m.Job.asset))
         .where(
@@ -1660,9 +1680,10 @@ def get_pm_calendar(
                 (m.Job.due_date >= start_d) & (m.Job.due_date <= end_d),
                 m.Job.status.in_(OPEN_STATES),
             ),
-        )
-        .order_by(m.Job.due_date.asc())
-    )
+        ),
+        m.Job,
+        user,
+    ).order_by(m.Job.due_date.asc())
     if asset_id:
         wo_stmt = wo_stmt.where(m.Job.asset_id == asset_id)
 
@@ -1690,10 +1711,12 @@ def get_pm_calendar(
         })
 
     # 2. Active Calendar PM Plans with next_due_date in range or overdue
-    plan_stmt = (
+    plan_stmt = tenant_scope(
         select(m.MaintenancePlan)
         .options(joinedload(m.MaintenancePlan.asset))
-        .where(m.MaintenancePlan.active == True, m.MaintenancePlan.next_due_date.is_not(None))  # noqa: E712
+        .where(m.MaintenancePlan.active == True, m.MaintenancePlan.next_due_date.is_not(None)),  # noqa: E712
+        m.MaintenancePlan,
+        user,
     )
     if asset_id:
         plan_stmt = plan_stmt.where(m.MaintenancePlan.asset_id == asset_id)
@@ -1802,9 +1825,9 @@ class PlanUpdateIn(BaseModel):
 
 @app.post("/api/plans", status_code=201)
 def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depends(require("plan.manage"))):
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+    if body.assigned_to:
+        load_in_tenant(db, m.User, body.assigned_to, user)
     if not body.title.strip():
         raise HTTPException(422, "Please provide a PM plan title.")
     trig = body.trigger_type.strip().lower()
@@ -1830,8 +1853,11 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
             raise HTTPException(422, "Event trigger requires an event_trigger rule (e.g. post_breakdown, shutdown).")
         next_due = None
 
+    org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
     n = (db.scalar(select(func.max(m.MaintenancePlan.id))) or 0) + 1
     plan = m.MaintenancePlan(
+        organization_id=org_id,
+        site_id=asset.site_id,
         code=f"PM-{n:04d}",
         asset_id=body.asset_id,
         din_type=body.din_type,
@@ -1855,7 +1881,7 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
     )
     db.add(plan)
     db.flush()
-    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} ({trig}) for {asset.name}")
+    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} ({trig}) for {asset.name}", organization_id=org_id)
     db.commit()
     db.refresh(plan)
     out = plan_dict(db, plan)
@@ -1870,9 +1896,9 @@ def update_plan(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("plan.manage")),
 ):
-    plan = db.get(m.MaintenancePlan, plan_id)
-    if not plan:
-        raise HTTPException(404, "Plan not found.")
+    plan = load_in_tenant(db, m.MaintenancePlan, plan_id, user)
+    if body.assigned_to:
+        load_in_tenant(db, m.User, body.assigned_to, user)
 
     if body.din_type is not None:
         plan.din_type = body.din_type
@@ -1925,14 +1951,13 @@ def update_plan(
 @app.get("/api/plans/{plan_id}/history")
 def get_plan_history(plan_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """SCR-025 / URS-023: PM execution history and checklist completion for a specific plan."""
-    plan = db.get(m.MaintenancePlan, plan_id)
-    if not plan:
-        raise HTTPException(404, "Plan not found.")
+    plan = load_in_tenant(db, m.MaintenancePlan, plan_id, user)
     wos = db.scalars(
-        select(m.Job)
-        .options(selectinload(m.Job.checklists))
-        .where(m.Job.plan_id == plan_id)
-        .order_by(m.Job.created_at.desc())
+        tenant_scope(
+            select(m.Job).options(selectinload(m.Job.checklists)).where(m.Job.plan_id == plan.id),
+            m.Job,
+            user,
+        ).order_by(m.Job.created_at.desc())
     ).all()
     return [
         {
@@ -1955,14 +1980,13 @@ def get_plan_history(plan_id: int, db: Session = Depends(get_db), user: m.User =
 @app.get("/api/assets/{asset_id}/pm-history")
 def get_asset_pm_history(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """URS-023: Equipment-wise PM history and compliance summary."""
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
     wos = db.scalars(
-        select(m.Job)
-        .options(selectinload(m.Job.checklists))
-        .where(m.Job.asset_id == asset_id, m.Job.type == "scheduled")
-        .order_by(m.Job.created_at.desc())
+        tenant_scope(
+            select(m.Job).options(selectinload(m.Job.checklists)).where(m.Job.asset_id == asset.id, m.Job.type == "scheduled"),
+            m.Job,
+            user,
+        ).order_by(m.Job.created_at.desc())
     ).all()
     closed = [j for j in wos if j.status in ("completed", "closed")]
     on_time = sum(1 for j in closed if j.due_date and j.end_time and j.end_time.date() <= j.due_date)
@@ -2008,9 +2032,7 @@ def update_asset_running_hours(
     user: m.User = Depends(require("reading.log")),
 ):
     """Update equipment runtime meter hours and auto-trigger any due running_hours PM plans."""
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
 
     current = float(asset.running_hours or 0.0)
     if body.running_hours is not None:
@@ -2026,6 +2048,8 @@ def update_asset_running_hours(
 
     asset.running_hours = round(new_hours, 2)
     reading = m.ConditionReading(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=asset.id,
         metric="running_hours",
         value=asset.running_hours,
@@ -2038,7 +2062,7 @@ def update_asset_running_hours(
     db.flush()
 
     trig_res = evaluate_pm_plans_logic(db, user, asset_id=asset.id, include_escalation=False)
-    audit(db, user, "update_running_hours", "asset", asset.id, f"Updated {asset.code} runtime to {asset.running_hours}h")
+    audit(db, user, "update_running_hours", "asset", asset.id, f"Updated {asset.code} runtime to {asset.running_hours}h", organization_id=asset.organization_id)
     db.commit()
     return {
         "asset_id": asset.id,
@@ -2056,8 +2080,7 @@ def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m
         .options(joinedload(m.MaintenancePlan.asset).selectinload(m.Asset.boms).joinedload(m.BOMItem.part))
         .where(m.MaintenancePlan.id == plan_id)
     )
-    if not plan:
-        raise HTTPException(404, "Plan not found.")
+    assert_same_tenant(user, plan)
 
     wo = _generate_wo_from_plan(db, plan, user, trigger_source="manual")
     db.commit()
@@ -2093,17 +2116,17 @@ def list_jobs(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = (
-        select(m.Job)
-        .options(
+    stmt = tenant_scope(
+        select(m.Job).options(
             joinedload(m.Job.asset).joinedload(m.Asset.location),
             joinedload(m.Job.cost_centre),
             selectinload(m.Job.parts),
             selectinload(m.Job.checklists),
             selectinload(m.Job.loto_steps),
-        )
-        .order_by(m.Job.created_at.desc())
-    )
+        ),
+        m.Job,
+        user,
+    ).order_by(m.Job.created_at.desc())
     # Contractors only see their assigned work orders
     if user.role == "contractor":
         stmt = stmt.where(m.Job.contractor_id == user.id)
@@ -2115,14 +2138,13 @@ def list_jobs(
     if priority:
         stmt = stmt.where(m.Job.priority == priority)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(or_(func.lower(m.Job.title).like(like), func.lower(m.Job.wo_number).like(like)))
 
     rows = list(db.scalars(stmt).unique())
-    if user.role not in ("admin", "super_admin") and user.organization_id:
-        rows = [j for j in rows if not (j.asset and j.asset.organization_id and int(j.asset.organization_id) != int(user.organization_id))]
     return [job_dict(db, j, user) for j in rows]
 
 
@@ -2132,17 +2154,17 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
     columns = ["created", "planned", "approved", "in_progress", "review", "closed"]
     board = {col: [] for col in columns}
 
-    stmt = (
-        select(m.Job)
-        .options(
+    stmt = tenant_scope(
+        select(m.Job).options(
             joinedload(m.Job.asset).joinedload(m.Asset.location),
             joinedload(m.Job.cost_centre),
             selectinload(m.Job.parts),
             selectinload(m.Job.checklists),
             selectinload(m.Job.loto_steps),
-        )
-        .order_by(m.Job.created_at.desc())
-    )
+        ),
+        m.Job,
+        user,
+    ).order_by(m.Job.created_at.desc())
     if user.role == "contractor":
         stmt = stmt.where(m.Job.contractor_id == user.id)
 
@@ -2155,7 +2177,11 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
 @app.get("/api/jobs/gantt")
 def get_gantt_schedule(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """Timeline data for drag-and-drop Gantt scheduler."""
-    stmt = select(m.Job).where(m.Job.status.in_(OPEN_STATES)).order_by(m.Job.due_date)
+    stmt = tenant_scope(
+        select(m.Job).where(m.Job.status.in_(OPEN_STATES)),
+        m.Job,
+        user,
+    ).order_by(m.Job.due_date)
     items = []
     for j in db.scalars(stmt):
         start = j.scheduled_start or j.created_at
@@ -2185,9 +2211,9 @@ def reschedule_job(
     user: m.User = Depends(require("job.plan")),
 ):
     """Drag-to-reschedule endpoint for Gantt view."""
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
+    if "assigned_to" in body and body["assigned_to"]:
+        load_in_tenant(db, m.User, int(body["assigned_to"]), user)
     start_val = body.get("scheduled_start") or body.get("start")
     if start_val:
         job.scheduled_start = datetime.fromisoformat(start_val.replace("Z", "+00:00") if isinstance(start_val, str) else start_val)
@@ -2212,10 +2238,14 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
         raise HTTPException(422, "Please enter the work order title.")
     if body.type == "scheduled" and not body.due_date:
         raise HTTPException(422, "Please set a due date for scheduled service.")
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(422, "Please choose an asset.")
-    check_tenant_access(user, asset.organization_id)
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+    cc = load_in_tenant(db, m.CostCentre, body.cost_centre_id, user) if body.cost_centre_id else None
+    if body.assigned_to:
+        load_in_tenant(db, m.User, body.assigned_to, user)
+    if body.contractor_id:
+        load_in_tenant(db, m.User, body.contractor_id, user)
+    org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
+    site_id = asset.site_id
 
     # Rule: Check if open job already exists for this asset
     existing = open_job_for(db, asset.id)
@@ -2229,6 +2259,8 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower()
 
     job = m.Job(
+        organization_id=org_id,
+        site_id=site_id,
         wo_number=wo_number,
         type=body.type,
         din_type=body.din_type,
@@ -2240,7 +2272,7 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
         estimated_cost=body.estimated_cost,
         estimated_hours=body.estimated_hours,
         due_date=body.due_date,
-        cost_centre_id=body.cost_centre_id or asset.cost_centre_id,
+        cost_centre_id=cc.id if cc else asset.cost_centre_id,
         created_by=user.id,
         assigned_to=body.assigned_to or user.id,
         contractor_id=body.contractor_id,
@@ -2254,7 +2286,7 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
 
     # Pre-fill parts from asset Bill of Materials (BOM)
     for b in asset.boms:
-        db.add(m.JobPart(job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
+        db.add(m.JobPart(organization_id=org_id, job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
 
     # Checklists
     tasks = body.checklists or [
@@ -2263,15 +2295,15 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
         "Clean work area & restore safety guards",
     ]
     for idx, t in enumerate(tasks, start=1):
-        db.add(m.WorkOrderChecklist(job_id=job.id, step_number=idx, task_description=t, is_mandatory=True))
+        db.add(m.WorkOrderChecklist(organization_id=org_id, job_id=job.id, step_number=idx, task_description=t, is_mandatory=True))
 
     # LOTO checklist if required
     if loto_req:
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=1, hazard_description="Main breaker 415V isolated & padlock locked", loto_type="electrical"))
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=2, hazard_description="Hydraulic / pressure lines depressurized & gauge reads 0", loto_type="hydraulic"))
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=3, hazard_description="PPE verified (Safety glasses, insulated gloves, steel-cap boots)", loto_type="ppe"))
+        db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=job.id, step_number=1, hazard_description="Main breaker 415V isolated & padlock locked", loto_type="electrical"))
+        db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=job.id, step_number=2, hazard_description="Hydraulic / pressure lines depressurized & gauge reads 0", loto_type="hydraulic"))
+        db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=job.id, step_number=3, hazard_description="PPE verified (Safety glasses, insulated gloves, steel-cap boots)", loto_type="ppe"))
 
-    audit(db, user, "create", "job", job.id, f"Created {job.wo_number}: {job.title} on {asset.name}")
+    audit(db, user, "create", "job", job.id, f"Created {job.wo_number}: {job.title} on {asset.name}", organization_id=org_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -2291,9 +2323,7 @@ def get_job_detail(job_id: int, db: Session = Depends(get_db), user: m.User = De
         .where(m.Job.id == job_id)
     )
     job = db.scalar(stmt)
-    if not job:
-        raise HTTPException(404, "Job not found.")
-    check_tenant_access(user, job.asset.organization_id if job.asset else None)
+    assert_same_tenant(user, job)
     return job_dict(db, job, user)
 
 
@@ -2304,9 +2334,7 @@ def patch_job(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.create")),
 ):
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
     if job.status != "created":
         raise HTTPException(409, "Jobs can only be edited before they are sent for approval.")
     if "title" in body:
@@ -2332,9 +2360,7 @@ def sign_loto_permit(
     user: m.User = Depends(require("job.work")),
 ):
     """Mandatory safety permit sign-off. Technicians verify each physical lockout."""
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     for step in job.loto_steps:
         step.verified = True
@@ -2360,8 +2386,9 @@ def toggle_checklist_step(
     user: m.User = Depends(require("job.work")),
 ):
     payload = body or {}
-    step = db.get(m.WorkOrderChecklist, step_id)
-    if not step or step.job_id != job_id:
+    load_in_tenant(db, m.Job, job_id, user)
+    step = load_in_tenant(db, m.WorkOrderChecklist, step_id, user)
+    if step.job_id != job_id:
         raise HTTPException(404, "Checklist step not found.")
 
     step.is_completed = payload.get("completed", not step.is_completed)
@@ -2396,9 +2423,7 @@ def perform_job_action(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     perm = ACTION_PERMS.get(action)
     user_perms = PERMISSIONS.get(user.role, set())
@@ -2413,11 +2438,13 @@ def perform_job_action(
 
     if action == "send":
         job.status = "sent_for_approval"
-        notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin"), f"Job #{job.id} awaiting approval: {job.title}", f"/jobs/{job.id}")
+        notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=job.organization_id), f"Job #{job.id} awaiting approval: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "plan":
         job.status = "planned"
         if "assigned_to" in body:
+            if body["assigned_to"]:
+                load_in_tenant(db, m.User, int(body["assigned_to"]), user)
             job.assigned_to = body["assigned_to"]
         if "scheduled_start" in body and body["scheduled_start"]:
             start_str = body["scheduled_start"]
@@ -2425,7 +2452,7 @@ def perform_job_action(
 
     elif action == "approve":
         job.status = "approved"
-        notify(db, [job.assigned_to, job.contractor_id], f"Job #{job.id} approved: {job.title}", f"/jobs/{job.id}")
+        notify(db, [job.assigned_to, job.contractor_id], f"Job #{job.id} approved: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "reject":
         reason = body.get("reason", "").strip()
@@ -2433,22 +2460,26 @@ def perform_job_action(
             raise HTTPException(422, "Please state the reason for rejecting.")
         job.status = "rejected"
         job.rejection_reason = reason
-        notify(db, [job.created_by], f"Job #{job.id} was rejected: {reason}", f"/jobs/{job.id}")
+        notify(db, [job.created_by], f"Job #{job.id} was rejected: {reason}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "assign":
         assigned_to = body.get("assigned_to")
         contractor_id = body.get("contractor_id")
         if assigned_to is not None:
+            if assigned_to:
+                load_in_tenant(db, m.User, int(assigned_to), user)
             job.assigned_to = int(assigned_to) if assigned_to else None
         if contractor_id is not None:
+            if contractor_id:
+                load_in_tenant(db, m.User, int(contractor_id), user)
             job.contractor_id = int(contractor_id) if contractor_id else None
 
         assignee_id = job.assigned_to or job.contractor_id
         if assignee_id:
             assignee = db.get(m.User, assignee_id)
             assignee_name = assignee.name if assignee else "user"
-            notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}")
-            audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}")
+            notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
+            audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}", organization_id=job.organization_id)
 
     elif action == "start":
         if job.loto_required and not job.loto_signed:
@@ -2462,7 +2493,7 @@ def perform_job_action(
             job.contractor_invoice_amount = float(body["contractor_invoice_amount"])
         if "contractor_invoice_ref" in body:
             job.contractor_invoice_ref = body["contractor_invoice_ref"]
-        notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin"), f"Job #{job.id} submitted for review: {job.title}", f"/jobs/{job.id}")
+        notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=job.organization_id), f"Job #{job.id} submitted for review: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "close":
         if job.type == "repair" and not (job.breakdown_reason or body.get("breakdown_reason")):
@@ -2494,8 +2525,8 @@ def perform_job_action(
         if "preventive_action" in body:
             job.preventive_action = body["preventive_action"]
 
-        default_wh = ensure_inventory_warehouses(db)
-        low_alert_recipients = users_with_role(db, "store_manager", "maintenance_manager", "admin")
+        default_wh = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
+        low_alert_recipients = users_with_role(db, "store_manager", "maintenance_manager", "admin", organization_id=job.organization_id)
         for jp in job.parts:
             part = jp.part
             if not part or getattr(jp, "status", "reserved") == "returned":
@@ -2524,6 +2555,7 @@ def perform_job_action(
                     job_id=job.id,
                     reference=job.wo_number or f"WO-{job.id}",
                     notes="Issued upon Work Order closure",
+                    organization_id=job.organization_id,
                 )
             else:
                 part.stock = max(0, part.stock - jp.qty)
@@ -2534,6 +2566,7 @@ def perform_job_action(
                     low_alert_recipients,
                     f"Low stock alert: {part.name} ({part.sku}) down to {part.stock} {part.unit} (Min: {part.min_level})",
                     "/parts",
+                    organization_id=job.organization_id,
                 )
 
         if job.cost_centre:
@@ -2559,7 +2592,7 @@ def perform_job_action(
     elif action == "revise":
         job.status = "created"
 
-    audit(db, user, f"job_{action}", "job", job.id, f"Transitioned {job.wo_number} to {job.status}")
+    audit(db, user, f"job_{action}", "job", job.id, f"Transitioned {job.wo_number} to {job.status}", organization_id=job.organization_id)
     db.commit()
     return job_dict(db, job, user)
 
@@ -2573,15 +2606,17 @@ def assign_job_direct(
 ):
     if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
         raise HTTPException(403, "Not authorized to assign work orders.")
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     assigned_to = body.get("assigned_to")
     contractor_id = body.get("contractor_id")
     if assigned_to is not None:
+        if assigned_to:
+            load_in_tenant(db, m.User, int(assigned_to), user)
         job.assigned_to = int(assigned_to) if assigned_to else None
     if contractor_id is not None:
+        if contractor_id:
+            load_in_tenant(db, m.User, int(contractor_id), user)
         job.contractor_id = int(contractor_id) if contractor_id else None
 
     assignee_id = job.assigned_to or job.contractor_id
@@ -2598,14 +2633,15 @@ def assign_job_direct(
             if not existing_lead:
                 prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == job.assigned_to))
                 db.add(m.WorkOrderAssignment(
+                    organization_id=job.organization_id,
                     job_id=job.id,
                     user_id=job.assigned_to,
                     shift_id=prof.shift_id if prof else None,
                     role_in_job="lead",
                     assigned_by=user.name,
                 ))
-        notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}")
-        audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}")
+        notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
+        audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -2636,14 +2672,18 @@ def ensure_workforce_seeded(db: Session):
     for idx, u in enumerate(tech_users, start=1):
         if u.id not in existing_uids:
             is_eng = u.role == "maintenance_engineer"
+            u_org = getattr(u, "organization_id", None) or 1
+            org_shift_id = first_shift.id if (first_shift and first_shift.organization_id == u_org) else None
             db.add(
                 m.TechnicianProfile(
+                    organization_id=u_org,
+                    site_id=getattr(u, "site_id", None),
                     user_id=u.id,
                     employee_code=f"{'ENG' if is_eng else 'TECH'}-{idx:03d}",
                     primary_trade="Electrical & PLC" if is_eng else "Mechanical",
                     skills=["Electrical", "PLC/CNC", "Instrumentation"] if is_eng else ["Mechanical", "Hydraulics", "Pneumatics"],
                     certifications=["High Voltage 415V", "LOTO Level 3"] if is_eng else ["LOTO Level 2"],
-                    shift_id=first_shift.id if first_shift else None,
+                    shift_id=org_shift_id,
                     availability="available",
                     hourly_rate=750.0 if is_eng else 450.0,
                     phone=u.phone or "",
@@ -2658,8 +2698,8 @@ def ensure_workforce_seeded(db: Session):
 def list_shifts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     ensure_workforce_seeded(db)
     db.commit()
-    shifts = db.scalars(select(m.Shift).order_by(m.Shift.code)).all()
-    profiles = db.scalars(select(m.TechnicianProfile)).all()
+    shifts = db.scalars(tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code)).all()
+    profiles = db.scalars(tenant_scope(select(m.TechnicianProfile), m.TechnicianProfile, user)).all()
     return [
         {
             "id": s.id,
@@ -2695,18 +2735,21 @@ def create_shift(body: ShiftIn, db: Session = Depends(get_db), user: m.User = De
         raise HTTPException(422, "Shift code and name are required.")
     if db.scalar(select(m.Shift).where(m.Shift.code == code)):
         raise HTTPException(409, f"Shift code '{code}' already exists.")
+    site = load_in_tenant(db, m.Site, body.site_id, user) if body.site_id else None
+    org_id = resolve_create_org(user, parent_org_id=(site.organization_id if site else None))
     sh = m.Shift(
+        organization_id=org_id,
         code=code,
         name=body.name.strip(),
         start_time=body.start_time.strip(),
         end_time=body.end_time.strip(),
-        site_id=body.site_id,
+        site_id=body.site_id or getattr(user, "site_id", None),
         supervisor_name=body.supervisor_name.strip(),
         active=body.active,
     )
     db.add(sh)
     db.flush()
-    audit(db, user, "create_shift", "shift", sh.id, f"Created shift {sh.code}: {sh.name}")
+    audit(db, user, "create_shift", "shift", sh.id, f"Created shift {sh.code}: {sh.name}", organization_id=org_id)
     db.commit()
     db.refresh(sh)
     return {
@@ -2734,15 +2777,21 @@ def list_technicians(
     ensure_workforce_seeded(db)
     db.commit()
 
+    if shift_id:
+        load_in_tenant(db, m.Shift, shift_id, user)
+    target_job = load_in_tenant(db, m.Job, job_id, user) if job_id else None
+
     profiles = db.scalars(
-        select(m.TechnicianProfile)
-        .options(joinedload(m.TechnicianProfile.user), joinedload(m.TechnicianProfile.shift))
-        .order_by(m.TechnicianProfile.employee_code, m.TechnicianProfile.id)
+        tenant_scope(
+            select(m.TechnicianProfile)
+            .options(joinedload(m.TechnicianProfile.user), joinedload(m.TechnicianProfile.shift)),
+            m.TechnicianProfile,
+            user,
+        ).order_by(m.TechnicianProfile.employee_code, m.TechnicianProfile.id)
     ).all()
 
-    open_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(OPEN_STATES))).all()
-    closed_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(("completed", "closed")))).all()
-    target_job = db.get(m.Job, job_id) if job_id else None
+    open_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)).all()
+    closed_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(("completed", "closed"))), m.Job, user)).all()
     job_text = f"{target_job.title} {target_job.description} {target_job.asset.category if target_job.asset else ''}".lower() if target_job else ""
 
     out = []
@@ -2822,13 +2871,18 @@ def update_technician_profile(
     ):
         raise HTTPException(403, "Technicians may only update their own availability or phone.")
 
-    target_user = db.get(m.User, user_id)
-    if not target_user:
-        raise HTTPException(404, "User not found.")
+    target_user = load_in_tenant(db, m.User, user_id, user)
+    if body.shift_id:
+        load_in_tenant(db, m.Shift, body.shift_id, user)
 
     prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == user_id))
     if not prof:
-        prof = m.TechnicianProfile(user_id=user_id, employee_code=f"TECH-{user_id:03d}")
+        prof = m.TechnicianProfile(
+            organization_id=target_user.organization_id or resolve_create_org(user),
+            site_id=target_user.site_id,
+            user_id=user_id,
+            employee_code=f"TECH-{user_id:03d}",
+        )
         db.add(prof)
         db.flush()
 
@@ -2852,7 +2906,7 @@ def update_technician_profile(
         prof.phone = body.phone.strip()
     prof.updated_at = utcnow()
 
-    audit(db, user, "update_technician_profile", "technician_profile", prof.id, f"Updated workforce profile for {target_user.name}")
+    audit(db, user, "update_technician_profile", "technician_profile", prof.id, f"Updated workforce profile for {target_user.name}", organization_id=prof.organization_id)
     db.commit()
     return {"message": "Technician profile updated.", "user_id": user_id, "availability": prof.availability, "shift_id": prof.shift_id}
 
@@ -2866,11 +2920,15 @@ class AssignmentIn(BaseModel):
 
 @app.get("/api/jobs/{job_id}/assignments")
 def list_job_assignments(job_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    load_in_tenant(db, m.Job, job_id, user)
     rows = db.scalars(
-        select(m.WorkOrderAssignment)
-        .options(joinedload(m.WorkOrderAssignment.user))
-        .where(m.WorkOrderAssignment.job_id == job_id)
-        .order_by(m.WorkOrderAssignment.id.asc())
+        tenant_scope(
+            select(m.WorkOrderAssignment)
+            .options(joinedload(m.WorkOrderAssignment.user))
+            .where(m.WorkOrderAssignment.job_id == job_id),
+            m.WorkOrderAssignment,
+            user,
+        ).order_by(m.WorkOrderAssignment.id.asc())
     ).all()
     return [
         {
@@ -2898,12 +2956,10 @@ def assign_technician_to_job(
     """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
     if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
         raise HTTPException(403, "Not authorized to assign technicians.")
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Work order not found.")
-    tech_user = db.get(m.User, body.user_id)
-    if not tech_user:
-        raise HTTPException(404, "Technician user not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
+    tech_user = load_in_tenant(db, m.User, body.user_id, user)
+    if body.shift_id:
+        load_in_tenant(db, m.Shift, body.shift_id, user)
 
     prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == body.user_id))
     shift_id = body.shift_id or (prof.shift_id if prof else None)
@@ -2923,6 +2979,7 @@ def assign_technician_to_job(
     else:
         db.add(
             m.WorkOrderAssignment(
+                organization_id=job.organization_id,
                 job_id=job_id,
                 user_id=body.user_id,
                 shift_id=shift_id,
@@ -2937,8 +2994,8 @@ def assign_technician_to_job(
     if job.status in ("created", "planned"):
         job.status = "approved"
 
-    notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}")
-    audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}")
+    notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
+    audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -2953,8 +3010,9 @@ def remove_job_assignment(
 ):
     if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
         raise HTTPException(403, "Not authorized to modify assignments.")
-    row = db.get(m.WorkOrderAssignment, assign_id)
-    if row and row.job_id == job_id:
+    load_in_tenant(db, m.Job, job_id, user)
+    row = load_in_tenant(db, m.WorkOrderAssignment, assign_id, user)
+    if row.job_id == job_id:
         db.delete(row)
         db.commit()
     return {"message": "Assignment removed."}
@@ -2968,9 +3026,7 @@ def update_work_details(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     if "breakdown_reason" in body:
         job.breakdown_reason = body["breakdown_reason"]
@@ -2991,48 +3047,76 @@ def update_work_details(
     return job_dict(db, job, user)
 
 
-def ensure_inventory_warehouses(db: Session) -> m.Warehouse:
-    """Guarantee default warehouse(s) exist and backfill legacy SparePart stock into InventoryStock."""
-    wh_main = db.scalar(select(m.Warehouse).order_by(m.Warehouse.id.asc()))
+def ensure_inventory_warehouses(
+    db: Session,
+    organization_id: int = 1,
+    site_id: int | None = None,
+    create_if_missing: bool = False,
+) -> m.Warehouse | None:
+    """Guarantee default warehouse(s) exist for the target organization and backfill SparePart stock."""
+    wh_main = db.scalar(
+        select(m.Warehouse)
+        .where(m.Warehouse.organization_id == int(organization_id))
+        .order_by(m.Warehouse.id.asc())
+    )
     created = False
     if not wh_main:
-        wh_main = m.Warehouse(
-            code="WH-MAIN",
-            name="Central Maintenance Store",
-            location_area="Plant A",
-            manager_name="Meena Store",
-            active=True,
-        )
-        wh_b = m.Warehouse(
-            code="WH-PLANT-B",
-            name="Plant B Tool & Electrical Crib",
-            location_area="Plant B",
-            manager_name="Meena Store",
-            active=True,
-        )
-        db.add_all([wh_main, wh_b])
-        db.flush()
-        created = True
-
-    parts_with_stock = set(db.scalars(select(m.InventoryStock.part_id)).all())
-    for p in db.scalars(select(m.SparePart)).all():
-        if p.id not in parts_with_stock:
-            db.add(
-                m.InventoryStock(
-                    warehouse_id=wh_main.id,
-                    part_id=p.id,
-                    on_hand=int(p.stock or 0),
-                    reserved_qty=0,
-                    bin_code=p.location_bin or "A-1",
-                )
+        if int(organization_id) == 1:
+            wh_main = m.Warehouse(
+                organization_id=1,
+                code="WH-MAIN",
+                name="Central Maintenance Store",
+                location_area="Plant A",
+                manager_name="Meena Store",
+                active=True,
             )
+            wh_b = m.Warehouse(
+                organization_id=1,
+                code="WH-PLANT-B",
+                name="Plant B Tool & Electrical Crib",
+                location_area="Plant B",
+                manager_name="Meena Store",
+                active=True,
+            )
+            db.add_all([wh_main, wh_b])
+            db.flush()
             created = True
+        elif create_if_missing:
+            wh_main = m.Warehouse(
+                organization_id=int(organization_id),
+                site_id=site_id,
+                code=f"WH-ORG{int(organization_id)}-MAIN",
+                name="Main Plant Store",
+                location_area="Main Plant Store",
+                manager_name="Store Manager",
+                active=True,
+            )
+            db.add(wh_main)
+            db.flush()
+            created = True
+
+    if wh_main:
+        parts_with_stock = set(db.scalars(select(m.InventoryStock.part_id)).all())
+        for p in db.scalars(select(m.SparePart).where(m.SparePart.organization_id == int(organization_id))).all():
+            if p.id not in parts_with_stock:
+                db.add(
+                    m.InventoryStock(
+                        organization_id=int(organization_id),
+                        site_id=wh_main.site_id,
+                        warehouse_id=wh_main.id,
+                        part_id=p.id,
+                        on_hand=int(p.stock or 0),
+                        reserved_qty=0,
+                        bin_code=p.location_bin or "A-1",
+                    )
+                )
+                created = True
     if created:
         db.flush()
     return wh_main
 
 
-def get_or_create_stock_row(db: Session, warehouse_id: int, part_id: int, bin_code: str = "A-1") -> m.InventoryStock:
+def get_or_create_stock_row(db: Session, warehouse_id: int, part_id: int, bin_code: str = "A-1", organization_id: int | None = None) -> m.InventoryStock:
     row = db.scalar(
         select(m.InventoryStock).where(
             m.InventoryStock.warehouse_id == warehouse_id,
@@ -3040,7 +3124,11 @@ def get_or_create_stock_row(db: Session, warehouse_id: int, part_id: int, bin_co
         )
     )
     if not row:
+        wh = db.get(m.Warehouse, warehouse_id)
+        org_id = int(organization_id or (wh.organization_id if wh else 1))
         row = m.InventoryStock(
+            organization_id=org_id,
+            site_id=wh.site_id if wh else None,
             warehouse_id=warehouse_id,
             part_id=part_id,
             on_hand=0,
@@ -3073,9 +3161,14 @@ def record_inventory_tx(
     to_warehouse_id: int | None = None,
     reference: str = "",
     notes: str = "",
+    organization_id: int | None = None,
 ):
+    wh = db.get(m.Warehouse, warehouse_id)
+    org_id = int(organization_id or (wh.organization_id if wh else 1))
     db.add(
         m.InventoryTransaction(
+            organization_id=org_id,
+            site_id=wh.site_id if wh else None,
             tx_type=tx_type,
             part_id=part_id,
             warehouse_id=warehouse_id,
@@ -3096,26 +3189,28 @@ def add_job_part(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
     part_id = int(body["part_id"])
     qty = int(body.get("qty", 1))
     if qty <= 0:
         raise HTTPException(422, "Quantity must be greater than zero.")
-    part = db.get(m.SparePart, part_id)
-    if not part:
-        raise HTTPException(404, "Part not found.")
+    part = load_in_tenant(db, m.SparePart, part_id, user)
 
-    wh_main = ensure_inventory_warehouses(db)
+    wh_main = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
     wh_id_raw = body.get("warehouse_id")
     if wh_id_raw:
-        stock_row = get_or_create_stock_row(db, int(wh_id_raw), part.id, part.location_bin or "A-1")
+        wh = load_in_tenant(db, m.Warehouse, int(wh_id_raw), user)
+        stock_row = get_or_create_stock_row(db, wh.id, part.id, part.location_bin or "A-1", organization_id=job.organization_id)
     else:
-        rows = db.scalars(select(m.InventoryStock).where(m.InventoryStock.part_id == part.id)).all()
+        rows = db.scalars(
+            select(m.InventoryStock).where(
+                m.InventoryStock.part_id == part.id,
+                m.InventoryStock.organization_id == job.organization_id,
+            )
+        ).all()
         stock_row = max(rows, key=lambda r: (r.on_hand - r.reserved_qty), default=None)
         if not stock_row:
-            stock_row = get_or_create_stock_row(db, wh_main.id, part.id, part.location_bin or "A-1")
+            stock_row = get_or_create_stock_row(db, wh_main.id, part.id, part.location_bin or "A-1", organization_id=job.organization_id)
 
     avail = max(0, int(stock_row.on_hand or 0) - int(stock_row.reserved_qty or 0))
     if qty > avail:
@@ -3124,6 +3219,7 @@ def add_job_part(
     stock_row.reserved_qty = int(stock_row.reserved_qty or 0) + qty
     stock_row.updated_at = utcnow()
     jp = m.JobPart(
+        organization_id=job.organization_id,
         job_id=job.id,
         part_id=part.id,
         warehouse_id=stock_row.warehouse_id,
@@ -3142,6 +3238,7 @@ def add_job_part(
         job_id=job.id,
         reference=job.wo_number or f"WO-{job.id}",
         notes=f"Reserved for {job.wo_number or job.title}",
+        organization_id=job.organization_id,
     )
     db.commit()
     return job_dict(db, job, user)
@@ -3154,8 +3251,9 @@ def remove_job_part(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
-    jp = db.get(m.JobPart, jp_id)
-    if jp and jp.job_id == job_id:
+    load_in_tenant(db, m.Job, job_id, user)
+    jp = load_in_tenant(db, m.JobPart, jp_id, user)
+    if jp.job_id == job_id:
         if getattr(jp, "status", "reserved") == "reserved" and getattr(jp, "warehouse_id", None):
             stock_row = db.scalar(
                 select(m.InventoryStock).where(
@@ -3176,6 +3274,7 @@ def remove_job_part(
                     job_id=job_id,
                     reference=f"WO-{job_id}",
                     notes="Reservation released",
+                    organization_id=jp.organization_id,
                 )
         db.delete(jp)
         db.commit()
@@ -3190,15 +3289,16 @@ def return_job_part(
     user: m.User = Depends(require("job.work")),
 ):
     """Return reserved or issued spare parts back to warehouse store (SCR-031)."""
-    jp = db.get(m.JobPart, jp_id)
-    if not jp or jp.job_id != job_id:
+    job = load_in_tenant(db, m.Job, job_id, user)
+    jp = load_in_tenant(db, m.JobPart, jp_id, user)
+    if jp.job_id != job_id:
         raise HTTPException(404, "Work order part allocation not found.")
     if getattr(jp, "status", "reserved") == "returned":
         raise HTTPException(409, "Parts already returned to warehouse.")
 
-    wh_main = ensure_inventory_warehouses(db)
+    wh_main = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
     wh_id = getattr(jp, "warehouse_id", None) or wh_main.id
-    stock_row = get_or_create_stock_row(db, wh_id, jp.part_id)
+    stock_row = get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
     prev_status = getattr(jp, "status", "reserved") or "reserved"
     if prev_status == "reserved":
         stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
@@ -3220,9 +3320,9 @@ def return_job_part(
         job_id=job_id,
         reference=f"WO-{job_id}",
         notes="Returned unused material to store",
+        organization_id=job.organization_id,
     )
     db.commit()
-    job = db.get(m.Job, job_id)
     return job_dict(db, job, user)
 
 
@@ -3234,9 +3334,7 @@ def upload_job_photo(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Job not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     ext = Path(file.filename or "").suffix or ".jpg"
     filename = f"wo_{job.id}_{uuid.uuid4().hex[:8]}{ext}"
@@ -3244,7 +3342,7 @@ def upload_job_photo(
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
 
-    p = m.JobPhoto(job_id=job.id, filename=filename, note=note)
+    p = m.JobPhoto(organization_id=job.organization_id, job_id=job.id, filename=filename, note=note)
     db.add(p)
     db.commit()
     return job_dict(db, job, user)
@@ -3253,10 +3351,10 @@ def upload_job_photo(
 # ---------------------------------------------------------------- MULTI-WAREHOUSE INVENTORY & SPARE PARTS (SCR-029 to SCR-033)
 @app.get("/api/warehouses")
 def list_warehouses(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    ensure_inventory_warehouses(db)
+    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
     db.commit()
-    whs = db.scalars(select(m.Warehouse).order_by(m.Warehouse.code)).all()
-    stocks = db.scalars(select(m.InventoryStock).options(joinedload(m.InventoryStock.part))).all()
+    whs = db.scalars(tenant_scope(select(m.Warehouse), m.Warehouse, user).order_by(m.Warehouse.code)).all()
+    stocks = db.scalars(tenant_scope(select(m.InventoryStock).options(joinedload(m.InventoryStock.part)), m.InventoryStock, user)).all()
     out = []
     for w in whs:
         wh_stocks = [s for s in stocks if s.warehouse_id == w.id]
@@ -3292,17 +3390,20 @@ def create_warehouse(body: WarehouseIn, db: Session = Depends(get_db), user: m.U
         raise HTTPException(422, "Warehouse code and name are required.")
     if db.scalar(select(m.Warehouse).where(m.Warehouse.code == code)):
         raise HTTPException(409, f"Warehouse code '{code}' already exists.")
+    site = load_in_tenant(db, m.Site, body.site_id, user) if body.site_id else None
+    org_id = resolve_create_org(user, parent_org_id=(site.organization_id if site else None))
     wh = m.Warehouse(
+        organization_id=org_id,
         code=code,
         name=body.name.strip(),
-        site_id=body.site_id,
+        site_id=body.site_id or getattr(user, "site_id", None),
         location_area=body.location_area.strip() or "Main Plant",
         manager_name=body.manager_name.strip(),
         active=body.active,
     )
     db.add(wh)
     db.flush()
-    audit(db, user, "create_warehouse", "warehouse", wh.id, f"Registered warehouse {wh.code}: {wh.name}")
+    audit(db, user, "create_warehouse", "warehouse", wh.id, f"Registered warehouse {wh.code}: {wh.name}", organization_id=org_id)
     db.commit()
     db.refresh(wh)
     return {"id": wh.id, "code": wh.code, "name": wh.name, "location_area": wh.location_area, "manager_name": wh.manager_name, "active": wh.active}
@@ -3316,16 +3417,18 @@ def list_inventory_stock(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    ensure_inventory_warehouses(db)
+    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
     db.commit()
-    stmt = (
-        select(m.InventoryStock)
-        .options(joinedload(m.InventoryStock.warehouse), joinedload(m.InventoryStock.part))
-        .order_by(m.InventoryStock.warehouse_id, m.InventoryStock.part_id)
-    )
+    stmt = tenant_scope(
+        select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse), joinedload(m.InventoryStock.part)),
+        m.InventoryStock,
+        user,
+    ).order_by(m.InventoryStock.warehouse_id, m.InventoryStock.part_id)
     if warehouse_id:
+        load_in_tenant(db, m.Warehouse, warehouse_id, user)
         stmt = stmt.where(m.InventoryStock.warehouse_id == warehouse_id)
     if part_id:
+        load_in_tenant(db, m.SparePart, part_id, user)
         stmt = stmt.where(m.InventoryStock.part_id == part_id)
 
     rows = db.scalars(stmt).all()
@@ -3367,17 +3470,17 @@ def list_inventory_transactions(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = (
-        select(m.InventoryTransaction)
-        .options(
+    stmt = tenant_scope(
+        select(m.InventoryTransaction).options(
             joinedload(m.InventoryTransaction.part),
             joinedload(m.InventoryTransaction.warehouse),
             joinedload(m.InventoryTransaction.to_warehouse),
-        )
-        .order_by(m.InventoryTransaction.created_at.desc(), m.InventoryTransaction.id.desc())
-        .limit(min(limit, 500))
-    )
+        ),
+        m.InventoryTransaction,
+        user,
+    ).order_by(m.InventoryTransaction.created_at.desc(), m.InventoryTransaction.id.desc()).limit(min(limit, 500))
     if warehouse_id:
+        load_in_tenant(db, m.Warehouse, warehouse_id, user)
         stmt = stmt.where(
             or_(
                 m.InventoryTransaction.warehouse_id == warehouse_id,
@@ -3385,6 +3488,7 @@ def list_inventory_transactions(
             )
         )
     if part_id:
+        load_in_tenant(db, m.SparePart, part_id, user)
         stmt = stmt.where(m.InventoryTransaction.part_id == part_id)
     if tx_type and tx_type != "all":
         stmt = stmt.where(m.InventoryTransaction.tx_type == tx_type)
@@ -3433,18 +3537,16 @@ def transfer_inventory_stock(
     if body.qty <= 0:
         raise HTTPException(422, "Transfer quantity must be positive.")
 
-    part = db.get(m.SparePart, body.part_id)
-    src_wh = db.get(m.Warehouse, body.from_warehouse_id)
-    dst_wh = db.get(m.Warehouse, body.to_warehouse_id)
-    if not part or not src_wh or not dst_wh:
-        raise HTTPException(404, "Part or warehouse not found.")
+    part = load_in_tenant(db, m.SparePart, body.part_id, user)
+    src_wh = load_in_tenant(db, m.Warehouse, body.from_warehouse_id, user)
+    dst_wh = load_in_tenant(db, m.Warehouse, body.to_warehouse_id, user)
 
-    src_stock = get_or_create_stock_row(db, src_wh.id, part.id, part.location_bin or "A-1")
+    src_stock = get_or_create_stock_row(db, src_wh.id, part.id, part.location_bin or "A-1", organization_id=src_wh.organization_id)
     avail = max(0, int(src_stock.on_hand or 0) - int(src_stock.reserved_qty or 0))
     if body.qty > avail:
         raise HTTPException(409, f"Only {avail} available to transfer from {src_wh.name}.")
 
-    dst_stock = get_or_create_stock_row(db, dst_wh.id, part.id, body.bin_code or part.location_bin or "A-1")
+    dst_stock = get_or_create_stock_row(db, dst_wh.id, part.id, body.bin_code or part.location_bin or "A-1", organization_id=dst_wh.organization_id)
     src_stock.on_hand -= body.qty
     src_stock.updated_at = utcnow()
     dst_stock.on_hand += body.qty
@@ -3463,8 +3565,9 @@ def transfer_inventory_stock(
         to_warehouse_id=dst_wh.id,
         reference=f"{src_wh.code} -> {dst_wh.code}",
         notes=body.notes.strip() or f"Transferred {body.qty} {part.unit}",
+        organization_id=part.organization_id,
     )
-    audit(db, user, "stock_transfer", "spare_part", part.id, f"Transferred {body.qty} {part.unit} of {part.sku} from {src_wh.code} to {dst_wh.code}")
+    audit(db, user, "stock_transfer", "spare_part", part.id, f"Transferred {body.qty} {part.unit} of {part.sku} from {src_wh.code} to {dst_wh.code}", organization_id=part.organization_id)
     db.commit()
     return {
         "message": f"Transferred {body.qty} {part.unit} from {src_wh.name} to {dst_wh.name}.",
@@ -3478,10 +3581,10 @@ def transfer_inventory_stock(
 @app.get("/api/spare_parts")
 @app.get("/api/parts")
 def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    ensure_inventory_warehouses(db)
+    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
     db.commit()
-    parts = db.scalars(select(m.SparePart).order_by(m.SparePart.name)).all()
-    all_stocks = db.scalars(select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse))).all()
+    parts = db.scalars(tenant_scope(select(m.SparePart), m.SparePart, user).order_by(m.SparePart.name)).all()
+    all_stocks = db.scalars(tenant_scope(select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse)), m.InventoryStock, user)).all()
     by_part: dict[int, list[m.InventoryStock]] = {}
     for s in all_stocks:
         by_part.setdefault(s.part_id, []).append(s)
@@ -3525,11 +3628,15 @@ def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(curre
 
 @app.post("/api/parts", status_code=201)
 def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
-    wh_main = ensure_inventory_warehouses(db)
+    wh_arg = body.get("warehouse_id")
+    wh = load_in_tenant(db, m.Warehouse, int(wh_arg), user) if wh_arg else None
+    org_id = resolve_create_org(user, body.get("organization_id"), parent_org_id=(wh.organization_id if wh else None))
+    wh_main = wh or ensure_inventory_warehouses(db, organization_id=org_id, site_id=getattr(user, "site_id", None), create_if_missing=True)
     init_stock = int(body.get("stock", 0))
-    wh_id = int(body["warehouse_id"]) if body.get("warehouse_id") else wh_main.id
+    wh_id = wh_main.id
     bin_loc = body.get("location_bin", "Warehouse A-1")
     p = m.SparePart(
+        organization_id=org_id,
         sku=body["sku"].strip(),
         name=body["name"].strip(),
         category=body.get("category", "General"),
@@ -3543,9 +3650,9 @@ def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = 
     )
     db.add(p)
     db.flush()
-    db.add(m.InventoryStock(warehouse_id=wh_id, part_id=p.id, on_hand=init_stock, reserved_qty=0, bin_code=bin_loc))
+    db.add(m.InventoryStock(organization_id=org_id, site_id=wh_main.site_id, warehouse_id=wh_id, part_id=p.id, on_hand=init_stock, reserved_qty=0, bin_code=bin_loc))
     if init_stock > 0:
-        record_inventory_tx(db, "stock_in", p.id, wh_id, init_stock, user.name, reference="INITIAL", notes="Opening spare part balance")
+        record_inventory_tx(db, "stock_in", p.id, wh_id, init_stock, user.name, reference="INITIAL", notes="Opening spare part balance", organization_id=org_id)
     db.commit()
     db.refresh(p)
     return p
@@ -3553,13 +3660,16 @@ def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = 
 
 @app.post("/api/parts/{part_id}/stock")
 def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
-    part = db.get(m.SparePart, part_id)
-    if not part:
-        raise HTTPException(404, "Part not found.")
+    part = load_in_tenant(db, m.SparePart, part_id, user)
     qty = int(body.get("qty", 0))
-    wh_main = ensure_inventory_warehouses(db)
-    wh_id = int(body["warehouse_id"]) if body.get("warehouse_id") else wh_main.id
-    stock_row = get_or_create_stock_row(db, wh_id, part.id, part.location_bin or "A-1")
+    wh_arg = body.get("warehouse_id")
+    if wh_arg:
+        wh = load_in_tenant(db, m.Warehouse, int(wh_arg), user)
+        wh_id = wh.id
+    else:
+        wh_main = ensure_inventory_warehouses(db, organization_id=part.organization_id, create_if_missing=True)
+        wh_id = wh_main.id
+    stock_row = get_or_create_stock_row(db, wh_id, part.id, part.location_bin or "A-1", organization_id=part.organization_id)
     if stock_row.on_hand + qty < stock_row.reserved_qty:
         raise HTTPException(409, f"Cannot reduce stock below reserved quantity ({stock_row.reserved_qty}).")
     stock_row.on_hand += qty
@@ -3574,8 +3684,9 @@ def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), u
         user.name,
         reference="MANUAL",
         notes=body.get("notes", f"Manual stock adjustment ({qty:+d})"),
+        organization_id=part.organization_id,
     )
-    audit(db, user, "stock_in", "spare_part", part.id, f"Adjusted {qty:+d} {part.unit} for {part.name}. Stock now {part.stock}")
+    audit(db, user, "stock_in", "spare_part", part.id, f"Adjusted {qty:+d} {part.unit} for {part.name}. Stock now {part.stock}", organization_id=part.organization_id)
     db.commit()
     return {"id": part.id, "name": part.name, "stock": part.stock}
 
@@ -3583,7 +3694,8 @@ def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), u
 # ---------------------------------------------------------------- ASSET BILL OF MATERIALS (BOM)
 @app.get("/api/assets/{asset_id}/bom")
 def get_asset_bom(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    items = db.scalars(select(m.BOMItem).where(m.BOMItem.asset_id == asset_id)).all()
+    load_in_tenant(db, m.Asset, asset_id, user)
+    items = db.scalars(tenant_scope(select(m.BOMItem).where(m.BOMItem.asset_id == asset_id), m.BOMItem, user)).all()
     return [
         {
             "id": b.id,
@@ -3602,11 +3714,12 @@ def get_asset_bom(asset_id: int, db: Session = Depends(get_db), user: m.User = D
 
 @app.post("/api/assets/{asset_id}/bom", status_code=201)
 def add_asset_bom_item(asset_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("bom.manage"))):
-    part_id = int(body["part_id"])
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
+    part = load_in_tenant(db, m.SparePart, int(body["part_id"]), user)
     qty = int(body.get("qty_recommended", 1))
     notes = body.get("notes", "")
 
-    bom = m.BOMItem(asset_id=asset_id, part_id=part_id, qty_recommended=qty, notes=notes)
+    bom = m.BOMItem(organization_id=asset.organization_id, asset_id=asset.id, part_id=part.id, qty_recommended=qty, notes=notes)
     db.add(bom)
     db.commit()
     return {"message": "Part added to asset Bill of Materials."}
@@ -3615,7 +3728,7 @@ def add_asset_bom_item(asset_id: int, body: dict, db: Session = Depends(get_db),
 # ---------------------------------------------------------------- PROCUREMENT WORKFLOW
 @app.get("/api/procurement/requests")
 def list_purchase_requests(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    reqs = db.scalars(select(m.PurchaseRequest).order_by(m.PurchaseRequest.created_at.desc())).all()
+    reqs = db.scalars(tenant_scope(select(m.PurchaseRequest), m.PurchaseRequest, user).order_by(m.PurchaseRequest.created_at.desc())).all()
     return [
         {
             "id": r.id,
@@ -3637,12 +3750,13 @@ def list_purchase_requests(db: Session = Depends(get_db), user: m.User = Depends
 def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("procurement.manage"))):
     part_id = int(body["part_id"])
     qty = int(body["qty"])
-    part = db.get(m.SparePart, part_id)
-    if not part:
-        raise HTTPException(404, "Part not found.")
+    part = load_in_tenant(db, m.SparePart, part_id, user)
+    org_id = resolve_create_org(user, parent_org_id=part.organization_id)
 
     n = (db.scalar(select(func.max(m.PurchaseRequest.id))) or 0) + 1
     pr = m.PurchaseRequest(
+        organization_id=org_id,
+        site_id=getattr(user, "site_id", None),
         pr_number=f"PR-{date.today().year}-{n:04d}",
         part_id=part.id,
         qty=qty,
@@ -3653,7 +3767,7 @@ def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.U
     )
     db.add(pr)
     db.commit()
-    notify(db, users_with_role(db, "purchase_manager", "admin"), f"New Purchase Request {pr.pr_number} raised for {part.name} (qty: {qty})", "/procurement")
+    notify(db, users_with_role(db, "purchase_manager", "admin", organization_id=org_id), f"New Purchase Request {pr.pr_number} raised for {part.name} (qty: {qty})", "/procurement", organization_id=org_id)
     db.commit()
     return {"id": pr.id, "pr_number": pr.pr_number, "message": "Purchase request created."}
 
@@ -3665,9 +3779,7 @@ def procurement_action(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    pr = db.get(m.PurchaseRequest, pr_id)
-    if not pr:
-        raise HTTPException(404, "Purchase request not found.")
+    pr = load_in_tenant(db, m.PurchaseRequest, pr_id, user)
 
     user_perms = PERMISSIONS.get(user.role, set())
     has_all = "*" in user_perms or user.role in ("admin", "super_admin")
@@ -3677,20 +3789,20 @@ def procurement_action(
             raise HTTPException(403, "Permission denied")
         pr.status = "approved"
         pr.approved_by = user.id
-        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} approved", "/procurement")
+        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} approved", "/procurement", organization_id=pr.organization_id)
     elif action == "order":
         if not (has_all or "procurement.order" in user_perms or "procurement.manage" in user_perms):
             raise HTTPException(403, "Permission denied")
         pr.status = "ordered"
         pr.ordered_at = utcnow()
-        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} has been ordered", "/procurement")
+        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} has been ordered", "/procurement", organization_id=pr.organization_id)
     elif action == "receive":
         if not (has_all or "procurement.manage" in user_perms or "procurement.order" in user_perms):
             raise HTTPException(403, "Permission denied")
         pr.status = "received"
         pr.received_at = utcnow()
-        wh_main = ensure_inventory_warehouses(db)
-        stock_row = get_or_create_stock_row(db, wh_main.id, pr.part.id, pr.part.location_bin or "A-1")
+        wh_main = ensure_inventory_warehouses(db, organization_id=pr.organization_id, site_id=pr.site_id, create_if_missing=True)
+        stock_row = get_or_create_stock_row(db, wh_main.id, pr.part.id, pr.part.location_bin or "A-1", organization_id=pr.organization_id)
         stock_row.on_hand += pr.qty
         stock_row.updated_at = utcnow()
         sync_part_total_stock(db, pr.part)
@@ -3703,13 +3815,14 @@ def procurement_action(
             user.name,
             reference=pr.pr_number,
             notes=f"Received via {pr.pr_number}",
+            organization_id=pr.organization_id,
         )
-        audit(db, user, "receive_pr", "purchase_request", pr.id, f"Received {pr.qty} {pr.part.unit} of {pr.part.name}")
+        audit(db, user, "receive_pr", "purchase_request", pr.id, f"Received {pr.qty} {pr.part.unit} of {pr.part.name}", organization_id=pr.organization_id)
     elif action == "reject":
         if not (has_all or "procurement.approve" in user_perms or "procurement.manage" in user_perms):
             raise HTTPException(403, "Permission denied")
         pr.status = "rejected"
-        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected", "/procurement")
+        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected", "/procurement", organization_id=pr.organization_id)
 
     db.commit()
     return {"id": pr.id, "status": pr.status}
@@ -3718,8 +3831,9 @@ def procurement_action(
 # ---------------------------------------------------------------- CONDITION MONITORING & AUTO-WORK ORDERS
 @app.get("/api/condition/readings")
 def list_condition_readings(asset_id: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    stmt = select(m.ConditionReading).order_by(m.ConditionReading.recorded_at.desc())
+    stmt = tenant_scope(select(m.ConditionReading), m.ConditionReading, user).order_by(m.ConditionReading.recorded_at.desc())
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.ConditionReading.asset_id == asset_id)
     return [
         {
@@ -3742,9 +3856,7 @@ def list_condition_readings(asset_id: int | None = None, db: Session = Depends(g
 @app.post("/api/condition/readings", status_code=201)
 def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("reading.log"))):
     asset_id = int(body["asset_id"])
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
 
     metric = body["metric"]
     val = float(body["value"])
@@ -3759,6 +3871,8 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
         reading_status = "warning"
 
     reading = m.ConditionReading(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=asset.id,
         metric=metric,
         value=val,
@@ -3785,6 +3899,8 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
         if not existing:
             n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
             auto_wo = m.Job(
+                organization_id=asset.organization_id,
+                site_id=asset.site_id,
                 wo_number=f"WO-{date.today().year}-{n:04d}",
                 type="repair",
                 din_type="repair",
@@ -3798,9 +3914,9 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
                 loto_required=True,
             )
             db.add(auto_wo)
-            audit(db, user, "auto_condition_wo", "job", n, f"Threshold breach: auto-created emergency WO on {asset.name}")
+            audit(db, user, "auto_condition_wo", "job", n, f"Threshold breach: auto-created emergency WO on {asset.name}", organization_id=asset.organization_id)
 
-    audit(db, user, "condition_reading", "condition_reading", reading.id, f"Logged {metric}={val} {unit} ({reading_status}) on {asset.name}")
+    audit(db, user, "condition_reading", "condition_reading", reading.id, f"Logged {metric}={val} {unit} ({reading_status}) on {asset.name}", organization_id=asset.organization_id)
     db.commit()
     return {
         "id": reading.id,
@@ -3857,8 +3973,13 @@ def ensure_iot_telemetry_seeded(db: Session):
             ("SNS-GEN-OIL", "Generator Lube Oil Pressure", gen.id, "oil_pressure", "bar", "<=", 2.5, 1.5, "GW-POWER-01", 3.8),
         ]
         for code, name, aid, metric, unit, op, wth, cth, gw, val in seed_sensors:
+            tgt_a = next((x for x in assets if x.id == aid), None)
+            a_org = tgt_a.organization_id if tgt_a else 1
+            a_site = tgt_a.site_id if tgt_a else None
             db.add(
                 m.IoTSensor(
+                    organization_id=a_org,
+                    site_id=a_site,
                     sensor_code=code,
                     name=name,
                     asset_id=aid,
@@ -3876,6 +3997,8 @@ def ensure_iot_telemetry_seeded(db: Session):
             )
             db.add(
                 m.ConditionReading(
+                    organization_id=a_org,
+                    site_id=a_site,
                     asset_id=aid,
                     metric=metric,
                     value=val,
@@ -3895,6 +4018,8 @@ def ensure_iot_telemetry_seeded(db: Session):
         for a in util_assets[:2]:
             db.add(
                 m.UtilityMeterReading(
+                    organization_id=a.organization_id,
+                    site_id=a.site_id,
                     asset_id=a.id,
                     utility_type=a.utility_type or "compressor",
                     meter_name="Main kWh Energy Meter",
@@ -3918,18 +4043,20 @@ def get_utilities_overview(db: Session = Depends(get_db), user: m.User = Depends
     db.commit()
 
     util_assets = db.scalars(
-        select(m.Asset)
-        .options(joinedload(m.Asset.location))
-        .where(m.Asset.utility_type.is_not(None))
-        .order_by(m.Asset.code)
+        tenant_scope(
+            select(m.Asset).options(joinedload(m.Asset.location)).where(m.Asset.utility_type.is_not(None)),
+            m.Asset,
+            user,
+        ).order_by(m.Asset.code)
     ).all()
-    sensors = db.scalars(select(m.IoTSensor)).all()
-    alerts = db.scalars(select(m.SensorAlert).where(m.SensorAlert.status == "active")).all()
+    sensors = db.scalars(tenant_scope(select(m.IoTSensor), m.IoTSensor, user)).all()
+    alerts = db.scalars(tenant_scope(select(m.SensorAlert).where(m.SensorAlert.status == "active"), m.SensorAlert, user)).all()
     meters = db.scalars(
-        select(m.UtilityMeterReading)
-        .options(joinedload(m.UtilityMeterReading.asset))
-        .order_by(m.UtilityMeterReading.recorded_at.desc(), m.UtilityMeterReading.id.desc())
-        .limit(30)
+        tenant_scope(
+            select(m.UtilityMeterReading).options(joinedload(m.UtilityMeterReading.asset)),
+            m.UtilityMeterReading,
+            user,
+        ).order_by(m.UtilityMeterReading.recorded_at.desc(), m.UtilityMeterReading.id.desc()).limit(30)
     ).all()
 
     utilities_out = []
@@ -3999,9 +4126,7 @@ def log_utility_meter(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("reading.log")),
 ):
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(404, "Utility asset not found.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
     if body.reading_value < 0:
         raise HTTPException(422, "Meter reading cannot be negative.")
 
@@ -4015,6 +4140,8 @@ def log_utility_meter(
     )
     delta = round(max(0.0, float(body.reading_value) - float(prev.reading_value)), 2) if prev else 0.0
     mr = m.UtilityMeterReading(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=asset.id,
         utility_type=asset.utility_type or "utility",
         meter_name=body.meter_name.strip(),
@@ -4026,7 +4153,7 @@ def log_utility_meter(
     )
     db.add(mr)
     db.flush()
-    audit(db, user, "utility_meter_log", "utility_meter", mr.id, f"Logged {mr.meter_name}={mr.reading_value} {mr.unit} (+{delta}) on {asset.code}")
+    audit(db, user, "utility_meter_log", "utility_meter", mr.id, f"Logged {mr.meter_name}={mr.reading_value} {mr.unit} (+{delta}) on {asset.code}", organization_id=asset.organization_id)
     db.commit()
     return {
         "id": mr.id,
@@ -4047,8 +4174,9 @@ def list_iot_sensors(
 ):
     ensure_iot_telemetry_seeded(db)
     db.commit()
-    stmt = select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)).order_by(m.IoTSensor.sensor_code)
+    stmt = tenant_scope(select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)), m.IoTSensor, user).order_by(m.IoTSensor.sensor_code)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.IoTSensor.asset_id == asset_id)
     if status and status != "all":
         stmt = stmt.where(m.IoTSensor.last_status == status)
@@ -4100,10 +4228,11 @@ def create_iot_sensor(
         raise HTTPException(422, "Sensor code and name are required.")
     if db.scalar(select(m.IoTSensor).where(m.IoTSensor.sensor_code == code)):
         raise HTTPException(409, f"Sensor '{code}' already exists.")
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(404, "Target asset not found.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+    org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
     sns = m.IoTSensor(
+        organization_id=org_id,
+        site_id=asset.site_id,
         sensor_code=code,
         name=body.name.strip(),
         asset_id=asset.id,
@@ -4117,7 +4246,7 @@ def create_iot_sensor(
     )
     db.add(sns)
     db.flush()
-    audit(db, user, "create_sensor", "iot_sensor", sns.id, f"Registered IoT sensor {sns.sensor_code} on {asset.code}")
+    audit(db, user, "create_sensor", "iot_sensor", sns.id, f"Registered IoT sensor {sns.sensor_code} on {asset.code}", organization_id=org_id)
     db.commit()
     db.refresh(sns)
     return {"id": sns.id, "sensor_code": sns.sensor_code, "name": sns.name, "asset_id": sns.asset_id}
@@ -4140,9 +4269,7 @@ def update_iot_sensor(
 ):
     if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer"):
         raise HTTPException(403, "Only Maintenance Managers or Engineers can modify sensor thresholds.")
-    sns = db.get(m.IoTSensor, sensor_id)
-    if not sns:
-        raise HTTPException(404, "Sensor not found.")
+    sns = load_in_tenant(db, m.IoTSensor, sensor_id, user)
     if body.warning_threshold is not None:
         sns.warning_threshold = body.warning_threshold
     if body.critical_threshold is not None:
@@ -4153,7 +4280,7 @@ def update_iot_sensor(
         sns.gateway_id = body.gateway_id.strip()
     if body.active is not None:
         sns.active = body.active
-    audit(db, user, "update_sensor", "iot_sensor", sns.id, f"Updated thresholds for {sns.sensor_code}")
+    audit(db, user, "update_sensor", "iot_sensor", sns.id, f"Updated thresholds for {sns.sensor_code}", organization_id=sns.organization_id)
     db.commit()
     return {"id": sns.id, "sensor_code": sns.sensor_code, "active": sns.active}
 
@@ -4176,8 +4303,7 @@ def ingest_iot_telemetry(
         .options(joinedload(m.IoTSensor.asset))
         .where(m.IoTSensor.sensor_code == body.sensor_code.strip().upper())
     )
-    if not sns:
-        raise HTTPException(404, f"IoT sensor '{body.sensor_code}' not found.")
+    assert_same_tenant(user, sns)
     asset = sns.asset or db.get(m.Asset, sns.asset_id)
     now = utcnow()
     val = float(body.value)
@@ -4188,6 +4314,8 @@ def ingest_iot_telemetry(
     sns.last_seen_at = now
 
     reading = m.ConditionReading(
+        organization_id=sns.organization_id,
+        site_id=sns.site_id,
         asset_id=sns.asset_id,
         metric=sns.metric,
         value=val,
@@ -4212,6 +4340,8 @@ def ingest_iot_telemetry(
             if not existing:
                 n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
                 auto_wo = m.Job(
+                    organization_id=sns.organization_id,
+                    site_id=sns.site_id,
                     wo_number=f"WO-{date.today().year}-{n:04d}",
                     type="repair",
                     din_type="repair",
@@ -4226,10 +4356,12 @@ def ingest_iot_telemetry(
                 )
                 db.add(auto_wo)
                 db.flush()
-                audit(db, user, "auto_iot_wo", "job", auto_wo.id, f"IoT critical breach on {sns.sensor_code} created {auto_wo.wo_number}")
+                audit(db, user, "auto_iot_wo", "job", auto_wo.id, f"IoT critical breach on {sns.sensor_code} created {auto_wo.wo_number}", organization_id=sns.organization_id)
 
         aname = asset.name if asset else "Equipment"
         alert = m.SensorAlert(
+            organization_id=sns.organization_id,
+            site_id=sns.site_id,
             sensor_id=sns.id,
             asset_id=sns.asset_id,
             severity=status_str,
@@ -4243,10 +4375,10 @@ def ingest_iot_telemetry(
         )
         db.add(alert)
         db.flush()
-        recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin")
-        notify(db, recips, f"IoT {status_str.upper()} Alert: {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities")
+        recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin", organization_id=sns.organization_id)
+        notify(db, recips, f"IoT {status_str.upper()} Alert: {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities", organization_id=sns.organization_id)
 
-    audit(db, user, "iot_ingest", "iot_sensor", sns.id, f"Ingested {sns.sensor_code}={val} {sns.unit} ({status_str})")
+    audit(db, user, "iot_ingest", "iot_sensor", sns.id, f"Ingested {sns.sensor_code}={val} {sns.unit} ({status_str})", organization_id=sns.organization_id)
     db.commit()
     return {
         "reading_id": reading.id,
@@ -4270,15 +4402,18 @@ def get_iot_dashboard(
     ensure_iot_telemetry_seeded(db)
     db.commit()
 
-    sensors = db.scalars(select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)).order_by(m.IoTSensor.sensor_code)).all()
+    if sensor_id:
+        load_in_tenant(db, m.IoTSensor, sensor_id, user)
+    sensors = db.scalars(tenant_scope(select(m.IoTSensor).options(joinedload(m.IoTSensor.asset)), m.IoTSensor, user).order_by(m.IoTSensor.sensor_code)).all()
     selected = next((s for s in sensors if s.id == sensor_id), None) if sensor_id else (sensors[0] if sensors else None)
     history = []
     if selected:
         rows = db.scalars(
-            select(m.ConditionReading)
-            .where(m.ConditionReading.asset_id == selected.asset_id, m.ConditionReading.metric == selected.metric)
-            .order_by(m.ConditionReading.recorded_at.desc(), m.ConditionReading.id.desc())
-            .limit(30)
+            tenant_scope(
+                select(m.ConditionReading).where(m.ConditionReading.asset_id == selected.asset_id, m.ConditionReading.metric == selected.metric),
+                m.ConditionReading,
+                user,
+            ).order_by(m.ConditionReading.recorded_at.desc(), m.ConditionReading.id.desc()).limit(30)
         ).all()
         history = [
             {
@@ -4291,7 +4426,7 @@ def get_iot_dashboard(
             for r in reversed(rows)
         ]
 
-    active_alerts = db.scalar(select(func.count(m.SensorAlert.id)).where(m.SensorAlert.status == "active")) or 0
+    active_alerts = db.scalar(tenant_scope(select(func.count(m.SensorAlert.id)).where(m.SensorAlert.status == "active"), m.SensorAlert, user)) or 0
     return {
         "summary": {
             "total_sensors": len(sensors),
@@ -4321,11 +4456,11 @@ def list_iot_alerts(
     user: m.User = Depends(current_user),
 ):
     """SCR-047: Sensor Alerts list."""
-    stmt = (
-        select(m.SensorAlert)
-        .options(joinedload(m.SensorAlert.sensor), joinedload(m.SensorAlert.asset))
-        .order_by(m.SensorAlert.created_at.desc(), m.SensorAlert.id.desc())
-    )
+    stmt = tenant_scope(
+        select(m.SensorAlert).options(joinedload(m.SensorAlert.sensor), joinedload(m.SensorAlert.asset)),
+        m.SensorAlert,
+        user,
+    ).order_by(m.SensorAlert.created_at.desc(), m.SensorAlert.id.desc())
     if status and status != "all":
         stmt = stmt.where(m.SensorAlert.status == status)
     if severity and severity != "all":
@@ -4366,9 +4501,7 @@ def sensor_alert_action(
 ):
     if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "technician", "production_manager"):
         raise HTTPException(403, "Not authorized to update sensor alerts.")
-    alert = db.get(m.SensorAlert, alert_id)
-    if not alert:
-        raise HTTPException(404, "Sensor alert not found.")
+    alert = load_in_tenant(db, m.SensorAlert, alert_id, user)
     now = utcnow()
     if action == "acknowledge":
         alert.status = "acknowledged"
@@ -4380,7 +4513,7 @@ def sensor_alert_action(
         alert.resolved_at = now
     else:
         raise HTTPException(422, "Invalid alert action. Use acknowledge or resolve.")
-    audit(db, user, f"sensor_alert_{action}", "sensor_alert", alert.id, f"{action.title()}d alert #{alert.id}")
+    audit(db, user, f"sensor_alert_{action}", "sensor_alert", alert.id, f"{action.title()}d alert #{alert.id}", organization_id=alert.organization_id)
     db.commit()
     return {"id": alert.id, "status": alert.status}
 
@@ -4388,7 +4521,8 @@ def sensor_alert_action(
 # ---------------------------------------------------------------- DOCUMENT MANAGEMENT (Version History)
 @app.get("/api/assets/{asset_id}/documents")
 def list_asset_documents(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    docs = db.scalars(select(m.AssetDocument).where(m.AssetDocument.asset_id == asset_id).order_by(m.AssetDocument.uploaded_at.desc())).all()
+    load_in_tenant(db, m.Asset, asset_id, user)
+    docs = db.scalars(tenant_scope(select(m.AssetDocument).where(m.AssetDocument.asset_id == asset_id), m.AssetDocument, user).order_by(m.AssetDocument.uploaded_at.desc())).all()
     return [
         {
             "id": d.id,
@@ -4417,9 +4551,7 @@ def upload_asset_document(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("doc.manage")),
 ):
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
 
     ext = Path(file.filename or "").suffix or ".pdf"
     safe_name = f"doc_{asset.id}_{uuid.uuid4().hex[:8]}{ext}"
@@ -4430,6 +4562,8 @@ def upload_asset_document(
         size = dest.stat().st_size
 
     doc = m.AssetDocument(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=asset.id,
         title=title.strip(),
         doc_type=doc_type,
@@ -4440,7 +4574,7 @@ def upload_asset_document(
         notes=notes.strip(),
     )
     db.add(doc)
-    audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.name}")
+    audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.name}", organization_id=asset.organization_id)
     db.commit()
     return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
 
@@ -4546,14 +4680,15 @@ def list_all_documents(
     ensure_sops_seeded(db)
     db.commit()
 
-    stmt = (
-        select(m.AssetDocument)
-        .options(joinedload(m.AssetDocument.asset))
-        .order_by(m.AssetDocument.uploaded_at.desc(), m.AssetDocument.id.desc())
-    )
+    stmt = tenant_scope(
+        select(m.AssetDocument).options(joinedload(m.AssetDocument.asset)),
+        m.AssetDocument,
+        user,
+    ).order_by(m.AssetDocument.uploaded_at.desc(), m.AssetDocument.id.desc())
     if doc_type and doc_type != "all":
         stmt = stmt.where(m.AssetDocument.doc_type == doc_type)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.AssetDocument.asset_id == asset_id)
 
     docs = db.scalars(stmt).all()
@@ -4578,8 +4713,8 @@ def list_all_documents(
             "notes": d.notes,
         })
 
-    all_docs = db.scalars(select(m.AssetDocument)).all()
-    all_sops = db.scalars(select(m.SOPDocument)).all()
+    all_docs = db.scalars(tenant_scope(select(m.AssetDocument), m.AssetDocument, user)).all()
+    all_sops = db.scalars(tenant_scope(select(m.SOPDocument), m.SOPDocument, user)).all()
     return {
         "summary": {
             "total_docs": len(all_docs),
@@ -4606,9 +4741,7 @@ def upload_central_document(
     perms = get_user_permissions(user, db)
     if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager") and "doc.manage" not in perms and "*" not in perms:
         raise HTTPException(403, "Not authorized to upload controlled documents.")
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Target equipment not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
 
     ext = Path(file.filename or "").suffix or ".pdf"
     safe_name = f"doc_{asset.id}_{uuid.uuid4().hex[:8]}{ext}"
@@ -4618,6 +4751,8 @@ def upload_central_document(
     size = dest.stat().st_size
 
     doc = m.AssetDocument(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=asset.id,
         title=title.strip(),
         doc_type=doc_type.strip(),
@@ -4629,7 +4764,7 @@ def upload_central_document(
     )
     db.add(doc)
     db.flush()
-    audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.code}")
+    audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.code}", organization_id=asset.organization_id)
     db.commit()
     return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
 
@@ -4645,12 +4780,13 @@ def list_sops(
     """SCR-054: List Standard Operating Procedures (SOPs)."""
     ensure_sops_seeded(db)
     db.commit()
-    stmt = select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)).order_by(m.SOPDocument.sop_code)
+    stmt = tenant_scope(select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)), m.SOPDocument, user).order_by(m.SOPDocument.sop_code)
     if status and status != "all":
         stmt = stmt.where(m.SOPDocument.status == status)
     if category and category != "all":
         stmt = stmt.where(m.SOPDocument.category == category)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.SOPDocument.asset_id == asset_id)
 
     return [
@@ -4698,8 +4834,12 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
         raise HTTPException(422, "SOP code and title are required.")
     if db.scalar(select(m.SOPDocument).where(m.SOPDocument.sop_code == code)):
         raise HTTPException(409, f"SOP code '{code}' already exists.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user) if body.asset_id else None
+    org_id = resolve_create_org(user, parent_org_id=(asset.organization_id if asset else None))
 
     sop = m.SOPDocument(
+        organization_id=org_id,
+        site_id=(asset.site_id if asset else getattr(user, "site_id", None)),
         sop_code=code,
         title=body.title.strip(),
         category=body.category.strip() or "Maintenance",
@@ -4714,7 +4854,7 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
     )
     db.add(sop)
     db.flush()
-    audit(db, user, "create_sop", "sop_document", sop.id, f"Created {sop.sop_code} v{sop.version}")
+    audit(db, user, "create_sop", "sop_document", sop.id, f"Created {sop.sop_code} v{sop.version}", organization_id=org_id)
     db.commit()
     return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version}
 
@@ -4726,9 +4866,7 @@ def sop_workflow_action(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    sop = db.get(m.SOPDocument, sop_id)
-    if not sop:
-        raise HTTPException(404, "SOP not found.")
+    sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
     now = utcnow()
     if action == "approve":
         if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager", "plant_head"):
@@ -4754,7 +4892,7 @@ def sop_workflow_action(
         raise HTTPException(422, "Invalid SOP action. Use approve, revise, or archive.")
 
     sop.updated_at = now
-    audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})")
+    audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})", organization_id=sop.organization_id)
     db.commit()
     return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version, "approved_by": sop.approved_by}
 
@@ -4798,8 +4936,8 @@ def list_vendors(db: Session = Depends(get_db), user: m.User = Depends(current_u
     """SCR-048: Vendor Register."""
     ensure_vendors_seeded(db)
     db.commit()
-    vendors = db.scalars(select(m.Vendor).order_by(m.Vendor.code)).all()
-    contracts = db.scalars(select(m.Contract)).all()
+    vendors = db.scalars(tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code)).all()
+    contracts = db.scalars(tenant_scope(select(m.Contract), m.Contract, user)).all()
     return [
         {
             "id": v.id,
@@ -4841,7 +4979,9 @@ def create_vendor(body: VendorIn, db: Session = Depends(get_db), user: m.User = 
         raise HTTPException(422, "Vendor code and name are required.")
     if db.scalar(select(m.Vendor).where(m.Vendor.code == code)):
         raise HTTPException(409, f"Vendor code '{code}' already exists.")
+    org_id = resolve_create_org(user)
     v = m.Vendor(
+        organization_id=org_id,
         code=code,
         name=body.name.strip(),
         service_category=body.service_category.strip() or "AMC Service",
@@ -4855,7 +4995,7 @@ def create_vendor(body: VendorIn, db: Session = Depends(get_db), user: m.User = 
     )
     db.add(v)
     db.flush()
-    audit(db, user, "create_vendor", "vendor", v.id, f"Registered vendor {v.code}: {v.name}")
+    audit(db, user, "create_vendor", "vendor", v.id, f"Registered vendor {v.code}: {v.name}", organization_id=org_id)
     db.commit()
     db.refresh(v)
     return {"id": v.id, "code": v.code, "name": v.name, "service_category": v.service_category, "sla_rating": v.sla_rating, "active": v.active}
@@ -4865,9 +5005,7 @@ def create_vendor(body: VendorIn, db: Session = Depends(get_db), user: m.User = 
 def update_vendor(vendor_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     if user.role not in ("admin", "super_admin", "maintenance_manager", "purchase_manager", "store_manager"):
         raise HTTPException(403, "Not authorized to update vendors.")
-    v = db.get(m.Vendor, vendor_id)
-    if not v:
-        raise HTTPException(404, "Vendor not found.")
+    v = load_in_tenant(db, m.Vendor, vendor_id, user)
     for fld in ("name", "service_category", "contact_person", "phone", "email", "tax_id", "address"):
         if fld in body and body[fld] is not None:
             setattr(v, fld, str(body[fld]).strip())
@@ -4875,7 +5013,7 @@ def update_vendor(vendor_id: int, body: dict, db: Session = Depends(get_db), use
         v.sla_rating = float(body["sla_rating"])
     if "active" in body and body["active"] is not None:
         v.active = bool(body["active"])
-    audit(db, user, "update_vendor", "vendor", v.id, f"Updated vendor {v.code}")
+    audit(db, user, "update_vendor", "vendor", v.id, f"Updated vendor {v.code}", organization_id=v.organization_id)
     db.commit()
     return {"id": v.id, "code": v.code, "name": v.name, "active": v.active}
 
@@ -4884,7 +5022,7 @@ def update_vendor(vendor_id: int, body: dict, db: Session = Depends(get_db), use
 def list_contracts(contract_type: str = "", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     ensure_vendors_seeded(db)
     db.commit()
-    stmt = select(m.Contract).options(joinedload(m.Contract.asset)).order_by(m.Contract.end_date)
+    stmt = tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user).order_by(m.Contract.end_date)
     if contract_type and contract_type != "all":
         stmt = stmt.where(m.Contract.contract_type == contract_type)
     contracts = db.scalars(stmt).all()
@@ -4915,23 +5053,25 @@ def list_contracts(contract_type: str = "", db: Session = Depends(get_db), user:
 
 @app.post("/api/contracts", status_code=201)
 def create_contract(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("contract.manage"))):
-    asset_id = int(body["asset_id"])
+    asset = load_in_tenant(db, m.Asset, int(body["asset_id"]), user)
     vendor_id = int(body["vendor_id"]) if body.get("vendor_id") else None
+    v = load_in_tenant(db, m.Vendor, vendor_id, user) if vendor_id else None
     vname = body.get("vendor_name", "").strip()
-    if vendor_id and not vname:
-        v = db.get(m.Vendor, vendor_id)
-        if v:
-            vname = v.name
+    if v and not vname:
+        vname = v.name
     if not vname:
         raise HTTPException(422, "Vendor name is required.")
     ctype = body.get("contract_type", "warranty")
     n = (db.scalar(select(func.max(m.Contract.id))) or 0) + 1
     prefix = "WRT" if ctype == "warranty" else "AMC"
     cnum = body.get("contract_number", "").strip() or f"{prefix}-{date.today().year}-{n:04d}"
+    org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
 
     c = m.Contract(
+        organization_id=org_id,
+        site_id=asset.site_id,
         contract_number=cnum,
-        asset_id=asset_id,
+        asset_id=asset.id,
         vendor_id=vendor_id,
         vendor_name=vname,
         contract_type=ctype,
@@ -4945,7 +5085,7 @@ def create_contract(body: dict, db: Session = Depends(get_db), user: m.User = De
     )
     db.add(c)
     db.flush()
-    audit(db, user, "create_contract", "contract", c.id, f"Registered {c.contract_number} ({c.contract_type}) for asset #{asset_id}")
+    audit(db, user, "create_contract", "contract", c.id, f"Registered {c.contract_number} ({c.contract_type}) for asset #{asset.id}", organization_id=org_id)
     db.commit()
     return {"id": c.id, "contract_number": c.contract_number, "message": "Contract saved."}
 
@@ -4957,8 +5097,7 @@ def check_expiring_contracts(db: Session = Depends(get_db), user: m.User = Depen
         raise HTTPException(403, "Not authorized to run contract expiry checks.")
     today = date.today()
     now = utcnow()
-    contracts = db.scalars(select(m.Contract).options(joinedload(m.Contract.asset))).all()
-    recipients = users_with_role(db, "maintenance_manager", "purchase_manager", "plant_head", "admin")
+    contracts = db.scalars(tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user)).all()
     alerts = []
     for c in contracts:
         days_left = (c.end_date - today).days
@@ -4969,7 +5108,8 @@ def check_expiring_contracts(db: Session = Depends(get_db), user: m.User = Depen
             cnum = getattr(c, "contract_number", "") or f"AMC-{c.id:04d}"
             alerts.append({"id": c.id, "contract_number": cnum, "asset_name": aname, "days_left": days_left, "status": c.status})
             msg = f"Contract {cnum} ({c.vendor_name} - {aname}) {'EXPIRED' if days_left < 0 else f'expires in {days_left} day(s)'}."
-            notify(db, recipients, msg, "/contracts")
+            recipients = users_with_role(db, "maintenance_manager", "purchase_manager", "plant_head", "admin", organization_id=c.organization_id)
+            notify(db, recipients, msg, "/contracts", organization_id=c.organization_id)
     db.commit()
     return {"checked": len(contracts), "expiring_or_expired": len(alerts), "items": alerts}
 
@@ -4977,7 +5117,7 @@ def check_expiring_contracts(db: Session = Depends(get_db), user: m.User = Depen
 # ---------------------------------------------------------------- MAINTENANCE COSTING & BUDGET CONTROL (SCR-051, SCR-052)
 @app.get("/api/cost-centres")
 def list_cost_centres(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    ccs = db.scalars(select(m.CostCentre).order_by(m.CostCentre.code)).all()
+    ccs = db.scalars(tenant_scope(select(m.CostCentre), m.CostCentre, user).order_by(m.CostCentre.code)).all()
     return [
         {
             "id": c.id,
@@ -5008,10 +5148,11 @@ def create_cost_centre(body: CostCentreIn, db: Session = Depends(get_db), user: 
         raise HTTPException(422, "Cost centre code and name are required.")
     if db.scalar(select(m.CostCentre).where(m.CostCentre.code == code)):
         raise HTTPException(409, f"Cost centre '{code}' already exists.")
-    cc = m.CostCentre(code=code, name=body.name.strip(), budget_annual=float(body.budget_annual or 0.0), budget_spent=0.0)
+    org_id = resolve_create_org(user)
+    cc = m.CostCentre(organization_id=org_id, code=code, name=body.name.strip(), budget_annual=float(body.budget_annual or 0.0), budget_spent=0.0)
     db.add(cc)
     db.flush()
-    audit(db, user, "create_cost_centre", "cost_centre", cc.id, f"Created budget cost centre {cc.code}: {cc.budget_annual}")
+    audit(db, user, "create_cost_centre", "cost_centre", cc.id, f"Created budget cost centre {cc.code}: {cc.budget_annual}", organization_id=org_id)
     db.commit()
     return {"id": cc.id, "code": cc.code, "name": cc.name, "budget_annual": cc.budget_annual}
 
@@ -5020,14 +5161,12 @@ def create_cost_centre(body: CostCentreIn, db: Session = Depends(get_db), user: 
 def update_cost_centre(cc_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     if user.role not in ("admin", "super_admin", "plant_head", "maintenance_manager"):
         raise HTTPException(403, "Not authorized to update maintenance budgets.")
-    cc = db.get(m.CostCentre, cc_id)
-    if not cc:
-        raise HTTPException(404, "Cost centre not found.")
+    cc = load_in_tenant(db, m.CostCentre, cc_id, user)
     if "name" in body and body["name"]:
         cc.name = str(body["name"]).strip()
     if "budget_annual" in body and body["budget_annual"] is not None:
         cc.budget_annual = float(body["budget_annual"])
-    audit(db, user, "update_cost_centre", "cost_centre", cc.id, f"Updated budget for {cc.code} to {cc.budget_annual}")
+    audit(db, user, "update_cost_centre", "cost_centre", cc.id, f"Updated budget for {cc.code} to {cc.budget_annual}", organization_id=cc.organization_id)
     db.commit()
     return {"id": cc.id, "code": cc.code, "name": cc.name, "budget_annual": cc.budget_annual}
 
@@ -5036,9 +5175,9 @@ def update_cost_centre(cc_id: int, body: dict, db: Session = Depends(get_db), us
 def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """SCR-051 & SCR-052: Plant-wide and per-asset Maintenance Costing (Parts + Labour + Vendor + AMC) & Budgets."""
     jobs = db.scalars(
-        select(m.Job).options(joinedload(m.Job.asset), selectinload(m.Job.parts))
+        tenant_scope(select(m.Job).options(joinedload(m.Job.asset), selectinload(m.Job.parts)), m.Job, user)
     ).all()
-    contracts = db.scalars(select(m.Contract).options(joinedload(m.Contract.asset))).all()
+    contracts = db.scalars(tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user)).all()
     ccs = list_cost_centres(db, user)
 
     asset_map: dict[int, dict] = {}
@@ -5123,14 +5262,14 @@ def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User 
 @app.get("/api/contractor/jobs")
 def contractor_assigned_jobs(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """Contractor portal endpoint: shows ONLY work orders assigned to this contractor user."""
-    stmt = select(m.Job).where(m.Job.contractor_id == user.id).order_by(m.Job.due_date)
+    stmt = tenant_scope(select(m.Job).where(m.Job.contractor_id == user.id), m.Job, user).order_by(m.Job.due_date)
     return [job_dict(db, j, user) for j in db.scalars(stmt)]
 
 
 # ---------------------------------------------------------------- USER MANAGEMENT & ROLES (Admin)
 @app.get("/api/admin/users")
 def admin_list_users(db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
-    users = db.scalars(select(m.User).order_by(m.User.name)).all()
+    users = db.scalars(tenant_scope(select(m.User), m.User, user).order_by(m.User.name)).all()
     return [
         {
             "id": u.id,
@@ -5166,6 +5305,8 @@ class UserCreateIn(BaseModel):
     status: str = "active"
     contractor_company: str = ""
     phone: str = ""
+    organization_id: int | None = None
+    site_id: int | None = None
 
 
 class UserUpdateIn(BaseModel):
@@ -5199,6 +5340,8 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
 
     name = (body.full_name or body.name or clean_username or clean_email.split("@")[0]).strip()
     full_name = (body.full_name or body.name or name).strip()
+    org_id = resolve_create_org(user, body.organization_id)
+    site_id = body.site_id if (body.site_id and is_admin_user(user)) else getattr(user, "site_id", None)
 
     new_u = m.User(
         name=name,
@@ -5207,6 +5350,8 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         email=clean_email,
         password_hash=hash_password(body.password),
         role=body.role,
+        organization_id=org_id,
+        site_id=site_id,
         locations=body.locations or [],
         units=body.units or [],
         departments=body.departments or [],
@@ -5216,7 +5361,7 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         must_reset_password=True,
     )
     db.add(new_u)
-    audit(db, user, "create_user", "user", None, f"Created {new_u.name} ({new_u.role})")
+    audit(db, user, "create_user", "user", None, f"Created {new_u.name} ({new_u.role})", organization_id=org_id)
     db.commit()
     db.refresh(new_u)
     return {
@@ -5242,9 +5387,7 @@ def admin_update_user(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
-    target = db.get(m.User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found.")
+    target = load_in_tenant(db, m.User, user_id, user)
 
     if body.email and body.email.strip():
         clean_email = body.email.strip().lower()
@@ -5315,12 +5458,10 @@ def admin_update_user(
 
 @app.put("/api/admin/users/{user_id}/unlock")
 def admin_unlock_user(user_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
-    target = db.get(m.User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found.")
+    target = load_in_tenant(db, m.User, user_id, user)
     target.locked_until = None
     target.failed_logins = 0
-    audit(db, user, "unlock_user", "user", target.id, f"Unlocked account {target.email}")
+    audit(db, user, "unlock_user", "user", target.id, f"Unlocked account {target.email}", organization_id=target.organization_id)
     db.commit()
     return {"message": "User account unlocked."}
 
@@ -5332,9 +5473,7 @@ def admin_toggle_user_status(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
-    target = db.get(m.User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found.")
+    target = load_in_tenant(db, m.User, user_id, user)
     if target.id == user.id:
         raise HTTPException(400, "You cannot change the status of your own account.")
 
@@ -5355,9 +5494,7 @@ def admin_delete_user(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
-    target = db.get(m.User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found.")
+    target = load_in_tenant(db, m.User, user_id, user)
     if target.id == user.id:
         raise HTTPException(400, "You cannot delete your own account.")
 
@@ -5626,12 +5763,10 @@ def update_security_settings(
 def gdpr_export_user_data(user_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     if user.id != user_id and user.role not in ("admin", "super_admin"):
         raise HTTPException(403, "Access denied to export data.")
-    target = db.get(m.User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found.")
+    target = load_in_tenant(db, m.User, user_id, user)
 
-    audits = db.scalars(select(m.AuditLog).where(m.AuditLog.user_name == target.name)).all()
-    jobs_assigned = db.scalars(select(m.Job).where(m.Job.assigned_to == target.id)).all()
+    audits = db.scalars(tenant_scope(select(m.AuditLog).where(m.AuditLog.user_name == target.name), m.AuditLog, user)).all()
+    jobs_assigned = db.scalars(tenant_scope(select(m.Job).where(m.Job.assigned_to == target.id), m.Job, user)).all()
 
     return {
         "user_profile": {"id": target.id, "name": target.name, "email": target.email, "role": target.role},
@@ -5657,7 +5792,11 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
     target_year = year or now.year
 
     completed_jobs = db.scalars(
-        select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(target_year))
+        tenant_scope(
+            select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(target_year)),
+            m.Job,
+            user,
+        )
     ).all()
 
     # PM Compliance: PM work orders completed on or before due date
@@ -5667,7 +5806,7 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
     pm_compliance = round((pm_on_time / pm_total * 100), 1) if pm_total > 0 else 100.0
 
     # Backlog Hours: Remaining estimated hours of open planned work orders
-    open_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(OPEN_STATES))).all()
+    open_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)).all()
     backlog_hours = round(sum(j.estimated_hours for j in open_jobs), 1)
 
     # Wrench Time %: Active repair hands-on hours vs total elapsed time
@@ -5719,11 +5858,11 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
 @app.get("/api/reports/oee")
 def get_oee_metrics(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """OEE = Availability x Performance x Quality per asset."""
-    assets = db.scalars(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"]))).all()
+    assets = db.scalars(tenant_scope(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"])), m.Asset, user)).all()
     res = []
     for a in assets:
         # Calculate availability from logged downtime
-        jobs = db.scalars(select(m.Job).where(m.Job.asset_id == a.id, m.Job.status.in_(["completed", "closed"]))).all()
+        jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.asset_id == a.id, m.Job.status.in_(["completed", "closed"])), m.Job, user)).all()
         downtime = sum(compute_job_downtime_hours(j) for j in jobs)
         operating_window = 720.0  # 30 days * 24 hours
         availability = max(0.5, round((operating_window - min(operating_window, downtime)) / operating_window, 3))
@@ -5747,7 +5886,7 @@ def get_oee_metrics(db: Session = Depends(get_db), user: m.User = Depends(curren
 @app.get("/api/reports/failure-heatmap")
 def get_failure_frequency_heatmap(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """ISO 14224 Failure Frequency & Mode Heatmap."""
-    repairs = db.scalars(select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"]))).all()
+    repairs = db.scalars(tenant_scope(select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"])), m.Job, user)).all()
     matrix = {}
     for r in repairs:
         cat = r.asset.category or "General"
@@ -5765,8 +5904,9 @@ def get_downtime_report(asset_id: int | None = None, year: int | None = None, db
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     monthly = {m_name: {"month": m_name, "repair": 0.0, "scheduled": 0.0, "total": 0.0} for m_name in months}
 
-    stmt = select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y))
+    stmt = tenant_scope(select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y)), m.Job, user)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
 
     for m_name in months:
@@ -5801,8 +5941,9 @@ def get_mtbf_report(asset_id: int | None = None, year: int | None = None, db: Se
     end_window = min(now, datetime(y, 12, 31, 23, 59, 59))
     elapsed_hours = max(1.0, (end_window - start_of_year).total_seconds() / 3600)
 
-    stmt = select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y))
+    stmt = tenant_scope(select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y)), m.Job, user)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
     repairs = db.scalars(stmt).all()
     failures = len(repairs)
@@ -5899,10 +6040,14 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
 
     # Month cost
     month_jobs = db.scalars(
-        select(m.Job).where(
-            m.Job.status.in_(["completed", "closed"]),
-            func.strftime("%Y", m.Job.created_at) == str(cur_year),
-            func.strftime("%m", m.Job.created_at) == f"{cur_month:02d}",
+        tenant_scope(
+            select(m.Job).where(
+                m.Job.status.in_(["completed", "closed"]),
+                func.strftime("%Y", m.Job.created_at) == str(cur_year),
+                func.strftime("%m", m.Job.created_at) == f"{cur_month:02d}",
+            ),
+            m.Job,
+            user,
         )
     ).all()
     month_cost = sum(
@@ -5910,7 +6055,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
         for j in month_jobs
     )
 
-    open_jobs = db.scalars(select(m.Job).where(m.Job.status.in_(OPEN_STATES))).all()
+    open_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)).all()
     closed_jobs_month = len(month_jobs)
     warranty_month = sum(1 for j in month_jobs if j.warranty_at_creation)
     breakdown_month = sum(1 for j in month_jobs if j.type == "repair")
@@ -5918,20 +6063,20 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     # Manager view specific
     pending_approvals = [
         job_dict(db, j, user)
-        for j in db.scalars(select(m.Job).where(m.Job.status.in_(["sent_for_approval", "review"])).order_by(m.Job.created_at))
+        for j in db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(["sent_for_approval", "review"])), m.Job, user).order_by(m.Job.created_at))
     ]
-    pending_transfers = db.scalar(select(func.count(m.Transfer.id)).where(m.Transfer.status == "pending")) or 0
+    pending_transfers = db.scalar(tenant_scope(select(func.count(m.Transfer.id)).where(m.Transfer.status == "pending"), m.Transfer, user)) or 0
 
     ten_days = date.today() + timedelta(days=10)
     due_soon = [
         job_dict(db, j, user)
         for j in db.scalars(
-            select(m.Job).where(m.Job.status.in_(OPEN_STATES), m.Job.due_date <= ten_days).order_by(m.Job.due_date)
+            tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES), m.Job.due_date <= ten_days), m.Job, user).order_by(m.Job.due_date)
         )
     ]
     ongoing = [
         job_dict(db, j, user)
-        for j in db.scalars(select(m.Job).where(m.Job.status == "in_progress").order_by(m.Job.start_time.desc()))
+        for j in db.scalars(tenant_scope(select(m.Job).where(m.Job.status == "in_progress"), m.Job, user).order_by(m.Job.start_time.desc()))
     ]
 
     parts_all = list_spare_parts(db, user)
@@ -5941,36 +6086,46 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     my_tasks = [
         job_dict(db, j, user)
         for j in db.scalars(
-            select(m.Job)
-            .where(
-                or_(m.Job.assigned_to == user.id, m.Job.contractor_id == user.id),
-                m.Job.status.in_(OPEN_STATES),
-            )
-            .order_by(m.Job.priority, m.Job.due_date)
+            tenant_scope(
+                select(m.Job).where(
+                    or_(m.Job.assigned_to == user.id, m.Job.contractor_id == user.id),
+                    m.Job.status.in_(OPEN_STATES),
+                ),
+                m.Job,
+                user,
+            ).order_by(m.Job.priority, m.Job.due_date)
         )
     ]
     due_today_count = sum(1 for t in my_tasks if t["due_date"] and date.fromisoformat(t["due_date"]) <= date.today())
     waiting_approval_count = sum(1 for t in my_tasks if t["status"] == "sent_for_approval")
 
     # Equipment status distribution for donut chart
-    all_assets = db.scalars(select(m.Asset)).all()
-    total_assets = len(all_assets)
+    all_assets = db.scalars(tenant_scope(select(m.Asset), m.Asset, user)).all()
     bd_asset_ids = set(db.scalars(
-        select(m.Job.asset_id).where(
-            or_(m.Job.din_type == "repair", m.Job.type == "repair"),
-            m.Job.status.in_(["in_progress", "approved"]),
+        tenant_scope(
+            select(m.Job.asset_id).where(
+                or_(m.Job.din_type == "repair", m.Job.type == "repair"),
+                m.Job.status.in_(["in_progress", "approved"]),
+            ),
+            m.Job,
+            user,
         )
     ).all())
     pm_asset_ids = set(db.scalars(
-        select(m.Job.asset_id).where(
-            or_(m.Job.din_type.in_(["inspection", "servicing"]), m.Job.type == "scheduled"),
-            m.Job.status.in_(OPEN_STATES),
+        tenant_scope(
+            select(m.Job.asset_id).where(
+                or_(m.Job.din_type.in_(["inspection", "servicing"]), m.Job.type == "scheduled"),
+                m.Job.status.in_(OPEN_STATES),
+            ),
+            m.Job,
+            user,
         )
     ).all()) - bd_asset_ids
     maint_asset_ids = set(db.scalars(
-        select(m.Job.asset_id).where(m.Job.status.in_(OPEN_STATES))
+        tenant_scope(select(m.Job.asset_id).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)
     ).all()) - bd_asset_ids - pm_asset_ids
 
+    total_assets = len(all_assets)
     breakdown_count = sum(1 for a in all_assets if a.id in bd_asset_ids or a.status == "degraded")
     pm_count = sum(1 for a in all_assets if a.id in pm_asset_ids)
     in_maint_count = sum(1 for a in all_assets if a.id in maint_asset_ids or a.status == "in_maintenance")
@@ -5987,7 +6142,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     # Recent 8 jobs
     recent_jobs = [
         job_dict(db, j, user)
-        for j in db.scalars(select(m.Job).order_by(m.Job.created_at.desc()).limit(8))
+        for j in db.scalars(tenant_scope(select(m.Job), m.Job, user).order_by(m.Job.created_at.desc()).limit(8))
     ]
 
     return {
@@ -6014,7 +6169,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
 # ---------------------------------------------------------------- TRANSFERS
 @app.get("/api/transfers")
 def list_transfers(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    stmt = select(m.Transfer).order_by(m.Transfer.created_at.desc())
+    stmt = tenant_scope(select(m.Transfer), m.Transfer, user).order_by(m.Transfer.created_at.desc())
     return [
         {
             "id": t.id,
@@ -6031,30 +6186,33 @@ def list_transfers(db: Session = Depends(get_db), user: m.User = Depends(current
 
 @app.post("/api/assets/{asset_id}/transfer", status_code=201)
 def request_transfer(asset_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("asset.transfer"))):
-    asset = db.get(m.Asset, asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
     if not asset.is_movable:
         raise HTTPException(409, "This asset is fixed in place and cannot be moved.")
     existing = db.scalar(select(m.Transfer).where(m.Transfer.asset_id == asset.id, m.Transfer.status == "pending"))
     if existing:
         raise HTTPException(409, "A transfer is already waiting for approval.")
-    to_loc = db.get(m.Location, int(body["to_location_id"]))
-    if not to_loc:
-        raise HTTPException(404, "Destination location not found.")
+    to_loc = load_in_tenant(db, m.Location, int(body["to_location_id"]), user)
 
-    t = m.Transfer(asset_id=asset.id, to_location_id=to_loc.id, requested_by=user.id, reason=body.get("reason", ""))
+    t = m.Transfer(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
+        asset_id=asset.id,
+        to_location_id=to_loc.id,
+        requested_by=user.id,
+        reason=body.get("reason", ""),
+    )
     db.add(t)
-    notify(db, users_with_role(db, "maintenance_manager", "admin"), f"Transfer requested for {asset.name} to {to_loc.name}", "/transfers")
-    audit(db, user, "request_transfer", "asset", asset.id, f"Requested transfer to {to_loc.name}")
+    notify(db, users_with_role(db, "maintenance_manager", "admin", organization_id=asset.organization_id), f"Transfer requested for {asset.name} to {to_loc.name}", "/transfers", organization_id=asset.organization_id)
+    audit(db, user, "request_transfer", "asset", asset.id, f"Requested transfer to {to_loc.name}", organization_id=asset.organization_id)
     db.commit()
     return {"id": t.id, "message": "Transfer requested."}
 
 
 @app.post("/api/transfers/{transfer_id}/{decision}")
 def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Session = Depends(get_db), user: m.User = Depends(require("transfer.decide"))):
-    t = db.get(m.Transfer, transfer_id)
-    if not t or t.status != "pending":
+    t = load_in_tenant(db, m.Transfer, transfer_id, user)
+    if t.status != "pending":
         raise HTTPException(404, "Transfer not pending.")
 
     if decision == "approve":
@@ -6062,15 +6220,15 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
         t.decided_by = user.id
         from_loc = t.asset.location.name
         t.asset.location_id = t.to_location_id
-        db.add(m.LocationHistory(asset_id=t.asset_id, from_location=from_loc, to_location=t.to_location.name))
-        notify(db, [t.requested_by], f"Transfer approved: {t.asset.name} is now at {t.to_location.name}")
-        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {t.asset.code} to {t.to_location.name}")
+        db.add(m.LocationHistory(organization_id=t.organization_id, site_id=t.site_id, asset_id=t.asset_id, from_location=from_loc, to_location=t.to_location.name))
+        notify(db, [t.requested_by], f"Transfer approved: {t.asset.name} is now at {t.to_location.name}", organization_id=t.organization_id)
+        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {t.asset.code} to {t.to_location.name}", organization_id=t.organization_id)
     elif decision == "reject":
         t.status = "rejected"
         t.decided_by = user.id
         t.reason = body.get("reason", t.reason)
-        notify(db, [t.requested_by], f"Transfer rejected: {t.asset.name}")
-        audit(db, user, "reject_transfer", "transfer", t.id, f"Rejected move of {t.asset.code}")
+        notify(db, [t.requested_by], f"Transfer rejected: {t.asset.name}", organization_id=t.organization_id)
+        audit(db, user, "reject_transfer", "transfer", t.id, f"Rejected move of {t.asset.code}", organization_id=t.organization_id)
     else:
         raise HTTPException(400, "Decision must be approve or reject.")
 
@@ -6081,7 +6239,7 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
 # ---------------------------------------------------------------- AUDIT LOG & NOTIFICATIONS
 @app.get("/api/audit")
 def list_audit(q: str = "", db: Session = Depends(get_db), user: m.User = Depends(require("audit.view"))):
-    stmt = select(m.AuditLog).order_by(m.AuditLog.at.desc())
+    stmt = tenant_scope(select(m.AuditLog), m.AuditLog, user).order_by(m.AuditLog.at.desc())
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(
@@ -6111,7 +6269,9 @@ def list_audit(q: str = "", db: Session = Depends(get_db), user: m.User = Depend
 @app.get("/api/notifications")
 def get_notifications(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     notes = db.scalars(
-        select(m.Notification).where(m.Notification.user_id == user.id).order_by(m.Notification.created_at.desc()).limit(20)
+        tenant_scope(select(m.Notification).where(m.Notification.user_id == user.id), m.Notification, user)
+        .order_by(m.Notification.created_at.desc())
+        .limit(20)
     ).all()
     unread = sum(1 for n in notes if not n.read)
     return {
@@ -6125,7 +6285,9 @@ def get_notifications(db: Session = Depends(get_db), user: m.User = Depends(curr
 
 @app.post("/api/notifications/read-all")
 def mark_notifications_read(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    notes = db.scalars(select(m.Notification).where(m.Notification.user_id == user.id, m.Notification.read == False)).all()
+    notes = db.scalars(
+        tenant_scope(select(m.Notification).where(m.Notification.user_id == user.id, m.Notification.read == False), m.Notification, user)
+    ).all()
     for n in notes:
         n.read = True
     db.commit()
@@ -6185,8 +6347,9 @@ def list_calibrations(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = select(m.Calibration).order_by(m.Calibration.next_due_date.asc())
+    stmt = tenant_scope(select(m.Calibration), m.Calibration, user).order_by(m.Calibration.next_due_date.asc())
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Calibration.asset_id == asset_id)
     if due_soon or due_within_days:
         days = due_within_days or 30
@@ -6214,11 +6377,11 @@ def create_calibration(
     if not allowed:
         raise HTTPException(403, "Your role is not allowed to perform action: asset.manage.")
 
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(404, "Asset not found.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
 
     cal = m.Calibration(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
         asset_id=body.asset_id,
         last_calibrated_date=body.last_calibrated_date,
         next_due_date=body.next_due_date,
@@ -6231,7 +6394,7 @@ def create_calibration(
     db.add(cal)
     db.commit()
     db.refresh(cal)
-    audit(db, user, "create", "calibration", cal.id, f"Logged calibration {cal.certificate_number} for {asset.code} ({cal.result})")
+    audit(db, user, "create", "calibration", cal.id, f"Logged calibration {cal.certificate_number} for {asset.code} ({cal.result})", organization_id=asset.organization_id)
     return calibration_dict(cal)
 
 
@@ -6253,12 +6416,13 @@ def update_calibration(
     if not allowed:
         raise HTTPException(403, "Your role is not allowed to update calibration.")
 
-    cal = db.get(m.Calibration, id)
-    if not cal:
-        raise HTTPException(404, "Calibration record not found.")
+    cal = load_in_tenant(db, m.Calibration, id, user)
 
     if body.asset_id is not None:
-        cal.asset_id = body.asset_id
+        new_asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+        cal.asset_id = new_asset.id
+        cal.organization_id = new_asset.organization_id
+        cal.site_id = new_asset.site_id
     if body.last_calibrated_date is not None:
         cal.last_calibrated_date = body.last_calibrated_date
     if body.next_due_date is not None:
@@ -6276,7 +6440,7 @@ def update_calibration(
 
     db.commit()
     db.refresh(cal)
-    audit(db, user, "update", "calibration", cal.id, f"Updated calibration {cal.certificate_number}")
+    audit(db, user, "update", "calibration", cal.id, f"Updated calibration {cal.certificate_number}", organization_id=cal.organization_id)
     return calibration_dict(cal)
 
 
@@ -6286,9 +6450,7 @@ def get_calibration(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    cal = db.get(m.Calibration, id)
-    if not cal:
-        raise HTTPException(404, "Calibration record not found.")
+    cal = load_in_tenant(db, m.Calibration, id, user)
     return calibration_dict(cal)
 
 
@@ -6297,14 +6459,14 @@ def get_calibration(
 def get_live_downtime(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     now = utcnow()
     # Assets currently in breakdown (open repair jobs with status in_progress or approved)
-    stmt = (
-        select(m.Job)
-        .where(
+    stmt = tenant_scope(
+        select(m.Job).where(
             or_(m.Job.din_type == "repair", m.Job.type == "repair"),
             m.Job.status.in_(["in_progress", "approved"]),
-        )
-        .order_by(m.Job.created_at.asc())
-    )
+        ),
+        m.Job,
+        user,
+    ).order_by(m.Job.created_at.asc())
     jobs = db.scalars(stmt).all()
     res = []
     for j in jobs:
@@ -6398,14 +6560,15 @@ def list_maintenance_requests(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = (
-        select(m.MaintenanceRequest)
-        .options(joinedload(m.MaintenanceRequest.asset).joinedload(m.Asset.location))
-        .order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
-    )
+    stmt = tenant_scope(
+        select(m.MaintenanceRequest).options(joinedload(m.MaintenanceRequest.asset).joinedload(m.Asset.location)),
+        m.MaintenanceRequest,
+        user,
+    ).order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
     if status and status != "all":
         stmt = stmt.where(m.MaintenanceRequest.status == status)
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenanceRequest.asset_id == asset_id)
     rows = db.scalars(stmt).all()
     return [request_dict(db, r) for r in rows]
@@ -6417,19 +6580,18 @@ def create_maintenance_request(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    asset = db.get(m.Asset, body.asset_id)
-    if not asset:
-        raise HTTPException(422, "Selected equipment was not found.")
+    asset = load_in_tenant(db, m.Asset, body.asset_id, user)
     if not body.title or not body.title.strip():
         raise HTTPException(422, "Please provide a brief issue summary.")
 
     n = (db.scalar(select(func.max(m.MaintenanceRequest.id))) or 0) + 1
     req_number = f"REQ-{date.today().year}-{n:04d}"
+    org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
 
     req = m.MaintenanceRequest(
         req_number=req_number,
-        organization_id=asset.organization_id or user.organization_id or 1,
-        site_id=asset.site_id or user.site_id or 1,
+        organization_id=org_id,
+        site_id=asset.site_id or getattr(user, "site_id", None),
         asset_id=asset.id,
         title=body.title.strip(),
         description=body.description.strip(),
@@ -6447,11 +6609,12 @@ def create_maintenance_request(
     stop_tag = " (MACHINE STOPPED)" if req.machine_stopped else ""
     notify(
         db,
-        users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin"),
+        users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=org_id),
         f"{sev_tag}New breakdown request {req.req_number} on {asset.name}{stop_tag}: {req.title}",
         "/requests",
+        organization_id=org_id,
     )
-    audit(db, user, "create_maintenance_request", "maintenance_request", req.id, f"Submitted {req.req_number} for {asset.code} ({req.category}, {req.severity})")
+    audit(db, user, "create_maintenance_request", "maintenance_request", req.id, f"Submitted {req.req_number} for {asset.code} ({req.category}, {req.severity})", organization_id=org_id)
     db.commit()
     db.refresh(req)
     return request_dict(db, req)
@@ -6463,9 +6626,7 @@ def get_maintenance_request(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    req = db.get(m.MaintenanceRequest, req_id)
-    if not req:
-        raise HTTPException(404, "Maintenance request not found.")
+    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
     return request_dict(db, req)
 
 
@@ -6476,9 +6637,7 @@ def upload_request_photo(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    req = db.get(m.MaintenanceRequest, req_id)
-    if not req:
-        raise HTTPException(404, "Maintenance request not found.")
+    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
 
     ext = Path(file.filename or "").suffix or ".jpg"
     filename = f"req_{req.id}_{uuid.uuid4().hex[:8]}{ext}"
@@ -6487,7 +6646,7 @@ def upload_request_photo(
         shutil.copyfileobj(file.file, f)
 
     req.photo_filename = filename
-    audit(db, user, "upload_request_photo", "maintenance_request", req.id, f"Attached photo {filename} to {req.req_number}")
+    audit(db, user, "upload_request_photo", "maintenance_request", req.id, f"Attached photo {filename} to {req.req_number}", organization_id=req.organization_id)
     db.commit()
     db.refresh(req)
     return request_dict(db, req)
@@ -6504,15 +6663,13 @@ def convert_request_to_job(
     if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
         raise HTTPException(403, "Only Maintenance Managers or Engineers can triage requests into Work Orders.")
 
-    req = db.get(m.MaintenanceRequest, req_id)
-    if not req:
-        raise HTTPException(404, "Maintenance request not found.")
+    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
     if req.status != "submitted":
         raise HTTPException(409, f"Request {req.req_number} is already '{req.status}'.")
 
-    asset = db.get(m.Asset, req.asset_id)
-    if not asset:
-        raise HTTPException(422, "Associated equipment not found.")
+    asset = load_in_tenant(db, m.Asset, req.asset_id, user)
+    if body.assigned_to:
+        load_in_tenant(db, m.User, body.assigned_to, user)
 
     existing = open_job_for(db, asset.id)
     if existing:
@@ -6527,6 +6684,8 @@ def convert_request_to_job(
     desc = f"Converted from Operator Request {req.req_number} (Category: {req.category}, Machine Stopped: {'Yes' if req.machine_stopped else 'No'}).\n{req.description}{extra_notes}".strip()
 
     job = m.Job(
+        organization_id=req.organization_id,
+        site_id=req.site_id,
         wo_number=wo_number,
         type="repair",
         din_type="repair",
@@ -6549,7 +6708,7 @@ def convert_request_to_job(
     db.flush()
 
     for b in asset.boms:
-        db.add(m.JobPart(job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
+        db.add(m.JobPart(organization_id=req.organization_id, job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
 
     tasks = [
         f"Verify operator-reported symptom ({req.category}) on {asset.name}",
@@ -6557,15 +6716,15 @@ def convert_request_to_job(
         "Conduct trial run with operator & clean work area",
     ]
     for idx, t in enumerate(tasks, start=1):
-        db.add(m.WorkOrderChecklist(job_id=job.id, step_number=idx, task_description=t, is_mandatory=True))
+        db.add(m.WorkOrderChecklist(organization_id=req.organization_id, job_id=job.id, step_number=idx, task_description=t, is_mandatory=True))
 
     if loto_req:
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=1, hazard_description="Main breaker isolated & padlock locked", loto_type="electrical"))
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=2, hazard_description="Stored hydraulic/pneumatic energy bled to zero", loto_type="hydraulic"))
-        db.add(m.WorkOrderLOTO(job_id=job.id, step_number=3, hazard_description="PPE verified before opening guards", loto_type="ppe"))
+        db.add(m.WorkOrderLOTO(organization_id=req.organization_id, job_id=job.id, step_number=1, hazard_description="Main breaker isolated & padlock locked", loto_type="electrical"))
+        db.add(m.WorkOrderLOTO(organization_id=req.organization_id, job_id=job.id, step_number=2, hazard_description="Stored hydraulic/pneumatic energy bled to zero", loto_type="hydraulic"))
+        db.add(m.WorkOrderLOTO(organization_id=req.organization_id, job_id=job.id, step_number=3, hazard_description="PPE verified before opening guards", loto_type="ppe"))
 
     if req.photo_filename:
-        db.add(m.JobPhoto(job_id=job.id, filename=req.photo_filename, note=f"Operator photo from {req.req_number}"))
+        db.add(m.JobPhoto(organization_id=req.organization_id, job_id=job.id, filename=req.photo_filename, note=f"Operator photo from {req.req_number}"))
 
     req.status = "converted"
     req.reviewed_by = user.id
@@ -6573,11 +6732,11 @@ def convert_request_to_job(
     req.converted_job_id = job.id
 
     if body.assigned_to:
-        notify(db, [body.assigned_to], f"Work Order {job.wo_number} assigned from {req.req_number}: {job.title}", f"/jobs/{job.id}")
+        notify(db, [body.assigned_to], f"Work Order {job.wo_number} assigned from {req.req_number}: {job.title}", f"/jobs/{job.id}", organization_id=req.organization_id)
     if req.requested_by:
-        notify(db, [req.requested_by], f"Your breakdown request {req.req_number} was approved -> {job.wo_number}", f"/jobs/{job.id}")
+        notify(db, [req.requested_by], f"Your breakdown request {req.req_number} was approved -> {job.wo_number}", f"/jobs/{job.id}", organization_id=req.organization_id)
 
-    audit(db, user, "convert_maintenance_request", "maintenance_request", req.id, f"Converted {req.req_number} -> Work Order {job.wo_number} (#{job.id})")
+    audit(db, user, "convert_maintenance_request", "maintenance_request", req.id, f"Converted {req.req_number} -> Work Order {job.wo_number} (#{job.id})", organization_id=req.organization_id)
     db.commit()
     db.refresh(req)
     return {"request": request_dict(db, req), "job": job_dict(db, job, user)}
@@ -6594,9 +6753,7 @@ def reject_maintenance_request(
     if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
         raise HTTPException(403, "Only Maintenance Managers or Engineers can reject maintenance requests.")
 
-    req = db.get(m.MaintenanceRequest, req_id)
-    if not req:
-        raise HTTPException(404, "Maintenance request not found.")
+    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
     if req.status != "submitted":
         raise HTTPException(409, f"Request {req.req_number} is already '{req.status}'.")
 
@@ -6610,9 +6767,9 @@ def reject_maintenance_request(
     req.reviewed_at = utcnow()
 
     if req.requested_by:
-        notify(db, [req.requested_by], f"Request {req.req_number} was closed/rejected: {reason}", "/requests")
+        notify(db, [req.requested_by], f"Request {req.req_number} was closed/rejected: {reason}", "/requests", organization_id=req.organization_id)
 
-    audit(db, user, "reject_maintenance_request", "maintenance_request", req.id, f"Rejected {req.req_number}: {reason}")
+    audit(db, user, "reject_maintenance_request", "maintenance_request", req.id, f"Rejected {req.req_number}: {reason}", organization_id=req.organization_id)
     db.commit()
     db.refresh(req)
     return request_dict(db, req)
@@ -6703,13 +6860,15 @@ def list_breakdown_register(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = (
+    stmt = tenant_scope(
         select(m.Job)
         .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
-        .where(or_(m.Job.din_type == "repair", m.Job.type == "repair"))
-        .order_by(m.Job.created_at.desc())
-    )
+        .where(or_(m.Job.din_type == "repair", m.Job.type == "repair")),
+        m.Job,
+        user,
+    ).order_by(m.Job.created_at.desc())
     if asset_id:
+        load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
     if downtime_type and downtime_type != "all":
         stmt = stmt.where(m.Job.downtime_type == downtime_type)
@@ -6757,8 +6916,7 @@ def get_breakdown_detail(
         .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
         .where(m.Job.id == job_id)
     )
-    if not job:
-        raise HTTPException(404, "Breakdown record not found.")
+    assert_same_tenant(user, job)
     return breakdown_summary_dict(db, job)
 
 
@@ -6772,9 +6930,7 @@ def update_breakdown_rca(
     if user.role in ("auditor", "store_manager", "purchase_manager"):
         raise HTTPException(403, "Read-only role cannot update breakdown Root Cause Analysis.")
 
-    job = db.get(m.Job, job_id)
-    if not job:
-        raise HTTPException(404, "Breakdown record not found.")
+    job = load_in_tenant(db, m.Job, job_id, user)
 
     if body.breakdown_start_at is not None:
         job.breakdown_start_at = body.breakdown_start_at.replace(tzinfo=None)
@@ -6811,7 +6967,7 @@ def update_breakdown_rca(
             raise HTTPException(422, "Restoration timestamp cannot be earlier than breakdown start timestamp.")
         job.downtime_minutes = compute_job_downtime_minutes(job)
 
-    audit(db, user, "update_breakdown_rca", "job", job.id, f"Updated downtime & RCA for {job.wo_number} ({job.downtime_minutes} mins)")
+    audit(db, user, "update_breakdown_rca", "job", job.id, f"Updated downtime & RCA for {job.wo_number} ({job.downtime_minutes} mins)", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return breakdown_summary_dict(db, job)

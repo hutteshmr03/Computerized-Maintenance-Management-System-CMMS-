@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from .db import get_db, utcnow
+from .db import apply_pg_rls_context, get_db, utcnow
 from .models import User
 
 SECRET = os.getenv("CMMS_SECRET", "change-me-in-production")
@@ -211,6 +211,78 @@ def make_token(user: User) -> str:
     return jwt.encode(payload, SECRET, algorithm=ALGO)
 
 
+def is_admin_user(user: User | None) -> bool:
+    return bool(user and getattr(user, "role", None) in ("admin", "super_admin"))
+
+
+def require_tenant_org_id(user: User) -> int:
+    """Fail-closed check: non-admin users MUST belong to an organization (403 if NULL)."""
+    if is_admin_user(user):
+        return int(getattr(user, "organization_id", None) or 1)
+    org_id = getattr(user, "organization_id", None)
+    if not org_id:
+        raise HTTPException(403, "Access denied: user has no assigned organization.")
+    return int(org_id)
+
+
+def tenant_scope(query, model, user: User):
+    """Filter query by user.organization_id for non-admin users; admins remain unfiltered."""
+    if is_admin_user(user):
+        return query
+    org_id = require_tenant_org_id(user)
+    col = model.id if getattr(model, "__tablename__", "") == "organizations" else model.organization_id
+    return query.filter(col == org_id)
+
+
+def assert_same_tenant(user: User, record, *, allow_none: bool = False):
+    """Verify record belongs to the caller's organization; return 404 to prevent leaking existence."""
+    if record is None:
+        if allow_none:
+            return None
+        raise HTTPException(404, "Resource not found.")
+    if is_admin_user(user):
+        return record
+    org_id = require_tenant_org_id(user)
+    rec_org_id = (
+        record.id
+        if getattr(record, "__tablename__", "") == "organizations"
+        else getattr(record, "organization_id", None)
+    )
+    if rec_org_id is None or int(rec_org_id) != org_id:
+        raise HTTPException(404, "Resource not found.")
+    return record
+
+
+def resolve_create_org(
+    user: User,
+    requested_org_id: int | None = None,
+    parent_org_id: int | None = None,
+) -> int:
+    """Auto-stamp organization_id from current_user for non-admins (ignoring any client value)."""
+    if not is_admin_user(user):
+        return require_tenant_org_id(user)
+    return int(requested_org_id or parent_org_id or getattr(user, "organization_id", None) or 1)
+
+
+def resolve_create_site(
+    user: User,
+    requested_site_id: int | None = None,
+    parent_site_id: int | None = None,
+) -> int | None:
+    """Resolve plant site_id from parent entity, validated request site, or current_user."""
+    return parent_site_id or requested_site_id or getattr(user, "site_id", None)
+
+
+def load_in_tenant(db: Session, model, record_id: int | None, user: User, *, allow_none: bool = False):
+    """Fetch a referenced record by ID and enforce assert_same_tenant (returns 404 on cross-org/missing)."""
+    if record_id is None:
+        if allow_none:
+            return None
+        raise HTTPException(404, "Resource not found.")
+    obj = db.get(model, record_id)
+    return assert_same_tenant(user, obj)
+
+
 def current_user(
     cred: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
@@ -224,6 +296,15 @@ def current_user(
     user = db.get(User, int(data["sub"]))
     if not user:
         raise HTTPException(401, "Account not found.")
+    if user.status == "inactive":
+        raise HTTPException(403, "Your account has been deactivated.")
+    is_admin = is_admin_user(user)
+    if not is_admin and not getattr(user, "organization_id", None):
+        raise HTTPException(403, "Access denied: user has no assigned organization.")
+    db.info["rls_bound"] = True
+    db.info["rls_org_id"] = getattr(user, "organization_id", None)
+    db.info["rls_is_admin"] = is_admin
+    apply_pg_rls_context(db, getattr(user, "organization_id", None), is_admin)
     return user
 
 

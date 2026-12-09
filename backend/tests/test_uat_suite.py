@@ -12,7 +12,8 @@ from app import models as m
 
 
 def _create_isolated_asset(client, headers, name: str, criticality: str = "B"):
-    location_id = client.get("/api/locations", headers=headers).json()[0]["id"]
+    locs = client.get("/api/locations", headers=headers).json()
+    location_id = next((l["id"] for l in locs if l["name"] == "Plant A"), locs[0]["id"])
     r = client.post(
         "/api/assets",
         headers=headers,
@@ -278,7 +279,7 @@ def test_tc_010_generate_equipment_report_displays_correct_history(client, admin
 
 
 def test_tc_011_unauthorized_cross_organization_access_denied(client, admin, manager):
-    """TC-011: Unauthorized plant/organization access -> 403 Forbidden for isolated org."""
+    """TC-011: Unauthorized plant/organization access -> 404 Not Found (zero existence leak)."""
     org2_res = client.post(
         "/api/organizations",
         headers=admin,
@@ -292,7 +293,7 @@ def test_tc_011_unauthorized_cross_organization_access_denied(client, admin, man
         site2 = m.Site(organization_id=org2_id, code="SITE-UAT2", name="External Plant B", country="India", timezone="Asia/Kolkata")
         db.add(site2)
         db.flush()
-        loc2 = m.Location(site_id=site2.id, name="External Bay 1")
+        loc2 = m.Location(organization_id=org2_id, site_id=site2.id, name="External Bay 1")
         db.add(loc2)
         db.flush()
         asset2 = m.Asset(
@@ -307,6 +308,8 @@ def test_tc_011_unauthorized_cross_organization_access_denied(client, admin, man
         db.add(asset2)
         db.flush()
         job2 = m.Job(
+            organization_id=org2_id,
+            site_id=site2.id,
             wo_number="WO-UAT-9999",
             title="Confidential Org-2 Repair",
             type="repair",
@@ -321,10 +324,10 @@ def test_tc_011_unauthorized_cross_organization_access_denied(client, admin, man
     finally:
         db.close()
 
-    # Non-admin user in ORG-001 (Maintenance Manager) must get 403 on ORG-UAT-02 resources
-    assert client.get(f"/api/sites/{site2_id}", headers=manager).status_code == 403
-    assert client.get(f"/api/assets/{asset2_id}", headers=manager).status_code == 403
-    assert client.get(f"/api/jobs/{job2_id}", headers=manager).status_code == 403
+    # Non-admin user in ORG-001 (Maintenance Manager) must get 404 (not leaking existence) on ORG-UAT-02 resources
+    assert client.get(f"/api/sites/{site2_id}", headers=manager).status_code == 404
+    assert client.get(f"/api/assets/{asset2_id}", headers=manager).status_code == 404
+    assert client.get(f"/api/jobs/{job2_id}", headers=manager).status_code == 404
 
     # List endpoints filter out isolated organization records for ORG-001 manager
     visible_asset_ids = {a["id"] for a in client.get("/api/assets", headers=manager).json()}
