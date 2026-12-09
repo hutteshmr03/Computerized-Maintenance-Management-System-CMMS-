@@ -375,9 +375,13 @@ def get_client_ip(request: Request) -> str:
     if (os.getenv("TRUSTED_PROXY", "") or "").strip() == "1":
         xff = request.headers.get("X-Forwarded-For", "")
         if xff:
-            first_ip = xff.split(",")[0].strip()
-            if first_ip:
-                return first_ip
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            try:
+                hops = max(1, int((os.getenv("TRUSTED_PROXY_HOPS", "1") or "1").strip()))
+            except ValueError:
+                hops = 1
+            if len(parts) >= hops:
+                return parts[-hops]
     return request.client.host if request.client else "unknown"
 
 

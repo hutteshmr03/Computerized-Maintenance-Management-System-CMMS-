@@ -64,6 +64,11 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cmms_app;
 
 Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_app:...@localhost:5432/cmms`), and keep migrations running under the table owner role (`alembic upgrade head`).
 
+### Reverse Proxy & Rate Limiting (`TRUSTED_PROXY` / `TRUSTED_PROXY_HOPS`)
+
+- Set `TRUSTED_PROXY=1` when deployed behind a reverse proxy (e.g., Render). When `TRUSTED_PROXY=0` (default), `X-Forwarded-For` is ignored and `request.client.host` is used directly.
+- Set `TRUSTED_PROXY_HOPS=1` (default) to extract the real client IP appended `TRUSTED_PROXY_HOPS` positions from the **right** of `X-Forwarded-For` (Render only = `1`; add `1` more for each additional trusted proxy sitting in front, e.g., CDN/WAF -> Render = `2`). Anything to the left of that position is treated as untrusted client input and ignored.
+
 ---
 
 ## Project structure

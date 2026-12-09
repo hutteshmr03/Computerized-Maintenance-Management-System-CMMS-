@@ -236,7 +236,56 @@ def test_login_and_reset_rate_limiting_and_window_reset(client, monkeypatch):
     r_after_window = client.post("/api/login", json={"email": "unknown_after@cmms.test", "password": "wrong"})
     assert r_after_window.status_code == 401
 
-    # 6. POST /api/auth/reset-password enforces 50 failed attempts / 5 min per IP -> 51st gets 429
+    # 6. Spoofed leftmost X-Forwarded-For values are ignored; only TRUSTED_PROXY_HOPS from RIGHT counts
+    main_mod._reset_rate_limit_state()
+    monkeypatch.setenv("TRUSTED_PROXY", "1")
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
+
+    for idx in range(50):
+        r = client.post(
+            "/api/login",
+            headers={"X-Forwarded-For": f"198.51.100.{idx}, 203.0.113.7"},
+            json={"email": f"spoof_{idx}@cmms.test", "password": "wrong"},
+        )
+        assert r.status_code == 401
+
+    # 51st attempt with yet another fake leftmost IP shares the same 203.0.113.7 bucket -> 429
+    r_forged51 = client.post(
+        "/api/login",
+        headers={"X-Forwarded-For": "192.0.2.250, 203.0.113.7"},
+        json={"email": "spoof_50@cmms.test", "password": "wrong"},
+    )
+    assert r_forged51.status_code == 429
+    assert int(r_forged51.headers["Retry-After"]) >= 1
+
+    # Different rightmost IP gets its own fresh bucket -> 401
+    r_diff_right = client.post(
+        "/api/login",
+        headers={"X-Forwarded-For": "192.0.2.250, 203.0.113.8"},
+        json={"email": "spoof_other@cmms.test", "password": "wrong"},
+    )
+    assert r_diff_right.status_code == 401
+
+    # Fewer XFF entries than TRUSTED_PROXY_HOPS falls back to request.client.host
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
+    req_short = StarletteRequest({
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.7")],
+        "client": ("10.9.9.9", 12345),
+    })
+    assert main_mod.get_client_ip(req_short) == "10.9.9.9"
+
+    req_two = StarletteRequest({
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"1.1.1.1, 198.51.100.9, 10.0.0.5")],
+        "client": ("10.9.9.9", 12345),
+    })
+    assert main_mod.get_client_ip(req_two) == "198.51.100.9"
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
+
+    # 7. POST /api/auth/reset-password enforces 50 failed attempts / 5 min per IP -> 51st gets 429
     main_mod._reset_rate_limit_state()
     tech_hdrs = login(client, "tech@cmms.test", "Tech@123")
     for _ in range(50):
