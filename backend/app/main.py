@@ -355,9 +355,8 @@ async def offline_sync_idempotency_middleware(request: Request, call_next):
     return response
 
 
-# ---------------------------------------------------------------- AUTH RATE LIMITING
-AUTH_RATE_LIMIT_MAX = 10
-AUTH_RATE_LIMIT_IP_BURST = 50
+# ---------------------------------------------------------------- AUTH RATE LIMITING (Per-IP Failure Cap)
+AUTH_RATE_LIMIT_IP_MAX = 50
 AUTH_RATE_LIMIT_WINDOW_SEC = 300
 _RATE_LIMIT_LOCK = threading.Lock()
 _AUTH_RATE_BUCKETS: dict[str, list[float]] = {}
@@ -382,72 +381,69 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _consume_rate_bucket(bucket_key: str, limit: int, window_sec: int, now: float) -> tuple[bool, int]:
+def _check_ip_rate_limit(scope_name: str, request: Request) -> None:
+    """Reject with 429 + Retry-After if this IP already hit 50 failed attempts in 5 min."""
+    if (os.getenv("CMMS_RATE_LIMIT_DISABLED", "") or "").strip() == "1":
+        return
+    ip = get_client_ip(request)
+    bucket_key = f"{scope_name}:ip:{ip}"
+    now = _rate_limit_now()
+    cutoff = now - AUTH_RATE_LIMIT_WINDOW_SEC
+
     rds = _get_redis_client()
     if rds is not None:
         r_key = f"cmms:rl:{bucket_key}"
-        cutoff = now - window_sec
         pipe = rds.pipeline()
         pipe.zremrangebyscore(r_key, 0, cutoff)
         pipe.zcard(r_key)
         _, current_count = pipe.execute()
-        if int(current_count or 0) >= limit:
+        if int(current_count or 0) >= AUTH_RATE_LIMIT_IP_MAX:
             oldest = rds.zrange(r_key, 0, 0, withscores=True)
             earliest = float(oldest[0][1]) if oldest else now
-            retry_after = max(1, int(math.ceil(earliest + window_sec - now)))
-            return False, retry_after
-        member = f"{now}:{uuid.uuid4().hex[:8]}"
-        pipe2 = rds.pipeline()
-        pipe2.zadd(r_key, {member: now})
-        pipe2.expire(r_key, window_sec)
-        pipe2.execute()
-        return True, 0
+            retry_after = max(1, int(math.ceil(earliest + AUTH_RATE_LIMIT_WINDOW_SEC - now)))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts from this IP. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        return
 
-    cutoff = now - window_sec
     with _RATE_LIMIT_LOCK:
         hits = [ts for ts in _AUTH_RATE_BUCKETS.get(bucket_key, []) if ts > cutoff]
-        if len(hits) >= limit:
-            _AUTH_RATE_BUCKETS[bucket_key] = hits
-            retry_after = max(1, int(math.ceil(hits[0] + window_sec - now)))
-            return False, retry_after
-        hits.append(now)
         _AUTH_RATE_BUCKETS[bucket_key] = hits
-        return True, 0
+        if len(hits) >= AUTH_RATE_LIMIT_IP_MAX:
+            retry_after = max(1, int(math.ceil(hits[0] + AUTH_RATE_LIMIT_WINDOW_SEC - now)))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts from this IP. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
 
-def enforce_auth_rate_limit(scope_name: str, request: Request, identifier: str) -> None:
-    """Enforce 10 attempts / 5 min per (IP, email) + 50/5m IP burst cap with Retry-After."""
+def _record_ip_failure(scope_name: str, request: Request) -> None:
+    """Record one failed attempt against the client IP (successful logins/resets are not counted)."""
     if (os.getenv("CMMS_RATE_LIMIT_DISABLED", "") or "").strip() == "1":
         return
     ip = get_client_ip(request)
-    ident = (identifier or "").strip().lower() or "anonymous"
+    bucket_key = f"{scope_name}:ip:{ip}"
     now = _rate_limit_now()
+    cutoff = now - AUTH_RATE_LIMIT_WINDOW_SEC
 
-    ok_pair, retry_pair = _consume_rate_bucket(
-        f"{scope_name}:pair:{ip}:{ident}",
-        AUTH_RATE_LIMIT_MAX,
-        AUTH_RATE_LIMIT_WINDOW_SEC,
-        now,
-    )
-    if not ok_pair:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many attempts. Try again in {retry_pair} seconds.",
-            headers={"Retry-After": str(retry_pair)},
-        )
+    rds = _get_redis_client()
+    if rds is not None:
+        r_key = f"cmms:rl:{bucket_key}"
+        member = f"{now}:{uuid.uuid4().hex[:8]}"
+        pipe = rds.pipeline()
+        pipe.zremrangebyscore(r_key, 0, cutoff)
+        pipe.zadd(r_key, {member: now})
+        pipe.expire(r_key, AUTH_RATE_LIMIT_WINDOW_SEC)
+        pipe.execute()
+        return
 
-    ok_ip, retry_ip = _consume_rate_bucket(
-        f"{scope_name}:ip:{ip}",
-        AUTH_RATE_LIMIT_IP_BURST,
-        AUTH_RATE_LIMIT_WINDOW_SEC,
-        now,
-    )
-    if not ok_ip:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many attempts from this IP. Try again in {retry_ip} seconds.",
-            headers={"Retry-After": str(retry_ip)},
-        )
+    with _RATE_LIMIT_LOCK:
+        hits = [ts for ts in _AUTH_RATE_BUCKETS.get(bucket_key, []) if ts > cutoff]
+        hits.append(now)
+        _AUTH_RATE_BUCKETS[bucket_key] = hits
 
 
 @app.get("/api/uat/readiness")
@@ -959,13 +955,14 @@ class LoginIn(BaseModel):
 
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    _check_ip_rate_limit("login", request)
     req_email = body.email.strip().lower()
-    enforce_auth_rate_limit("login", request, req_email)
     user = db.scalar(select(m.User).where(func.lower(m.User.email) == req_email))
     if not user and req_email in ("super@cmms.test", "superadmin@cmms.test"):
         user = db.scalar(select(m.User).where(func.lower(m.User.email).in_(["superadmin@cmms.test", "super@cmms.test"])))
 
     if user and user.locked_until and user.locked_until > utcnow():
+        _record_ip_failure("login", request)
         raise HTTPException(423, "Maximum login attempts reached. Please contact your system administrator to reset your password.")
 
     pw_ok = False
@@ -973,6 +970,7 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
         pw_ok = verify_password(body.password, user.password_hash)
 
     if not user or not pw_ok:
+        _record_ip_failure("login", request)
         if user:
             user.failed_logins += 1
             sec = db.get(m.SecuritySettings, 1)
@@ -988,6 +986,7 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(401, "The email address or password you entered is not correct. Please check your credentials and try again.")
 
     if user.status == "inactive":
+        _record_ip_failure("login", request)
         raise HTTPException(403, "Your account has been deactivated. Please contact your system administrator.")
 
     user.failed_logins = 0
@@ -1008,11 +1007,13 @@ def self_reset_password(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    enforce_auth_rate_limit("reset_password", request, user.email)
+    _check_ip_rate_limit("reset_password", request)
     new_pw = body.new_password.strip()
     if len(new_pw) < 6:
+        _record_ip_failure("reset_password", request)
         raise HTTPException(400, "New password must be at least 6 characters long.")
     if verify_password(new_pw, user.password_hash):
+        _record_ip_failure("reset_password", request)
         raise HTTPException(400, "New password must be different from your temporary password.")
 
     user.password_hash = hash_password(new_pw)

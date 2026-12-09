@@ -192,7 +192,7 @@ def test_development_ephemeral_secret_warning_and_uniqueness():
 
 
 def test_login_and_reset_rate_limiting_and_window_reset(client, monkeypatch):
-    """Rate limit blocks 11th attempt with 429 + Retry-After, separates emails, honors proxy trust, resets after 5m."""
+    """Per-IP cap allows 50 failed attempts/5m across unknown emails, skips successes, resets after 5m."""
     main_mod._reset_rate_limit_state()
     monkeypatch.setenv("CMMS_RATE_LIMIT_DISABLED", "0")
     monkeypatch.setenv("TRUSTED_PROXY", "0")
@@ -200,48 +200,49 @@ def test_login_and_reset_rate_limiting_and_window_reset(client, monkeypatch):
     fake_now = [1_700_000_000.0]
     monkeypatch.setattr(main_mod, "_rate_limit_now", lambda: fake_now[0])
 
-    # 1. 10 attempts for email A -> 401; 11th attempt -> 429 with Retry-After
-    for _ in range(10):
-        r = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
+    # 1. Successful logins are NOT counted against the IP failure cap (55 consecutive successes succeed)
+    for _ in range(55):
+        ok_res = client.post("/api/login", json={"email": "tech@cmms.test", "password": "Tech@123"})
+        assert ok_res.status_code == 200
+
+    # 2. 50 failed attempts for unknown emails share the single per-IP bucket; 51st -> 429 + Retry-After
+    for idx in range(50):
+        r = client.post("/api/login", json={"email": f"unknown_{idx}@cmms.test", "password": "wrong"})
         assert r.status_code == 401
 
-    r11 = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
-    assert r11.status_code == 429
-    assert int(r11.headers["Retry-After"]) >= 1
-
-    # 2. Different email from the SAME IP is counted separately (does not 429)
-    r_other = client.post("/api/login", json={"email": "rl_user_b@cmms.test", "password": "wrong"})
-    assert r_other.status_code == 401
+    r51 = client.post("/api/login", json={"email": "unknown_50@cmms.test", "password": "wrong"})
+    assert r51.status_code == 429
+    assert int(r51.headers["Retry-After"]) >= 1
 
     # 3. Spoofed X-Forwarded-For is ignored when TRUSTED_PROXY=0
     r_spoof = client.post(
         "/api/login",
         headers={"X-Forwarded-For": "203.0.113.50"},
-        json={"email": "rl_user_a@cmms.test", "password": "wrong"},
+        json={"email": "unknown_other@cmms.test", "password": "wrong"},
     )
     assert r_spoof.status_code == 429
 
-    # 4. With TRUSTED_PROXY=1, a different forwarded IP has its own bucket
+    # 4. Different X-Forwarded-For is counted separately when TRUSTED_PROXY=1
     monkeypatch.setenv("TRUSTED_PROXY", "1")
     r_proxy = client.post(
         "/api/login",
         headers={"X-Forwarded-For": "203.0.113.50"},
-        json={"email": "rl_user_a@cmms.test", "password": "wrong"},
+        json={"email": "unknown_other@cmms.test", "password": "wrong"},
     )
     assert r_proxy.status_code == 401
 
     # 5. Advancing past 5 minutes (300s) resets window cleanly
     fake_now[0] += 301.0
-    r_after_window = client.post("/api/login", json={"email": "rl_user_a@cmms.test", "password": "wrong"})
+    r_after_window = client.post("/api/login", json={"email": "unknown_after@cmms.test", "password": "wrong"})
     assert r_after_window.status_code == 401
 
-    # 6. POST /api/auth/reset-password is also limited to 10 attempts / 5 min
+    # 6. POST /api/auth/reset-password enforces 50 failed attempts / 5 min per IP -> 51st gets 429
     main_mod._reset_rate_limit_state()
     tech_hdrs = login(client, "tech@cmms.test", "Tech@123")
-    for _ in range(10):
+    for _ in range(50):
         rr = client.post("/api/auth/reset-password", headers=tech_hdrs, json={"new_password": "123"})
         assert rr.status_code == 400
-    rr11 = client.post("/api/auth/reset-password", headers=tech_hdrs, json={"new_password": "123"})
-    assert rr11.status_code == 429
-    assert int(rr11.headers["Retry-After"]) >= 1
+    rr51 = client.post("/api/auth/reset-password", headers=tech_hdrs, json={"new_password": "123"})
+    assert rr51.status_code == 429
+    assert int(rr51.headers["Retry-After"]) >= 1
     main_mod._reset_rate_limit_state()
