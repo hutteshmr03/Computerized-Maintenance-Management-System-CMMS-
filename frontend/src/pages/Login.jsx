@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { consumeSessionExpiredMessage } from '../api'
 import { useAuth } from '../auth.jsx'
 
 export default function Login() {
@@ -8,16 +9,23 @@ export default function Login() {
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
   const [error, setError] = useState('')
+  const [sessionExpiredMsg, setSessionExpiredMsg] = useState('')
   const [isLockedOut, setIsLockedOut] = useState(false)
   const [busy, setBusy] = useState(false)
   const navigate = useNavigate()
   const loc = useLocation()
+
+  useEffect(() => {
+    const msg = consumeSessionExpiredMessage()
+    if (msg) setSessionExpiredMsg(msg)
+  }, [])
 
   if (user) return <Navigate to={user.must_reset_password ? '/reset-password' : '/'} replace />
 
   const submit = async (e) => {
     e.preventDefault()
     setError('')
+    setSessionExpiredMsg('')
     setIsLockedOut(false)
     setBusy(true)
     try {
@@ -379,6 +387,19 @@ export default function Login() {
 
           <h2 className="login-heading">Log in</h2>
           <p className="login-subtext">Sign in with your work email.</p>
+
+          {sessionExpiredMsg && (
+            <div className="login-lockout-notice" role="alert" style={{ marginTop: 0, marginBottom: '20px' }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#D97706" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, marginTop: '1px' }}>
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+              <div>
+                <div style={{ fontWeight: 700, color: '#78350F', marginBottom: '2px' }}>Session Expired</div>
+                <div>{sessionExpiredMsg}</div>
+              </div>
+            </div>
+          )}
 
           <form onSubmit={submit}>
             <div className="login-field">

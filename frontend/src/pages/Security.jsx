@@ -69,6 +69,9 @@ export default function Security() {
   const [passwordExpiryDays, setPasswordExpiryDays] = useState(90)
   const [sessionTimeoutMinutes, setSessionTimeoutMinutes] = useState(30)
   const [maxLoginAttempts, setMaxLoginAttempts] = useState(5)
+  const [lockoutMinutes, setLockoutMinutes] = useState(30)
+  const [origSettings, setOrigSettings] = useState(null)
+  const [confirmState, setConfirmState] = useState(null)
 
   useEffect(() => {
     let mounted = true
@@ -76,9 +79,17 @@ export default function Security() {
       .then((data) => {
         if (!mounted) return
         if (data) {
-          setPasswordExpiryDays(data.password_expiry_days ?? 90)
-          setSessionTimeoutMinutes(data.session_timeout_minutes ?? 30)
-          setMaxLoginAttempts(data.max_login_attempts ?? 5)
+          const loaded = {
+            password_expiry_days: data.password_expiry_days ?? 90,
+            session_timeout_minutes: data.session_timeout_minutes ?? 30,
+            max_login_attempts: data.max_login_attempts ?? 5,
+            lockout_minutes: data.lockout_minutes ?? 30,
+          }
+          setPasswordExpiryDays(loaded.password_expiry_days)
+          setSessionTimeoutMinutes(loaded.session_timeout_minutes)
+          setMaxLoginAttempts(loaded.max_login_attempts)
+          setLockoutMinutes(loaded.lockout_minutes)
+          setOrigSettings(loaded)
         }
       })
       .catch((err) => {
@@ -90,20 +101,28 @@ export default function Security() {
     return () => { mounted = false }
   }, [])
 
-  const handleSave = async (e) => {
-    e.preventDefault()
+  const parseIntOrDefault = (val, fallback) => {
+    const n = parseInt(val, 10)
+    return Number.isNaN(n) ? fallback : n
+  }
+
+  const executeSave = async (payload) => {
     setSaving(true)
     setError('')
     setSuccessMsg('')
     try {
-      const res = await api.put('/api/security-settings', {
-        password_expiry_days: Math.min(90, Math.max(1, parseInt(passwordExpiryDays, 10) || 90)),
-        session_timeout_minutes: parseInt(sessionTimeoutMinutes, 10),
-        max_login_attempts: parseInt(maxLoginAttempts, 10),
-      })
-      setPasswordExpiryDays(res.password_expiry_days)
-      setSessionTimeoutMinutes(res.session_timeout_minutes)
-      setMaxLoginAttempts(res.max_login_attempts)
+      const res = await api.put('/api/security-settings', payload)
+      const saved = {
+        password_expiry_days: res.password_expiry_days,
+        session_timeout_minutes: res.session_timeout_minutes,
+        max_login_attempts: res.max_login_attempts,
+        lockout_minutes: res.lockout_minutes ?? 30,
+      }
+      setPasswordExpiryDays(saved.password_expiry_days)
+      setSessionTimeoutMinutes(saved.session_timeout_minutes)
+      setMaxLoginAttempts(saved.max_login_attempts)
+      setLockoutMinutes(saved.lockout_minutes)
+      setOrigSettings(saved)
       setSuccessMsg('Security settings updated successfully.')
       toast('Security settings saved successfully.', 'ok')
     } catch (err) {
@@ -111,7 +130,42 @@ export default function Security() {
       toast(err.message || 'Failed to save security settings', 'bad')
     } finally {
       setSaving(false)
+      setConfirmState(null)
     }
+  }
+
+  const handleSave = async (e) => {
+    e.preventDefault()
+    setError('')
+    setSuccessMsg('')
+    const parsedDays = Math.min(3650, Math.max(0, parseIntOrDefault(passwordExpiryDays, 90)))
+    const parsedTimeout = parseIntOrDefault(sessionTimeoutMinutes, 30)
+    const parsedAttempts = parseIntOrDefault(maxLoginAttempts, 5)
+    const parsedLockout = Math.max(0, parseIntOrDefault(lockoutMinutes, 30))
+    const payload = {
+      password_expiry_days: parsedDays,
+      session_timeout_minutes: parsedTimeout,
+      max_login_attempts: parsedAttempts,
+      lockout_minutes: parsedLockout,
+    }
+
+    const prompts = []
+    if (origSettings && parsedDays !== origSettings.password_expiry_days) {
+      try {
+        const impact = await api.get(`/api/security-settings/impact?password_expiry_days=${parsedDays}`)
+        const count = impact?.affected_users ?? 0
+        prompts.push(`${count} users will be required to reset their password at next login. Continue?`)
+      } catch { /* proceed if impact call fails */ }
+    }
+    if (origSettings && parsedTimeout < origSettings.session_timeout_minutes) {
+      prompts.push(`Active users inactive longer than ${parsedTimeout} minutes will be logged out.`)
+    }
+
+    if (prompts.length > 0) {
+      setConfirmState({ prompts, payload })
+      return
+    }
+    await executeSave(payload)
   }
 
   if (loading) return <Loading />
@@ -183,13 +237,16 @@ export default function Security() {
               <input
                 id="sec-password-expiry"
                 type="number"
-                min="1"
-                max="90"
+                min="0"
+                max="3650"
                 value={passwordExpiryDays}
                 onChange={(e) => setPasswordExpiryDays(e.target.value)}
                 style={{ width: '100%' }}
                 required
               />
+              <span className="small muted" style={{ fontSize: '12px' }}>
+                Users whose password is older than this will be required to set a new password at their next login. 0 = never.
+              </span>
             </div>
           </div>
 
@@ -212,11 +269,16 @@ export default function Security() {
                 onChange={(e) => setSessionTimeoutMinutes(Number(e.target.value))}
                 style={{ width: '100%' }}
               >
+                <option value={5}>5 minutes</option>
+                <option value={10}>10 minutes</option>
                 <option value={15}>15 minutes</option>
                 <option value={30}>30 minutes</option>
                 <option value={60}>1 hour</option>
                 <option value={240}>4 hours</option>
                 <option value={480}>8 hours</option>
+                {![5, 10, 15, 30, 60, 240, 480].includes(Number(sessionTimeoutMinutes)) && (
+                  <option value={sessionTimeoutMinutes}>{sessionTimeoutMinutes} minutes</option>
+                )}
               </select>
             </div>
           </div>
@@ -230,25 +292,67 @@ export default function Security() {
               <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Account Policy</h2>
             </div>
 
-            <div className="stack" style={{ gap: '6px' }}>
-              <label htmlFor="sec-login-attempts" style={{ fontWeight: 600, fontSize: '12px', color: 'var(--mu)' }}>
-                Max Login Attempts Before Lockout
-              </label>
-              <select
-                id="sec-login-attempts"
-                value={maxLoginAttempts}
-                onChange={(e) => setMaxLoginAttempts(Number(e.target.value))}
-                style={{ width: '100%' }}
-              >
-                <option value={3}>3 attempts</option>
-                <option value={5}>5 attempts</option>
-                <option value={10}>10 attempts</option>
-                <option value={0}>Unlimited</option>
-              </select>
+            <div className="stack" style={{ gap: '12px' }}>
+              <div className="stack" style={{ gap: '6px' }}>
+                <label htmlFor="sec-login-attempts" style={{ fontWeight: 600, fontSize: '12px', color: 'var(--mu)' }}>
+                  Max Login Attempts Before Lockout
+                </label>
+                <select
+                  id="sec-login-attempts"
+                  value={maxLoginAttempts}
+                  onChange={(e) => setMaxLoginAttempts(Number(e.target.value))}
+                  style={{ width: '100%' }}
+                >
+                  <option value={3}>3 attempts</option>
+                  <option value={5}>5 attempts</option>
+                  <option value={10}>10 attempts</option>
+                  <option value={0}>Unlimited</option>
+                </select>
+              </div>
+
+              <div className="stack" style={{ gap: '6px' }}>
+                <label htmlFor="sec-lockout-minutes" style={{ fontWeight: 600, fontSize: '12px', color: 'var(--mu)' }}>
+                  Lockout Duration (Minutes)
+                </label>
+                <input
+                  id="sec-lockout-minutes"
+                  type="number"
+                  min="0"
+                  max="10080"
+                  value={lockoutMinutes}
+                  onChange={(e) => setLockoutMinutes(e.target.value)}
+                  style={{ width: '100%' }}
+                  required
+                />
+                <span className="small muted" style={{ fontSize: '12px' }}>
+                  0 = locked until an admin unlocks.
+                </span>
+              </div>
             </div>
           </div>
         </div>
       </form>
+
+      {confirmState && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sec-confirm-title">
+          <div className="modal">
+            <h3 id="sec-confirm-title">Confirm Security Policy Change</h3>
+            <div className="stack" style={{ gap: '8px', margin: '0 0 12px' }}>
+              {confirmState.prompts.map((p, idx) => (
+                <p key={idx} style={{ margin: 0, fontSize: '14px', color: 'var(--tx)' }}>{p}</p>
+              ))}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="bt" onClick={() => setConfirmState(null)} disabled={saving}>
+                Cancel
+              </button>
+              <button type="button" className="bt p" onClick={() => executeSave(confirmState.payload)} disabled={saving}>
+                {saving ? 'Saving…' : 'Continue'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

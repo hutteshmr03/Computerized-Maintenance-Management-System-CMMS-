@@ -80,6 +80,8 @@ class User(Base):
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     must_reset_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     @validates("role")
@@ -744,6 +746,7 @@ class SecuritySettings(Base):
     password_expiry_days = Column(Integer, default=90)
     session_timeout_minutes = Column(Integer, default=30)
     max_login_attempts = Column(Integer, default=5)
+    lockout_minutes = Column(Integer, default=30)
     updated_by = Column(String(120), nullable=True)
     updated_at = Column(DateTime, default=utcnow)
 
@@ -790,3 +793,12 @@ class IdempotencyKey(Base):
     response_body: Mapped[bytes] = mapped_column(LargeBinary)
     content_type: Mapped[str] = mapped_column(String(120), default="application/json")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class PasswordHistory(Base):
+    """Stores previous password hashes per user (last 3 kept) to block password reuse."""
+    __tablename__ = "password_history"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    password_hash: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

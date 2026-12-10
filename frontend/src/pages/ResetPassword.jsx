@@ -25,8 +25,8 @@ export default function ResetPassword() {
     setError('')
 
     const pw = newPassword.trim()
-    if (pw.length < 6) {
-      setError('Password must be at least 6 characters long.')
+    if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
+      setError('Password must be at least 10 characters long and include at least one letter and one digit.')
       return
     }
     if (pw !== confirmPassword.trim()) {
@@ -278,7 +278,15 @@ export default function ResetPassword() {
           </p>
 
           <div className="reset-notice-banner">
-            <strong>Password Reset Required:</strong> Please create your new personal password to access the CMMS workspace.
+            {user.password_expired || user.reset_reason === 'expired' ? (
+              <>
+                <strong>Password Expired:</strong> Your password has expired (company policy: every {user.password_expiry_days || 90} days). Set a new password to continue.
+              </>
+            ) : (
+              <>
+                <strong>Password Reset Required:</strong> Please create your new personal password to access the CMMS workspace.
+              </>
+            )}
           </div>
 
           <form onSubmit={submit}>
@@ -290,10 +298,10 @@ export default function ResetPassword() {
                   type={showNew ? 'text' : 'password'}
                   autoComplete="new-password"
                   className="login-input"
-                  placeholder="Minimum 6 characters"
+                  placeholder="Minimum 10 characters (letters + numbers)"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  minLength={6}
+                  minLength={10}
                   required
                   autoFocus
                 />
@@ -318,7 +326,7 @@ export default function ResetPassword() {
                   placeholder="Re-enter new password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  minLength={6}
+                  minLength={10}
                   required
                 />
                 <button

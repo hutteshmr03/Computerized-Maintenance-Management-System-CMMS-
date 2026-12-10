@@ -1,6 +1,37 @@
 const TOKEN_KEY = 'cmms_token'
 const QUEUE_KEY = 'cmms_offline_queue'
 const CACHE_PREFIX = 'cmms_cache_'
+const TIMEOUT_MINUTES_KEY = 'cmms_session_timeout_minutes'
+const SESSION_EXPIRED_MSG_KEY = 'cmms_session_expired_msg'
+
+export const getSessionTimeoutMinutes = () => {
+  try {
+    const v = parseInt(localStorage.getItem(TIMEOUT_MINUTES_KEY) || '', 10)
+    return Number.isFinite(v) && v > 0 ? v : 30
+  } catch {
+    return 30
+  }
+}
+
+export const setSessionTimeoutMinutes = (mins) => {
+  try {
+    if (mins && Number(mins) > 0) localStorage.setItem(TIMEOUT_MINUTES_KEY, String(mins))
+  } catch { /* storage blocked */ }
+}
+
+export const setSessionExpiredMessage = (msg) => {
+  try { sessionStorage.setItem(SESSION_EXPIRED_MSG_KEY, msg) } catch { /* ignore */ }
+}
+
+export const consumeSessionExpiredMessage = () => {
+  try {
+    const msg = sessionStorage.getItem(SESSION_EXPIRED_MSG_KEY) || ''
+    if (msg) sessionStorage.removeItem(SESSION_EXPIRED_MSG_KEY)
+    return msg
+  } catch {
+    return ''
+  }
+}
 
 export const API_BASE = (import.meta.env?.VITE_API_URL || '').replace(/\/+$/, '')
 
@@ -62,14 +93,23 @@ export async function flushOfflineQueue(onProgress) {
   let failed = 0
   const remaining = []
 
-  for (const item of queue) {
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i]
     try {
       if (onProgress) onProgress(item)
-      await request(item.method, item.url, item.body, false, true, { 'X-Idempotency-Key': item.id })
+      await request(item.method, item.url, item.body, false, true, { 'X-Idempotency-Key': item.id }, true)
       processed++
     } catch (err) {
       console.warn('Failed to replay offline item', item, err)
       failed++
+      // Preserve queued items on session expiry so they replay after re-login
+      if (err?.status === 401) {
+        const preserved = [...remaining, ...queue.slice(i)]
+        saveOfflineQueue(preserved)
+        setToken(null)
+        window.location.href = '/login'
+        return { processed, failed, remaining: preserved.length, authExpired: true }
+      }
       // Discard permanent 4xx errors (e.g. 400 Bad Request, 404 Not Found, 422 Unprocessable)
       // Retain network failures and 5xx server errors for background retry
       const isPermanentError = err?.status >= 400 && err?.status < 500 && err?.status !== 408 && err?.status !== 429
@@ -83,7 +123,7 @@ export async function flushOfflineQueue(onProgress) {
   return { processed, failed, remaining: remaining.length }
 }
 
-async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}) {
+async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
   const headers = { ...extraHeaders }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -120,9 +160,19 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
   }
 
   if (res.status === 401 && token && !url.endsWith('/login')) {
-    setToken(null)
-    window.location.href = '/login'
-    throw new Error('Your session has expired. Please log in again.')
+    const authReason = res.headers.get('X-Auth-Reason') || ''
+    if (authReason === 'session_expired') {
+      const mins = getSessionTimeoutMinutes()
+      setSessionExpiredMessage(`Your session expired after ${mins} minutes of inactivity. Please log in again.`)
+    }
+    if (!skipAuthRedirect) {
+      setToken(null)
+      window.location.href = '/login'
+    }
+    const authErr = new Error('Your session has expired. Please log in again.')
+    authErr.status = 401
+    authErr.authReason = authReason
+    throw authErr
   }
 
   const data = res.status === 204 ? null : await res.json().catch(() => null)
@@ -131,7 +181,12 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
     if (Array.isArray(msg)) msg = 'Please check the form: ' + msg.map((e) => e.loc?.slice(-1)[0]).join(', ')
     const err = new Error(msg || `Something went wrong (${res.status}).`)
     err.status = res.status
+    err.code = data?.code
     throw err
+  }
+
+  if (token && !url.endsWith('/session/ping') && !url.endsWith('/health')) {
+    window.dispatchEvent(new CustomEvent('cmms_api_activity'))
   }
 
   // Cache successful GET responses for offline reading

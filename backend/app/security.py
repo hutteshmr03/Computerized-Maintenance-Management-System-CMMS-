@@ -1,17 +1,20 @@
 import hashlib
 import hmac
 import logging
+import math
 import os
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import jwt
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import db as _db
 from .db import apply_pg_rls_context, get_db, utcnow
-from .models import User
+from .models import AuditLog, PasswordHistory, SecuritySettings, User
 
 _logger = logging.getLogger("cmms.security")
 _WEAK_SECRETS = {"", "change-me-in-production", "your-strong-random-secret-here"}
@@ -41,12 +44,150 @@ ALGO = "HS256"
 bearer = HTTPBearer(auto_error=False)
 
 
+def current_utc_now() -> datetime:
+    """Return current naive UTC datetime via app.db.utcnow (patchable in tests)."""
+    return _db.utcnow()
+
+
+_SEC_SETTINGS_CACHE: dict = {"fetched_at": None, "data": None}
+_SEC_CACHE_TTL_SECONDS = 30
+
+
+def invalidate_security_settings_cache() -> None:
+    """Clear the cached SecuritySettings so updates apply immediately."""
+    _SEC_SETTINGS_CACHE["fetched_at"] = None
+    _SEC_SETTINGS_CACHE["data"] = None
+
+
+def get_security_settings_cached(db: Session) -> dict:
+    """Load global SecuritySettings row with a max 30s in-process TTL."""
+    now = current_utc_now()
+    fetched_at = _SEC_SETTINGS_CACHE.get("fetched_at")
+    cached = _SEC_SETTINGS_CACHE.get("data")
+    if (
+        cached is not None
+        and fetched_at is not None
+        and now >= fetched_at
+        and (now - fetched_at).total_seconds() < _SEC_CACHE_TTL_SECONDS
+    ):
+        return cached
+
+    s = db.get(SecuritySettings, 1)
+    if not s:
+        data = {
+            "password_expiry_days": 90,
+            "session_timeout_minutes": 30,
+            "max_login_attempts": 5,
+            "lockout_minutes": 30,
+        }
+    else:
+        data = {
+            "password_expiry_days": 90 if s.password_expiry_days is None else int(s.password_expiry_days),
+            "session_timeout_minutes": 30 if s.session_timeout_minutes is None else int(s.session_timeout_minutes),
+            "max_login_attempts": 5 if s.max_login_attempts is None else int(s.max_login_attempts),
+            "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else int(s.lockout_minutes),
+        }
+    _SEC_SETTINGS_CACHE["fetched_at"] = now
+    _SEC_SETTINGS_CACHE["data"] = data
+    return data
+
+
+class PasswordResetRequiredException(Exception):
+    """Raised when a user with must_reset_password accesses any restricted route."""
+
+
+def validate_new_password_strength(password: str) -> str:
+    """Enforce >= 10 chars with at least one letter and one digit for new passwords."""
+    pw = (password or "").strip()
+    if len(pw) < 10:
+        raise HTTPException(
+            400,
+            "New password must be at least 10 characters long and contain at least one letter and one digit.",
+        )
+    if not any(ch.isalpha() for ch in pw) or not any(ch.isdigit() for ch in pw):
+        raise HTTPException(
+            400,
+            "New password must contain at least one letter and one digit.",
+        )
+    return pw
+
+
+def compute_password_expiry_state(user: User, settings: dict, now: datetime | None = None) -> dict:
+    """Compute password age, expiry flag, days left (None when expiry=0), and warning flag."""
+    now = now or current_utc_now()
+    expiry_days = int(settings.get("password_expiry_days", 90) or 0)
+    if expiry_days <= 0:
+        return {
+            "password_expiry_days": 0,
+            "expired": False,
+            "password_days_left": None,
+            "password_expiry_warning": False,
+        }
+    changed_at = getattr(user, "password_changed_at", None) or getattr(user, "created_at", None) or now
+    age = now - changed_at
+    max_age = timedelta(days=expiry_days)
+    if age > max_age:
+        return {
+            "password_expiry_days": expiry_days,
+            "expired": True,
+            "password_days_left": 0,
+            "password_expiry_warning": True,
+        }
+    remaining_sec = max(0.0, (max_age - age).total_seconds())
+    days_left = max(1, int(math.ceil(remaining_sec / 86400.0)))
+    return {
+        "password_expiry_days": expiry_days,
+        "expired": False,
+        "password_days_left": days_left,
+        "password_expiry_warning": days_left <= 7,
+    }
+
+
+def check_password_reuse(db: Session, user: User, new_pw: str) -> None:
+    """Reject reuse of current password or any of the last 3 previous passwords."""
+    if verify_password(new_pw, user.password_hash):
+        raise HTTPException(400, "New password must be different from your current password.")
+    recent_hashes = db.scalars(
+        select(PasswordHistory)
+        .where(PasswordHistory.user_id == user.id)
+        .order_by(PasswordHistory.id.desc())
+        .limit(3)
+    ).all()
+    for entry in recent_hashes:
+        if verify_password(new_pw, entry.password_hash):
+            raise HTTPException(400, "New password cannot reuse any of your last 3 passwords.")
+
+
+def push_password_history(db: Session, user_id: int, old_hash: str) -> None:
+    """Store previous password hash and trim history to keep only the latest 3 per user."""
+    if not old_hash:
+        return
+    db.add(PasswordHistory(user_id=user_id, password_hash=old_hash, created_at=current_utc_now()))
+    db.flush()
+    keep_ids = db.scalars(
+        select(PasswordHistory.id)
+        .where(PasswordHistory.user_id == user_id)
+        .order_by(PasswordHistory.id.desc())
+        .limit(3)
+    ).all()
+    if len(keep_ids) == 3:
+        stale = db.scalars(
+            select(PasswordHistory)
+            .where(PasswordHistory.user_id == user_id, PasswordHistory.id.notin_(keep_ids))
+        ).all()
+        for row in stale:
+            db.delete(row)
+
+
 def decode_token_user_id(token: str | None) -> int | None:
-    """Decode and verify a Bearer JWT, returning the numeric user_id or None if invalid."""
+    """Decode and verify a Bearer JWT, returning the numeric user_id or None if invalid/expired."""
     if not token:
         return None
     try:
-        data = jwt.decode(token, SECRET, algorithms=[ALGO])
+        data = jwt.decode(token, SECRET, algorithms=[ALGO], options={"verify_exp": False})
+        exp_ts = data.get("exp")
+        if exp_ts is not None and current_utc_now().replace(tzinfo=timezone.utc).timestamp() > float(exp_ts):
+            return None
         return int(data["sub"])
     except (jwt.PyJWTError, KeyError, TypeError, ValueError):
         return None
@@ -236,12 +377,14 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def make_token(user: User) -> str:
+    now = current_utc_now()
+    exp_dt = now + timedelta(hours=24)
     payload = {
         "sub": str(user.id),
         "name": user.name,
         "email": user.email,
         "role": user.role,
-        "exp": utcnow() + timedelta(hours=24)
+        "exp": int(exp_dt.replace(tzinfo=timezone.utc).timestamp()),
     }
     return jwt.encode(payload, SECRET, algorithm=ALGO)
 
@@ -319,15 +462,24 @@ def load_in_tenant(db: Session, model, record_id: int | None, user: User, *, all
 
 
 def current_user(
+    request: Request,
     cred: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> User:
     if not cred:
         raise HTTPException(401, "Please log in.")
+    now = current_utc_now()
     try:
-        data = jwt.decode(cred.credentials, SECRET, algorithms=[ALGO])
+        data = jwt.decode(cred.credentials, SECRET, algorithms=[ALGO], options={"verify_exp": False})
     except jwt.PyJWTError:
         raise HTTPException(401, "Your session has expired. Please log in again.")
+    exp_ts = data.get("exp")
+    if exp_ts is not None and now.replace(tzinfo=timezone.utc).timestamp() > float(exp_ts):
+        raise HTTPException(
+            401,
+            "Your session has expired. Please log in again.",
+            headers={"X-Auth-Reason": "session_expired"},
+        )
     user = db.get(User, int(data["sub"]))
     if not user:
         raise HTTPException(401, "Account not found.")
@@ -340,6 +492,51 @@ def current_user(
     db.info["rls_org_id"] = getattr(user, "organization_id", None)
     db.info["rls_is_admin"] = is_admin
     apply_pg_rls_context(db, getattr(user, "organization_id", None), is_admin)
+
+    settings = get_security_settings_cached(db)
+    timeout_minutes = int(settings.get("session_timeout_minutes", 30) or 30)
+    last_act = getattr(user, "last_activity_at", None)
+    if last_act is not None and (now - last_act) > timedelta(minutes=timeout_minutes):
+        already_audited = db.scalar(
+            select(AuditLog.id).where(
+                AuditLog.action == "session_expired",
+                AuditLog.entity == "user",
+                AuditLog.entity_id == user.id,
+                AuditLog.at > last_act,
+            )
+        )
+        if not already_audited:
+            db.add(
+                AuditLog(
+                    organization_id=getattr(user, "organization_id", None) or 1,
+                    user_name=user.name or user.email,
+                    action="session_expired",
+                    entity="user",
+                    entity_id=user.id,
+                    detail=f"Session expired after {timeout_minutes} minutes of inactivity for {user.email}",
+                    at=now,
+                )
+            )
+            db.commit()
+        raise HTTPException(
+            401,
+            "Your session has expired. Please log in again.",
+            headers={"X-Auth-Reason": "session_expired"},
+        )
+
+    if last_act is None or (now - last_act).total_seconds() >= 60:
+        user.last_activity_at = now
+        db.commit()
+
+    if getattr(user, "must_reset_password", False):
+        req_key = (request.method.upper(), request.url.path)
+        if req_key not in {
+            ("POST", "/api/auth/reset-password"),
+            ("GET", "/api/me"),
+            ("POST", "/api/session/ping"),
+        }:
+            raise PasswordResetRequiredException()
+
     return user
 
 

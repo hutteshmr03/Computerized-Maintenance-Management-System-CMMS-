@@ -1,26 +1,33 @@
 import { createContext, useContext, useEffect, useState, useCallback } from 'react'
-import { api, getToken, setToken } from './api'
+import { api, getToken, setToken, setSessionTimeoutMinutes } from './api'
 
 const AuthCtx = createContext(null)
 export const useAuth = () => useContext(AuthCtx)
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null)
+  const [user, setUserState] = useState(null)
   const [ready, setReady] = useState(false)
+
+  const setUser = useCallback((u) => {
+    setUserState(u)
+    if (u?.session_timeout_minutes) {
+      setSessionTimeoutMinutes(u.session_timeout_minutes)
+    }
+  }, [])
 
   useEffect(() => {
     if (!getToken()) { setReady(true); return }
     api.get('/api/me').then(setUser).catch(() => setToken(null)).finally(() => setReady(true))
-  }, [])
+  }, [setUser])
 
   const login = useCallback(async (email, password) => {
     const r = await api.post('/api/login', { email, password })
     setToken(r.token)
     setUser(r.user)
     return r.user
-  }, [])
+  }, [setUser])
 
-  const logout = useCallback(() => { setToken(null); setUser(null) }, [])
+  const logout = useCallback(() => { setToken(null); setUserState(null) }, [])
   const can = useCallback(
     (p) => {
       if (!user) return false

@@ -30,6 +30,7 @@ GLOBAL_ALLOWLIST_ROUTES = {
     ("POST", "/api/login"),
     ("POST", "/api/auth/sso/callback"),
     ("POST", "/api/auth/reset-password"),
+    ("POST", "/api/session/ping"),
     ("GET", "/api/me"),
     ("GET", "/api/failure-codes"),
     ("GET", "/api/roles"),
@@ -38,6 +39,7 @@ GLOBAL_ALLOWLIST_ROUTES = {
     ("DELETE", "/api/roles/{role_id}"),
     ("GET", "/api/roles/privileges"),
     ("GET", "/api/security-settings"),
+    ("GET", "/api/security-settings/impact"),
     ("PUT", "/api/security-settings"),
     ("POST", "/api/organizations"),
 }

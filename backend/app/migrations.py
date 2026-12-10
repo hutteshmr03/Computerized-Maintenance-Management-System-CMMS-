@@ -7,7 +7,7 @@ Supports SQLite, PostgreSQL, and MySQL/MariaDB (MilesWeb hosting ready).
 from pathlib import Path
 from alembic.config import Config
 from alembic import command
-from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import inspect as sa_inspect, text as text_sql
 from .db import engine, DATABASE_URL
 
 
@@ -66,8 +66,37 @@ def run_schema_self_heal():
             ("failed_logins", "INTEGER DEFAULT 0"),
             ("locked_until", ts_type),
             ("must_reset_password", bool_false_def),
+            ("last_activity_at", ts_type),
+            ("password_changed_at", ts_type),
             ("created_at", ts_type),
         ])
+
+        add_missing_columns("security_settings", [
+            ("lockout_minutes", "INTEGER DEFAULT 30"),
+        ])
+
+        if "users" in existing_tables:
+            from .db import utcnow
+            now_val = utcnow()
+            try:
+                conn.execute(
+                    text_sql("UPDATE users SET last_activity_at = :now WHERE last_activity_at IS NULL"),
+                    {"now": now_val},
+                )
+            except Exception:
+                pass
+            try:
+                conn.execute(
+                    text_sql("UPDATE users SET password_changed_at = :now WHERE password_changed_at IS NULL"),
+                    {"now": now_val},
+                )
+            except Exception:
+                pass
+        if "security_settings" in existing_tables:
+            try:
+                conn.exec_driver_sql("UPDATE security_settings SET lockout_minutes = 30 WHERE lockout_minutes IS NULL")
+            except Exception:
+                pass
 
         add_missing_columns("assets", [
             ("organization_id", "INTEGER"),

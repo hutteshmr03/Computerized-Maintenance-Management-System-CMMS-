@@ -14,16 +14,17 @@ from pathlib import Path
 
 import httpx
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, update, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from . import db as _db
 from . import models as m
 from .db import Base, SessionLocal, engine, get_db, utcnow
 from .security import (
@@ -33,18 +34,25 @@ from .security import (
     PERMISSIONS,
     PRIVILEGE_ALIASES,
     PRIVILEGE_GROUPS,
+    PasswordResetRequiredException,
     assert_same_tenant,
+    check_password_reuse,
+    compute_password_expiry_state,
     current_user,
     decode_token_user_id,
+    get_security_settings_cached,
     hash_password,
+    invalidate_security_settings_cache,
     is_admin_user,
     load_in_tenant,
     make_token,
+    push_password_history,
     require,
     require_tenant_org_id,
     resolve_create_org,
     resolve_create_site,
     tenant_scope,
+    validate_new_password_strength,
     verify_password,
     verify_sso_identity,
 )
@@ -185,6 +193,17 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(PasswordResetRequiredException)
+def _password_reset_required_handler(_request: Request, _exc: PasswordResetRequiredException):
+    return JSONResponse(
+        status_code=403,
+        content={
+            "detail": "You must reset your password before continuing.",
+            "code": "password_reset_required",
+        },
+    )
 
 def _resolve_cors_settings() -> tuple[list[str], bool]:
     """Parse CORS_ORIGINS; disallow '*' or empty list in production."""
@@ -528,6 +547,7 @@ def audit(
             before_state=json.dumps(before_state, default=str) if before_state else "",
             after_state=json.dumps(after_state, default=str) if after_state else "",
             detail=detail,
+            at=_db.utcnow(),
         )
     )
 
@@ -643,6 +663,13 @@ def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
 def user_payload(u: m.User, db: Session | None = None) -> dict:
     perms = get_user_permissions(u, db)
     menu = get_user_menu(u, db)
+    settings = (
+        get_security_settings_cached(db)
+        if db is not None
+        else {"password_expiry_days": 90, "session_timeout_minutes": 30, "max_login_attempts": 5, "lockout_minutes": 30}
+    )
+    pw_state = compute_password_expiry_state(u, settings, now=_db.utcnow())
+    must_reset = bool(getattr(u, "must_reset_password", False))
     return {
         "id": u.id,
         "name": u.name,
@@ -654,7 +681,13 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
         "departments": u.departments or [],
         "status": u.status or "active",
         "contractor_company": u.contractor_company,
-        "must_reset_password": bool(getattr(u, "must_reset_password", False)),
+        "must_reset_password": must_reset,
+        "session_timeout_minutes": int(settings.get("session_timeout_minutes", 30) or 30),
+        "password_expiry_days": pw_state["password_expiry_days"],
+        "password_days_left": pw_state["password_days_left"],
+        "password_expiry_warning": pw_state["password_expiry_warning"],
+        "password_expired": bool(pw_state["expired"]),
+        "reset_reason": "expired" if pw_state["expired"] else ("temp_password" if must_reset else None),
         "permissions": perms,
         "menu": menu,
     }
@@ -960,14 +993,24 @@ class LoginIn(BaseModel):
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     _check_ip_rate_limit("login", request)
+    now = _db.utcnow()
     req_email = body.email.strip().lower()
     user = db.scalar(select(m.User).where(func.lower(m.User.email) == req_email))
-    if not user and req_email in ("super@cmms.test", "superadmin@cmms.test"):
+    env_mode = (os.getenv("CMMS_ENV", CMMS_ENV) or "development").strip().lower()
+    if env_mode != "production" and not user and req_email in ("super@cmms.test", "superadmin@cmms.test"):
         user = db.scalar(select(m.User).where(func.lower(m.User.email).in_(["superadmin@cmms.test", "super@cmms.test"])))
 
-    if user and user.locked_until and user.locked_until > utcnow():
+    if user and user.locked_until and user.locked_until > now:
         _record_ip_failure("login", request)
-        raise HTTPException(423, "Maximum login attempts reached. Please contact your system administrator to reset your password.")
+        if (user.locked_until - now) > timedelta(days=3650):
+            raise HTTPException(
+                423,
+                "Maximum login attempts reached. Account locked until an administrator unlocks it. Please contact your system administrator to reset your password.",
+            )
+        raise HTTPException(
+            423,
+            f"Maximum login attempts reached. Account locked until {user.locked_until.strftime('%Y-%m-%d %H:%M UTC')}. Please try again later or contact your system administrator to reset your password.",
+        )
 
     pw_ok = False
     if user:
@@ -977,14 +1020,21 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
         _record_ip_failure("login", request)
         if user:
             user.failed_logins += 1
-            sec = db.get(m.SecuritySettings, 1)
-            max_attempts = sec.max_login_attempts if (sec and sec.max_login_attempts is not None) else MAX_FAILED_LOGINS
+            sec_data = get_security_settings_cached(db)
+            max_attempts = int(sec_data.get("max_login_attempts", MAX_FAILED_LOGINS))
+            lockout_mins = int(sec_data.get("lockout_minutes", 30))
             if max_attempts > 0 and user.failed_logins >= max_attempts:
-                user.locked_until = utcnow() + timedelta(days=3650)
                 user.failed_logins = 0
+                if lockout_mins == 0:
+                    user.locked_until = now + timedelta(days=36500)
+                    msg_423 = "Maximum login attempts reached. Account locked until an administrator unlocks it. Please contact your system administrator to reset your password."
+                else:
+                    unlock_at = now + timedelta(minutes=lockout_mins)
+                    user.locked_until = unlock_at
+                    msg_423 = f"Maximum login attempts reached. Account locked until {unlock_at.strftime('%Y-%m-%d %H:%M UTC')}. Please try again later or contact your system administrator to reset your password."
                 audit(db, user, "login_locked", "user", user.id, f"Account locked after {max_attempts} wrong attempts for {user.email}")
                 db.commit()
-                raise HTTPException(423, "Maximum login attempts reached. Please contact your system administrator to reset your password.")
+                raise HTTPException(423, msg_423)
             audit(db, user, "login_failed", "user", user.id, f"Wrong password attempt for {user.email}")
             db.commit()
         raise HTTPException(401, "The email address or password you entered is not correct. Please check your credentials and try again.")
@@ -995,13 +1045,34 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
 
     user.failed_logins = 0
     user.locked_until = None
+    user.last_activity_at = now
+    sec_data = get_security_settings_cached(db)
+    pw_state = compute_password_expiry_state(user, sec_data, now=now)
+    if pw_state["expired"]:
+        user.must_reset_password = True
+        audit(db, user, "password_expired", "user", user.id, f"Password expired after {pw_state['password_expiry_days']} days for {user.email}")
     audit(db, user, "login", "user", user.id, f"User {user.name} ({user.role}) logged in")
     db.commit()
-    return {"token": make_token(user), "user": user_payload(user, db)}
+
+    u_payload = user_payload(user, db)
+    resp = {
+        "token": make_token(user),
+        "user": u_payload,
+        "session_timeout_minutes": u_payload["session_timeout_minutes"],
+        "password_days_left": u_payload["password_days_left"],
+        "password_expiry_warning": u_payload["password_expiry_warning"],
+    }
+    if pw_state["expired"] or getattr(user, "must_reset_password", False):
+        resp["password_expired"] = bool(pw_state["expired"])
+        resp["password_expiry_days"] = pw_state["password_expiry_days"]
+        resp["password_days_left"] = 0 if pw_state["expired"] else pw_state["password_days_left"]
+        resp["reason"] = "expired" if pw_state["expired"] else "temp_password"
+    return resp
 
 
 class SelfPasswordResetIn(BaseModel):
     new_password: str
+    current_password: str | None = None
 
 
 @app.post("/api/auth/reset-password")
@@ -1012,15 +1083,27 @@ def self_reset_password(
     user: m.User = Depends(current_user),
 ):
     _check_ip_rate_limit("reset_password", request)
-    new_pw = body.new_password.strip()
-    if len(new_pw) < 6:
-        _record_ip_failure("reset_password", request)
-        raise HTTPException(400, "New password must be at least 6 characters long.")
-    if verify_password(new_pw, user.password_hash):
-        _record_ip_failure("reset_password", request)
-        raise HTTPException(400, "New password must be different from your temporary password.")
+    now = _db.utcnow()
+    if not getattr(user, "must_reset_password", False):
+        if not body.current_password or not verify_password(body.current_password, user.password_hash):
+            _record_ip_failure("reset_password", request)
+            raise HTTPException(400, "Current password is incorrect.")
+    elif body.current_password is not None:
+        if not verify_password(body.current_password, user.password_hash):
+            _record_ip_failure("reset_password", request)
+            raise HTTPException(400, "Current password is incorrect.")
 
+    try:
+        new_pw = validate_new_password_strength(body.new_password)
+        check_password_reuse(db, user, new_pw)
+    except HTTPException:
+        _record_ip_failure("reset_password", request)
+        raise
+
+    push_password_history(db, user.id, user.password_hash)
     user.password_hash = hash_password(new_pw)
+    user.password_changed_at = now
+    user.last_activity_at = now
     user.must_reset_password = False
     user.failed_logins = 0
     user.locked_until = None
@@ -1030,9 +1113,23 @@ def self_reset_password(
     return {"message": "Password reset successfully.", "user": user_payload(user, db)}
 
 
+@app.post("/api/session/ping")
+def session_ping(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    now = _db.utcnow()
+    user.last_activity_at = now
+    db.commit()
+    sec_data = get_security_settings_cached(db)
+    return {
+        "ok": True,
+        "session_timeout_minutes": int(sec_data.get("session_timeout_minutes", 30) or 30),
+        "last_activity_at": now.isoformat(),
+    }
+
+
 @app.post("/api/auth/sso/callback")
 def sso_callback(payload: dict, db: Session = Depends(get_db)):
     """SSO hook for OIDC/SAML token claims."""
+    now = _db.utcnow()
     claims = verify_sso_identity(payload)
     user = db.scalar(select(m.User).where(func.lower(m.User.email) == claims["email"].lower()))
     if not user:
@@ -1042,13 +1139,24 @@ def sso_callback(payload: dict, db: Session = Depends(get_db)):
             password_hash=hash_password(uuid.uuid4().hex),
             role=claims["role"],
             organization_id=1,
+            password_changed_at=now,
+            last_activity_at=now,
         )
         db.add(user)
         db.commit()
         db.refresh(user)
+    else:
+        user.last_activity_at = now
     audit(db, user, "sso_login", "user", user.id, f"SSO authenticated via {claims.get('provider', 'OIDC')}")
     db.commit()
-    return {"token": make_token(user), "user": user_payload(user, db)}
+    u_payload = user_payload(user, db)
+    return {
+        "token": make_token(user),
+        "user": u_payload,
+        "session_timeout_minutes": u_payload["session_timeout_minutes"],
+        "password_days_left": u_payload["password_days_left"],
+        "password_expiry_warning": u_payload["password_expiry_warning"],
+    }
 
 
 @app.get("/api/me")
@@ -5582,17 +5690,19 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         if existing_u:
             raise HTTPException(409, "Username already registered.")
 
+    valid_pw = validate_new_password_strength(body.password)
     name = (body.full_name or body.name or clean_username or clean_email.split("@")[0]).strip()
     full_name = (body.full_name or body.name or name).strip()
     org_id = resolve_create_org(user, body.organization_id)
     site_id = body.site_id if (body.site_id and is_admin_user(user)) else getattr(user, "site_id", None)
+    now = _db.utcnow()
 
     new_u = m.User(
         name=name,
         full_name=full_name,
         username=clean_username,
         email=clean_email,
-        password_hash=hash_password(body.password),
+        password_hash=hash_password(valid_pw),
         role=body.role,
         organization_id=org_id,
         site_id=site_id,
@@ -5603,6 +5713,8 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         contractor_company=body.contractor_company.strip(),
         phone=body.phone.strip(),
         must_reset_password=True,
+        password_changed_at=now,
+        last_activity_at=now,
     )
     db.add(new_u)
     audit(db, user, "create_user", "user", None, f"Created {new_u.name} ({new_u.role})", organization_id=org_id)
@@ -5658,7 +5770,10 @@ def admin_update_user(
         target.role = body.role.strip()
 
     if body.password is not None and body.password.strip():
-        target.password_hash = hash_password(body.password.strip())
+        new_pw = validate_new_password_strength(body.password)
+        push_password_history(db, target.id, target.password_hash)
+        target.password_hash = hash_password(new_pw)
+        target.password_changed_at = _db.utcnow()
         target.must_reset_password = True
         target.locked_until = None
         target.failed_logins = 0
@@ -5947,8 +6062,9 @@ def get_security_settings(db: Session = Depends(get_db), user: m.User = Depends(
             password_expiry_days=90,
             session_timeout_minutes=30,
             max_login_attempts=5,
+            lockout_minutes=30,
             updated_by="System",
-            updated_at=utcnow(),
+            updated_at=_db.utcnow(),
         )
         db.add(s)
         db.commit()
@@ -5958,15 +6074,40 @@ def get_security_settings(db: Session = Depends(get_db), user: m.User = Depends(
         "password_expiry_days": s.password_expiry_days,
         "session_timeout_minutes": s.session_timeout_minutes,
         "max_login_attempts": s.max_login_attempts,
+        "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
         "updated_by": s.updated_by,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
 
 
+@app.get("/api/security-settings/impact")
+def get_security_settings_impact(
+    password_expiry_days: int = Query(..., ge=0, le=3650),
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    if user.role not in ("admin", "super_admin"):
+        raise HTTPException(403, "Admin access required.")
+    if password_expiry_days == 0:
+        return {"password_expiry_days": 0, "affected_users": 0}
+    now = _db.utcnow()
+    cutoff = now - timedelta(days=password_expiry_days)
+    users = db.scalars(
+        select(m.User).where(func.coalesce(m.User.status, "active") != "inactive")
+    ).all()
+    affected = 0
+    for u in users:
+        changed_at = getattr(u, "password_changed_at", None) or getattr(u, "created_at", None) or now
+        if changed_at < cutoff:
+            affected += 1
+    return {"password_expiry_days": password_expiry_days, "affected_users": affected}
+
+
 class SecuritySettingsUpdateIn(BaseModel):
-    password_expiry_days: int = 90
-    session_timeout_minutes: int = 30
-    max_login_attempts: int = 5
+    password_expiry_days: int = Field(default=90, ge=0, le=3650)
+    session_timeout_minutes: int = Field(default=30, ge=5, le=1440)
+    max_login_attempts: int = Field(default=5, ge=0, le=100)
+    lockout_minutes: int | None = Field(default=None, ge=0, le=10080)
 
 
 @app.put("/api/security-settings")
@@ -5980,23 +6121,28 @@ def update_security_settings(
 
     s = db.get(m.SecuritySettings, 1)
     if not s:
-        s = m.SecuritySettings(id=1)
+        s = m.SecuritySettings(id=1, lockout_minutes=30)
         db.add(s)
 
-    days = min(90, max(1, body.password_expiry_days))
-    s.password_expiry_days = days
+    s.password_expiry_days = body.password_expiry_days
     s.session_timeout_minutes = body.session_timeout_minutes
     s.max_login_attempts = body.max_login_attempts
+    if body.lockout_minutes is not None:
+        s.lockout_minutes = body.lockout_minutes
+    elif getattr(s, "lockout_minutes", None) is None:
+        s.lockout_minutes = 30
     s.updated_by = user.name or user.email
-    s.updated_at = utcnow()
+    s.updated_at = _db.utcnow()
     audit(db, user, "update_security_settings", "security_settings", 1, "Updated enterprise security settings")
     db.commit()
+    invalidate_security_settings_cache()
     db.refresh(s)
     return {
         "id": s.id,
         "password_expiry_days": s.password_expiry_days,
         "session_timeout_minutes": s.session_timeout_minutes,
         "max_login_attempts": s.max_login_attempts,
+        "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
         "updated_by": s.updated_by,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }

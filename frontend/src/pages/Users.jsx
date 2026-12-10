@@ -1456,8 +1456,8 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
                   type={showPassword ? 'text' : 'password'}
                   autoComplete="new-password"
                   required
-                  minLength={6}
-                  placeholder="Password"
+                  minLength={10}
+                  placeholder="Min 10 characters (letters + digits)"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   style={{
@@ -1796,10 +1796,10 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
                   name="cmms-reset-temp-password"
                   type={showPassword ? 'text' : 'password'}
                   autoComplete="new-password"
-                  minLength={6}
+                  minLength={10}
                   required={Boolean(user._focusPasswordReset)}
                   autoFocus={Boolean(user._focusPasswordReset)}
-                  placeholder={(user.is_locked || user._focusPasswordReset) ? 'Enter temporary password to unlock' : 'Leave blank to keep current'}
+                  placeholder={(user.is_locked || user._focusPasswordReset) ? 'Min 10 chars (letters + digits) to unlock' : 'Leave blank to keep current (min 10 chars if set)'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   style={{

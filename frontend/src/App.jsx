@@ -1,8 +1,8 @@
 import { useEffect, useState, useRef } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, Link } from 'react-router-dom'
-import { api } from './api'
+import { api, setSessionExpiredMessage } from './api'
 import { useAuth } from './auth.jsx'
-import { Loading, OfflineBanner, fmtDateTime } from './ui.jsx'
+import { Loading, OfflineBanner, fmtDateTime, useToast } from './ui.jsx'
 import Login from './pages/Login.jsx'
 import ResetPassword from './pages/ResetPassword.jsx'
 import Home from './pages/Home.jsx'
@@ -354,10 +354,28 @@ function Bell() {
 }
 
 function Shell() {
-  const { user, ready, logout } = useAuth()
+  const { user, ready, logout, setUser } = useAuth()
   const loc = useLocation()
+  const navigate = useNavigate()
+  const toast = useToast()
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cmms_sidebar_collapsed') === '1')
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [changePwOpen, setChangePwOpen] = useState(false)
+  const [curPw, setCurPw] = useState('')
+  const [newPw, setNewPw] = useState('')
+  const [confirmPw, setConfirmPw] = useState('')
+  const [pwErr, setPwErr] = useState('')
+  const [pwSaving, setPwSaving] = useState(false)
+  const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false)
+  const [idleWarnOpen, setIdleWarnOpen] = useState(false)
+  const [idleSecondsLeft, setIdleSecondsLeft] = useState(60)
+  const userMenuRef = useRef(null)
+  const lastActivityMsRef = useRef(Date.now())
+  const lastApiSyncMsRef = useRef(Date.now())
+  const lastThrottleMsRef = useRef(0)
+  const idleWarnOpenRef = useRef(false)
+  idleWarnOpenRef.current = idleWarnOpen
 
   // Keep-alive heartbeat: pings backend /api/health every 3 minutes to prevent Render free instance sleep
   useEffect(() => {
@@ -374,10 +392,133 @@ function Shell() {
     }
   }, [])
 
-  // Close mobile drawer on route change
+  // Close mobile drawer & user menu on route change
   useEffect(() => {
     setMobileOpen(false)
+    setUserMenuOpen(false)
   }, [loc.pathname])
+
+  // Close user menu on outside click
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target)) {
+        setUserMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [])
+
+  // Idle session timer, 2-minute UI keep-alive ping, and 60s expiry warning (never logs out while offline)
+  useEffect(() => {
+    if (!user || user.must_reset_password) return undefined
+    lastActivityMsRef.current = Date.now()
+    lastApiSyncMsRef.current = Date.now()
+
+    const onActivity = () => {
+      if (idleWarnOpenRef.current) return
+      const now = Date.now()
+      if (now - lastThrottleMsRef.current >= 1000) {
+        lastThrottleMsRef.current = now
+        lastActivityMsRef.current = now
+      }
+    }
+    const onApiActivity = () => {
+      const now = Date.now()
+      lastApiSyncMsRef.current = now
+      if (!idleWarnOpenRef.current) {
+        lastActivityMsRef.current = now
+      }
+    }
+
+    const events = ['mousemove', 'keydown', 'touchstart', 'scroll']
+    events.forEach((ev) => window.addEventListener(ev, onActivity, { passive: true }))
+    window.addEventListener('cmms_api_activity', onApiActivity)
+
+    const timer = setInterval(() => {
+      if (!navigator.onLine) {
+        if (idleWarnOpenRef.current) setIdleWarnOpen(false)
+        return
+      }
+      const timeoutMins = Number(user.session_timeout_minutes) || 30
+      const timeoutMs = timeoutMins * 60 * 1000
+      const now = Date.now()
+      const idleMs = now - lastActivityMsRef.current
+      const remainingMs = timeoutMs - idleMs
+
+      if (remainingMs <= 0) {
+        setIdleWarnOpen(false)
+        setSessionExpiredMessage(`Your session expired after ${timeoutMins} minutes of inactivity. Please log in again.`)
+        logout()
+        navigate('/login', { replace: true })
+        return
+      }
+      if (remainingMs <= 60_000) {
+        setIdleSecondsLeft(Math.max(1, Math.min(60, Math.ceil(remainingMs / 1000))))
+        setIdleWarnOpen(true)
+        return
+      }
+      if (idleWarnOpenRef.current) {
+        setIdleWarnOpen(false)
+      }
+      if (lastActivityMsRef.current > lastApiSyncMsRef.current && now - lastApiSyncMsRef.current >= 120_000) {
+        lastApiSyncMsRef.current = now
+        api.post('/api/session/ping').catch(() => {})
+      }
+    }, 5000)
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, onActivity))
+      window.removeEventListener('cmms_api_activity', onApiActivity)
+      clearInterval(timer)
+    }
+  }, [user, logout, navigate])
+
+  const handleStayLoggedIn = async () => {
+    try {
+      await api.post('/api/session/ping')
+    } catch { /* 401 handler redirects if already expired */ }
+    const now = Date.now()
+    lastActivityMsRef.current = now
+    lastApiSyncMsRef.current = now
+    setIdleWarnOpen(false)
+  }
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault()
+    setPwErr('')
+    const pw = newPw.trim()
+    if (!curPw.trim()) {
+      setPwErr('Current password is required.')
+      return
+    }
+    if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
+      setPwErr('New password must be at least 10 characters and include at least one letter and one digit.')
+      return
+    }
+    if (pw !== confirmPw.trim()) {
+      setPwErr('New password and confirmation do not match.')
+      return
+    }
+    setPwSaving(true)
+    try {
+      const res = await api.post('/api/auth/reset-password', {
+        current_password: curPw,
+        new_password: pw,
+      })
+      if (res?.user) setUser(res.user)
+      setChangePwOpen(false)
+      setCurPw('')
+      setNewPw('')
+      setConfirmPw('')
+      setExpiryBannerDismissed(true)
+      toast('Password updated successfully.', 'ok')
+    } catch (err) {
+      setPwErr(err.message || 'Failed to update password.')
+    } finally {
+      setPwSaving(false)
+    }
+  }
 
   if (!ready) return <div className="page"><Loading /></div>
   if (!user) return <Navigate to="/login" state={{ from: loc.pathname }} replace />
@@ -431,9 +572,46 @@ function Shell() {
         </div>
 
         <div className="top-header-right">
-          <div className="role-badge">
-            <span className="role-label">Role: </span>
-            <span className="role-name">{roleDisplay}</span>
+          <div ref={userMenuRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className="role-badge"
+              onClick={() => setUserMenuOpen((v) => !v)}
+              aria-expanded={userMenuOpen}
+              style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px 6px', borderRadius: '6px' }}
+              title="Account & password settings"
+            >
+              <span className="role-label">Role: </span>
+              <span className="role-name">{roleDisplay} ▾</span>
+            </button>
+            {userMenuOpen && (
+              <div className="bell-popover" style={{ width: '240px' }}>
+                <div className="bell-popover-head" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '2px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '13px', color: 'var(--tx)' }}>{user.full_name || user.name}</span>
+                  <span className="small muted" style={{ fontSize: '11px' }}>{user.email}</span>
+                </div>
+                <button
+                  type="button"
+                  className="bell-popover-item"
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--tx)', fontSize: '13px', fontFamily: 'inherit' }}
+                  onClick={() => {
+                    setUserMenuOpen(false)
+                    setPwErr('')
+                    setChangePwOpen(true)
+                  }}
+                >
+                  Change Password
+                </button>
+                <button
+                  type="button"
+                  className="bell-popover-item"
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', borderBottom: 'none', cursor: 'pointer', color: 'var(--red)', fontSize: '13px', fontFamily: 'inherit' }}
+                  onClick={logout}
+                >
+                  Log out
+                </button>
+              </div>
+            )}
           </div>
 
           <Bell />
@@ -474,9 +652,110 @@ function Shell() {
         {/* MAIN CONTENT AREA */}
         <main className="main-content">
           <OfflineBanner />
+          {user.password_expiry_warning && !expiryBannerDismissed && (
+            <div
+              className="al w"
+              role="alert"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '12px' }}
+            >
+              <span>
+                Caution: your password expires in {user.password_days_left ?? 0} {user.password_days_left === 1 ? 'day' : 'days'}. Change it in your profile.
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="bt sm"
+                  onClick={() => { setPwErr(''); setChangePwOpen(true) }}
+                >
+                  Change Password
+                </button>
+                <button
+                  type="button"
+                  className="bt sm"
+                  aria-label="Dismiss password expiry warning"
+                  onClick={() => setExpiryBannerDismissed(true)}
+                >
+                  ✕
+                </button>
+              </span>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>
+
+      {idleWarnOpen && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="idle-warn-title">
+          <div className="modal">
+            <h3 id="idle-warn-title">Session Timeout Warning</h3>
+            <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--tx)' }}>
+              You will be logged out in {idleSecondsLeft} s due to inactivity
+            </p>
+            <div className="modal-footer">
+              <button type="button" className="bt" onClick={logout}>
+                Log out
+              </button>
+              <button type="button" className="bt p" onClick={handleStayLoggedIn}>
+                Stay logged in
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {changePwOpen && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="change-pw-title">
+          <div className="modal">
+            <h3 id="change-pw-title">Change Password</h3>
+            <form onSubmit={handleChangePassword}>
+              <label htmlFor="prof-cur-pw">Current Password *</label>
+              <input
+                id="prof-cur-pw"
+                type="password"
+                autoComplete="current-password"
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                required
+                autoFocus
+              />
+              <label htmlFor="prof-new-pw">New Password *</label>
+              <input
+                id="prof-new-pw"
+                type="password"
+                autoComplete="new-password"
+                minLength={10}
+                placeholder="Min 10 characters, letters + digits"
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                required
+              />
+              <label htmlFor="prof-confirm-pw">Confirm New Password *</label>
+              <input
+                id="prof-confirm-pw"
+                type="password"
+                autoComplete="new-password"
+                minLength={10}
+                value={confirmPw}
+                onChange={(e) => setConfirmPw(e.target.value)}
+                required
+              />
+              {pwErr && (
+                <div className="al r" style={{ marginTop: '10px', fontSize: '12px' }}>
+                  {pwErr}
+                </div>
+              )}
+              <div className="modal-footer">
+                <button type="button" className="bt" onClick={() => setChangePwOpen(false)} disabled={pwSaving}>
+                  Cancel
+                </button>
+                <button type="submit" className="bt p" disabled={pwSaving}>
+                  {pwSaving ? 'Saving…' : 'Update Password'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
