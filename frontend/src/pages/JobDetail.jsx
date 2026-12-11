@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, resolveUrl } from '../api'
 import { useAuth } from '../auth.jsx'
+import Part11SignModal from '../Part11SignModal.jsx'
 import {
   CriticalityBadge,
   DinTypeBadge,
@@ -34,7 +35,7 @@ const ACTION_LABEL = {
 
 export default function JobDetail() {
   const { id } = useParams()
-  const { can } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
   const { data: job, error, loading, reload, setData } = useLoad(() => api.get(`/api/jobs/${id}`), [id], `job:${id}`)
   const parts = useLoad(() => api.get('/api/parts'), [], 'static:parts')
@@ -48,6 +49,9 @@ export default function JobDetail() {
   const [rejectionReason, setRejectionReason] = useState('')
   const [signingLoto, setSigningLoto] = useState(false)
   const [showCloseModal, setShowCloseModal] = useState(false)
+  const [showLotoSignModal, setShowLotoSignModal] = useState(false)
+  const [closeSigPassword, setCloseSigPassword] = useState('')
+  const [closeSigMeaning, setCloseSigMeaning] = useState('Verified work order completion and closure')
   const [showAssignModal, setShowAssignModal] = useState(false)
   const [assigneeId, setAssigneeId] = useState('')
   const [contractorId, setContractorId] = useState('')
@@ -116,17 +120,27 @@ export default function JobDetail() {
     return run(() => api.post(`/api/jobs/${job.id}/action/${action}`, extraBody), messages[action])
   }
 
-  const handleSignLoto = async () => {
+  const submitSignLoto = async (sigPayload = {}) => {
     setSigningLoto(true)
     try {
-      await api.post(`/api/jobs/${job.id}/loto/sign`)
+      await api.post(`/api/jobs/${job.id}/loto/sign`, sigPayload)
       toast('Permit to Work / LOTO safety verification signed off.', 'ok')
+      setShowLotoSignModal(false)
       reload()
     } catch (e) {
       toast(e.message, 'bad')
+      throw e
     } finally {
       setSigningLoto(false)
     }
+  }
+
+  const handleSignLoto = () => {
+    if (user?.require_part11_esig !== false) {
+      setShowLotoSignModal(true)
+      return
+    }
+    submitSignLoto({})
   }
 
   const handleToggleChecklist = async (stepId) => {
@@ -350,6 +364,23 @@ export default function JobDetail() {
               <div style={{ marginTop: '1rem', padding: '10px', backgroundColor: 'var(--paper)', borderRadius: '6px' }}>
                 <strong>Fault Description:</strong>
                 <p style={{ margin: '4px 0 0' }}>{job.description}</p>
+              </div>
+            )}
+            {job.electronic_signatures?.length > 0 && (
+              <div style={{ marginTop: '1rem', padding: '10px', backgroundColor: '#f8fafc', border: '1px solid var(--line)', borderRadius: '6px' }}>
+                <strong style={{ fontSize: '12.5px' }}>21 CFR Part 11 Electronic Signatures</strong>
+                <div className="stack" style={{ gap: '6px', marginTop: '6px' }}>
+                  {job.electronic_signatures.map((es) => (
+                    <div key={es.id} className="small" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                      <span>
+                        <strong>{es.signer_name}</strong> ({es.signer_role}) — <em>{es.meaning}</em>
+                      </span>
+                      <span className="muted" style={{ fontFamily: 'monospace' }}>
+                        {fmtDateTime(es.signed_at)} • #{es.signature_hash.slice(0, 12)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </section>
@@ -789,14 +820,20 @@ export default function JobDetail() {
           <form
             onSubmit={async (e) => {
               e.preventDefault()
-              setShowCloseModal(false)
-              await act('close', {
+              const res = await act('close', {
                 breakdown_reason: work.breakdown_reason,
                 action_taken: work.action_taken,
                 failure_mode: work.failure_mode,
                 failure_cause: work.failure_cause,
                 failure_effect: work.failure_effect,
+                ...(user?.require_part11_esig !== false
+                  ? { signature_password: closeSigPassword, signature_meaning: closeSigMeaning }
+                  : {}),
               })
+              if (res) {
+                setCloseSigPassword('')
+                setShowCloseModal(false)
+              }
             }}
             className="stack"
           >
@@ -823,6 +860,32 @@ export default function JobDetail() {
               />
             </div>
 
+            {user?.require_part11_esig !== false && (
+              <div className="stack" style={{ gap: '8px', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '6px', padding: '10px 12px' }}>
+                <strong style={{ fontSize: '12.5px', color: '#1e3a8a' }}>21 CFR Part 11 Electronic Signature Required</strong>
+                <div>
+                  <label>Signature Meaning *</label>
+                  <input
+                    type="text"
+                    required
+                    value={closeSigMeaning}
+                    onChange={(e) => setCloseSigMeaning(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label>Account Password *</label>
+                  <input
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    placeholder="Re-enter your login password to close"
+                    value={closeSigPassword}
+                    onChange={(e) => setCloseSigPassword(e.target.value)}
+                  />
+                </div>
+              </div>
+            )}
+
             <p className="small muted">
               Closing this job records the downtime hours, deducts used spare parts from inventory stock, and books maintenance expenses to the cost centre.
             </p>
@@ -833,6 +896,18 @@ export default function JobDetail() {
             </div>
           </form>
         </Modal>
+      )}
+
+      {showLotoSignModal && (
+        <Part11SignModal
+          title={`Sign LOTO Safety Permit — ${job.wo_number}`}
+          subtitle="Verify that all hazardous energy sources are locked out, tagged out, and at zero energy."
+          defaultMeaning="Verified physical Lockout/Tagout zero-energy isolation"
+          submitLabel="Sign LOTO Safety Permit"
+          busy={signingLoto}
+          onConfirm={submitSignLoto}
+          onClose={() => setShowLotoSignModal(false)}
+        />
       )}
 
       {/* Assign Work Order Modal */}

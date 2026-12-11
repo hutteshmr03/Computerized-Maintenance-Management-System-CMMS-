@@ -23,12 +23,16 @@ def _create_isolated_asset(client, headers, name: str, criticality: str = "B"):
     return r.json()
 
 
-def _advance_job_to_in_progress(client, worker_headers, manager_headers, job_dict: dict):
+def _advance_job_to_in_progress(client, worker_headers, manager_headers, job_dict: dict, worker_password: str = "Manager@123"):
     jid = job_dict["id"]
     assert client.post(f"/api/jobs/{jid}/action/send", headers=worker_headers, json={}).status_code == 200
     assert client.post(f"/api/jobs/{jid}/action/approve", headers=manager_headers, json={}).status_code == 200
     if job_dict.get("loto_required"):
-        assert client.post(f"/api/jobs/{jid}/loto/sign", headers=worker_headers, json={}).status_code == 200
+        assert client.post(
+            f"/api/jobs/{jid}/loto/sign",
+            headers=worker_headers,
+            json={"signature_password": worker_password},
+        ).status_code == 200
     r_start = client.post(f"/api/jobs/{jid}/action/start", headers=worker_headers, json={})
     assert r_start.status_code == 200, r_start.text
     return r_start.json()
@@ -158,7 +162,7 @@ def test_tc_006_complete_maintenance_moves_to_verification(client, admin, manage
     ).json()
     jid = job["id"]
 
-    _advance_job_to_in_progress(client, tech, manager, job)
+    _advance_job_to_in_progress(client, tech, manager, job, worker_password="Tech@123")
     client.put(
         f"/api/jobs/{jid}/work",
         headers=tech,
@@ -181,7 +185,7 @@ def test_tc_007_issue_spare_parts_updates_inventory_quantity(client, admin, mana
         json={"type": "repair", "asset_id": asset["id"], "title": "Replace drive belt", "priority": "medium"},
     ).json()
     jid = job["id"]
-    _advance_job_to_in_progress(client, tech, manager, job)
+    _advance_job_to_in_progress(client, tech, manager, job, worker_password="Tech@123")
 
     r_part = client.post(f"/api/jobs/{jid}/parts", headers=tech, json={"part_id": part["id"], "qty": 1})
     assert r_part.status_code == 201, r_part.text
@@ -190,7 +194,11 @@ def test_tc_007_issue_spare_parts_updates_inventory_quantity(client, admin, mana
         headers=tech,
         json={"breakdown_reason": "Frayed V-belt", "action_taken": "Replaced V-belt B-52", "labour_hours": 1, "labour_rate": 100},
     )
-    r_close = client.post(f"/api/jobs/{jid}/action/close", headers=manager, json={})
+    r_close = client.post(
+        f"/api/jobs/{jid}/action/close",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "UAT Parts Issue Verified & Closed"},
+    )
     assert r_close.status_code == 200, r_close.text
 
     stock_after = next(p for p in client.get("/api/parts", headers=tech).json() if p["sku"] == "BLT-B52")["stock"]
@@ -230,7 +238,11 @@ def test_tc_008_stock_below_minimum_triggers_low_stock_alert(client, admin, stor
         headers=manager,
         json={"breakdown_reason": "Bearing noise", "action_taken": "Replaced bearings", "labour_hours": 2, "labour_rate": 100},
     )
-    r_close = client.post(f"/api/jobs/{jid}/action/close", headers=manager, json={})
+    r_close = client.post(
+        f"/api/jobs/{jid}/action/close",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "UAT Bearing Swap Verified & Closed"},
+    )
     assert r_close.status_code == 200, r_close.text
 
     updated_part = next(p for p in client.get("/api/parts", headers=store).json() if p["sku"] == "UAT-BRG-008")
@@ -391,7 +403,11 @@ def test_tc_014_close_work_order_preserves_closure_and_audit_history(client, adm
         headers=manager,
         json={"breakdown_reason": "Impeller jammed", "action_taken": "Replaced pump assembly", "labour_hours": 1.0, "labour_rate": 120},
     )
-    closed = client.post(f"/api/jobs/{jid}/action/close", headers=manager, json={})
+    closed = client.post(
+        f"/api/jobs/{jid}/action/close",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "TC-014 Final Work Order Sign-Off"},
+    )
     assert closed.status_code == 200, closed.text
     closed_data = closed.json()
     assert closed_data["status"] == "completed"
@@ -414,5 +430,6 @@ def test_uat_compliance_readiness_endpoint_and_rbac(client, admin, tech):
     assert "21 CFR Part 11 / EU GMP" in data["standards"]
     assert data["controls"]["multi_tenant_isolation"] is True
     assert data["controls"]["offline_sync_idempotency"] is True
+    assert data["controls"]["part11_electronic_signatures"] is True
     assert data["counts"]["organizations"] >= 1
     assert data["counts"]["sops_approved"] >= 1

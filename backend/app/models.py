@@ -175,10 +175,13 @@ class AssetDocument(Base):
 class SOPDocument(Base):
     """Controlled Standard Operating Procedures (SOP) with approval & revision workflow (SCR-054)."""
     __tablename__ = "sop_documents"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "sop_code", name="uq_sop_documents_org_code"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
-    sop_code: Mapped[str] = mapped_column(String(40), unique=True)
+    sop_code: Mapped[str] = mapped_column(String(40), index=True)
     title: Mapped[str] = mapped_column(String(180))
     category: Mapped[str] = mapped_column(String(60), default="Maintenance")
     asset_id: Mapped[int | None] = mapped_column(ForeignKey("assets.id"), nullable=True)
@@ -194,6 +197,29 @@ class SOPDocument(Base):
     review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SOPVersion(Base):
+    """Immutable revision snapshot history for controlled SOP documents."""
+    __tablename__ = "sop_versions"
+    __table_args__ = (
+        Index("ix_sop_versions_org_sop", "organization_id", "sop_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    sop_id: Mapped[int] = mapped_column(ForeignKey("sop_documents.id", ondelete="CASCADE"), index=True)
+    version: Mapped[str] = mapped_column(String(20))
+    title: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(60), default="Maintenance")
+    purpose: Mapped[str] = mapped_column(Text, default="")
+    safety_precautions: Mapped[str] = mapped_column(Text, default="")
+    procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
+    approved_by: Mapped[str] = mapped_column(String(100), default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    change_notes: Mapped[str] = mapped_column(String(240), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Vendor(Base):
@@ -279,8 +305,10 @@ class MaintenancePlan(Base):
     condition_metric: Mapped[str | None] = mapped_column(String(50), nullable=True)
     condition_operator: Mapped[str] = mapped_column(String(10), default=">=")  # >= | <=
     condition_threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    condition_cooldown_hours: Mapped[int] = mapped_column(Integer, default=24)
     event_trigger: Mapped[str] = mapped_column(String(60), default="")  # post_breakdown | after_shift | changeover | shutdown
     last_performed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_reading_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     next_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     last_escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -289,6 +317,7 @@ class MaintenancePlan(Base):
     estimated_hours: Mapped[float] = mapped_column(Float, default=2.0)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     loto_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
     checklist_template: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of task descriptions
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -316,10 +345,13 @@ class ConditionReading(Base):
 class IoTSensor(Base):
     """IoT & Gateway Sensor Master (SCR-045)."""
     __tablename__ = "iot_sensors"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "sensor_code", name="uq_iot_sensors_org_code"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
-    sensor_code: Mapped[str] = mapped_column(String(40), unique=True)
+    sensor_code: Mapped[str] = mapped_column(String(40), index=True)
     name: Mapped[str] = mapped_column(String(120))
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"))
     asset: Mapped[Asset] = relationship()
@@ -354,6 +386,8 @@ class SensorAlert(Base):
     unit: Mapped[str] = mapped_column(String(20), default="")
     message: Mapped[str] = mapped_column(String(250), default="")
     status: Mapped[str] = mapped_column(String(20), default="active")  # active | acknowledged | resolved
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=1)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=utcnow)
     acknowledged_by: Mapped[str] = mapped_column(String(100), default="")
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     resolved_by: Mapped[str] = mapped_column(String(100), default="")
@@ -760,6 +794,7 @@ class SecuritySettings(Base):
     session_timeout_minutes = Column(Integer, default=30)
     max_login_attempts = Column(Integer, default=5)
     lockout_minutes = Column(Integer, default=30)
+    require_part11_esig = Column(Boolean, default=True)
     updated_by = Column(String(120), nullable=True)
     updated_at = Column(DateTime, default=utcnow)
 
@@ -819,3 +854,37 @@ class PasswordHistory(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     password_hash: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class WorkOrderSequence(Base):
+    """Atomic per-organization, per-year work order numbering sequence."""
+    __tablename__ = "work_order_sequences"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "year", name="uq_wo_seq_org_year"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    year: Mapped[int] = mapped_column(Integer)
+    last_number: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ElectronicSignature(Base):
+    """21 CFR Part 11 compliant non-repudiable electronic signature log."""
+    __tablename__ = "electronic_signatures"
+    __table_args__ = (
+        Index("ix_esig_org_entity", "organization_id", "entity_type", "entity_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    entity_type: Mapped[str] = mapped_column(String(40))  # job | sop_document
+    entity_id: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(40))  # loto_sign | job_close | sop_approve
+    meaning: Mapped[str] = mapped_column(String(160))
+    signer_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    signer_name: Mapped[str] = mapped_column(String(120))
+    signer_email: Mapped[str] = mapped_column(String(120))
+    signer_role: Mapped[str] = mapped_column(String(50))
+    auth_method: Mapped[str] = mapped_column(String(30), default="password")
+    signature_hash: Mapped[str] = mapped_column(String(64))
+    notes: Mapped[str] = mapped_column(String(240), default="")
+    signed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)

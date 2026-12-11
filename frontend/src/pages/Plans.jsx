@@ -798,11 +798,13 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
   const [conditionMetric, setConditionMetric] = useState(plan?.condition_metric || 'vibration')
   const [conditionOperator, setConditionOperator] = useState(plan?.condition_operator || '>=')
   const [conditionThreshold, setConditionThreshold] = useState(plan?.condition_threshold ?? 4.5)
+  const [conditionCooldownHours, setConditionCooldownHours] = useState(plan?.condition_cooldown_hours ?? 24)
   const [eventTrigger, setEventTrigger] = useState(plan?.event_trigger || 'post_breakdown')
   const [priority, setPriority] = useState(plan?.priority || 'medium')
   const [estimatedHours, setEstimatedHours] = useState(plan?.estimated_hours || 2.0)
   const [assignedTo, setAssignedTo] = useState(plan?.assigned_to ? String(plan.assigned_to) : '')
   const [lotoRequired, setLotoRequired] = useState(Boolean(plan?.loto_required))
+  const [requiresApproval, setRequiresApproval] = useState(Boolean(plan?.requires_approval))
   const [active, setActive] = useState(plan ? Boolean(plan.active) : true)
   const [checklistText, setChecklistText] = useState(
     (plan?.checklist_template && plan.checklist_template.length > 0
@@ -843,11 +845,13 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
         condition_metric: triggerType === 'condition' ? conditionMetric : null,
         condition_operator: triggerType === 'condition' ? conditionOperator : '>=',
         condition_threshold: triggerType === 'condition' ? parseFloat(conditionThreshold) : null,
+        condition_cooldown_hours: triggerType === 'condition' ? Math.max(0, parseInt(conditionCooldownHours, 10) || 0) : 24,
         event_trigger: triggerType === 'event' ? eventTrigger : '',
         priority,
         estimated_hours: parseFloat(estimatedHours),
         assigned_to: assignedTo ? parseInt(assignedTo, 10) : null,
         loto_required: lotoRequired,
+        requires_approval: requiresApproval,
         checklist_template,
       }
 
@@ -1001,6 +1005,16 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
                 onChange={(e) => setConditionThreshold(e.target.value)}
               />
             </div>
+            <div style={{ width: '130px' }}>
+              <label>Cooldown (Hours)</label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={conditionCooldownHours}
+                onChange={(e) => setConditionCooldownHours(e.target.value)}
+              />
+            </div>
           </div>
         )}
 
@@ -1035,6 +1049,10 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
             <input type="checkbox" checked={lotoRequired} onChange={(e) => setLotoRequired(e.target.checked)} style={{ width: 'auto' }} />
             <strong>Require LOTO Safety Permit</strong>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
+            <input type="checkbox" checked={requiresApproval} onChange={(e) => setRequiresApproval(e.target.checked)} style={{ width: 'auto' }} />
+            <strong>Require Manager Approval Before Execution</strong>
           </label>
           {isEdit && (
             <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>

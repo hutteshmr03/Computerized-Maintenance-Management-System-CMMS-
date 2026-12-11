@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, resolveUrl } from '../api'
 import { useAuth } from '../auth.jsx'
+import Part11SignModal from '../Part11SignModal.jsx'
 import {
   Empty,
   ErrorNote,
@@ -52,23 +53,45 @@ export default function Documents() {
   const [showUploadModal, setShowUploadModal] = useState(false)
   const [showSopModal, setShowSopModal] = useState(false)
   const [viewSop, setViewSop] = useState(null)
+  const [sopVersions, setSopVersions] = useState([])
+  const [approveSopTarget, setApproveSopTarget] = useState(null)
+  const [approvingSop, setApprovingSop] = useState(false)
+
+  useEffect(() => {
+    if (!viewSop?.id) {
+      setSopVersions([])
+      return
+    }
+    api.get(`/api/sops/${viewSop.id}/versions`).then(setSopVersions).catch(() => setSopVersions([]))
+  }, [viewSop?.id])
 
   const reloadAll = () => {
     reload()
     reloadSops()
   }
 
-  const handleSopAction = async (sopId, action) => {
+  const executeSopAction = async (sopId, action, payload = {}) => {
     try {
-      const res = await api.post(`/api/sops/${sopId}/action/${action}`, {})
+      const res = await api.post(`/api/sops/${sopId}/action/${action}`, payload)
       toast(`SOP ${res.sop_code} is now ${res.status} (v${res.version}).`, 'ok')
       reloadAll()
+      setApproveSopTarget(null)
       if (viewSop && viewSop.id === sopId) {
         setViewSop(null)
       }
     } catch (e) {
       toast(e.message || 'Failed to update SOP', 'bad')
+      throw e
     }
+  }
+
+  const handleSopAction = (sopId, action) => {
+    if (action === 'approve' && user?.require_part11_esig !== false) {
+      const target = (sops || []).find((s) => s.id === sopId) || viewSop
+      setApproveSopTarget(target || { id: sopId, sop_code: `SOP #${sopId}` })
+      return
+    }
+    executeSopAction(sopId, action, {})
   }
 
   const sum = docsData?.summary || {}
@@ -374,6 +397,22 @@ export default function Documents() {
                 ))}
               </ol>
             </div>
+            {sopVersions.length > 0 && (
+              <div style={{ background: '#f8fafc', border: '1px solid var(--bd)', borderRadius: '6px', padding: '10px 12px' }}>
+                <div style={{ fontWeight: 700, fontSize: '12px', marginBottom: '6px' }}>Immutable Revision History</div>
+                <div className="stack" style={{ gap: '4px', fontSize: '12px' }}>
+                  {sopVersions.map((ver) => (
+                    <div key={ver.id} className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                      <span>
+                        <strong>v{ver.version}</strong> ({ver.status}) {ver.approved_by ? `• Approved by ${ver.approved_by}` : ''}
+                        {ver.change_notes ? ` — ${ver.change_notes}` : ''}
+                      </span>
+                      <span className="muted">{ver.created_at ? fmtDateTime(ver.created_at) : ''}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
               {canApproveSop && viewSop.status === 'draft' && (
                 <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
@@ -384,6 +423,24 @@ export default function Documents() {
             </div>
           </div>
         </Modal>
+      )}
+      {approveSopTarget && (
+        <Part11SignModal
+          title={`Approve Controlled SOP — ${approveSopTarget.sop_code}`}
+          subtitle={`Sign to approve ${approveSopTarget.sop_code} (v${approveSopTarget.version || '1.0'}) for plant use.`}
+          defaultMeaning={`Approved controlled SOP ${approveSopTarget.sop_code}`}
+          submitLabel="Approve & Sign SOP"
+          busy={approvingSop}
+          onConfirm={async (sigPayload) => {
+            setApprovingSop(true)
+            try {
+              await executeSopAction(approveSopTarget.id, 'approve', sigPayload)
+            } finally {
+              setApprovingSop(false)
+            }
+          }}
+          onClose={() => setApproveSopTarget(null)}
+        />
       )}
     </div>
   )

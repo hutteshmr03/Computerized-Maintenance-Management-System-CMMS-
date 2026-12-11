@@ -43,6 +43,7 @@ GLOBAL_ALLOWLIST_ROUTES = {
     ("GET", "/api/security-settings"),
     ("GET", "/api/security-settings/impact"),
     ("PUT", "/api/security-settings"),
+    ("GET", "/api/plans/scheduler-status"),
     ("POST", "/api/organizations"),
     ("GET", "/uploads/{filename}"),  # signature-protected
 }
@@ -126,8 +127,10 @@ TENANT_SCOPED_ROUTES = {
     ("GET", "/api/documents"),
     ("POST", "/api/documents"),
     ("GET", "/api/sops"),
+    ("GET", "/api/sops/{sop_id}/versions"),
     ("POST", "/api/sops"),
     ("POST", "/api/sops/{sop_id}/action/{action}"),
+    ("GET", "/api/signatures"),
     ("GET", "/api/vendors"),
     ("POST", "/api/vendors"),
     ("PUT", "/api/vendors/{vendor_id}"),
@@ -524,6 +527,7 @@ def test_route_sweep_get_and_detail_isolation(client, two_tenant_fixture):
         "user_id": org_a["user_id"],
         "id": org_a["cal_id"],
         "req_id": org_a["req_id"],
+        "sop_id": org_a["sop_id"],
     }
 
     for method, path in sorted(TENANT_SCOPED_ROUTES):

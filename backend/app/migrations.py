@@ -76,6 +76,7 @@ def run_schema_self_heal():
 
         add_missing_columns("security_settings", [
             ("lockout_minutes", "INTEGER DEFAULT 30"),
+            ("require_part11_esig", "BOOLEAN DEFAULT 1" if dialect != "postgresql" else "BOOLEAN DEFAULT TRUE"),
         ])
 
         if "users" in existing_tables:
@@ -100,6 +101,14 @@ def run_schema_self_heal():
                 conn.exec_driver_sql("UPDATE security_settings SET lockout_minutes = 30 WHERE lockout_minutes IS NULL")
             except Exception as ex:
                 _logger.warning("Failed backfilling security_settings.lockout_minutes: %s", ex)
+            try:
+                conn.exec_driver_sql(
+                    "UPDATE security_settings SET require_part11_esig = TRUE WHERE require_part11_esig IS NULL"
+                    if dialect == "postgresql"
+                    else "UPDATE security_settings SET require_part11_esig = 1 WHERE require_part11_esig IS NULL"
+                )
+            except Exception as ex:
+                _logger.warning("Failed backfilling security_settings.require_part11_esig: %s", ex)
 
         add_missing_columns("assets", [
             ("organization_id", "INTEGER"),
@@ -126,9 +135,12 @@ def run_schema_self_heal():
         add_missing_columns("maintenance_plans", [
             ("frequency_preset", "VARCHAR(20) DEFAULT 'monthly'"),
             ("condition_operator", "VARCHAR(10) DEFAULT '>='"),
+            ("condition_cooldown_hours", "INTEGER DEFAULT 24"),
             ("event_trigger", "VARCHAR(60) DEFAULT ''"),
+            ("last_triggered_at", ts_type),
             ("last_escalated_at", ts_type),
             ("escalation_count", "INTEGER DEFAULT 0"),
+            ("requires_approval", bool_false_def),
         ])
 
         add_missing_columns("spare_parts", [
@@ -149,6 +161,17 @@ def run_schema_self_heal():
             ("auto_renew", bool_false_def),
             ("last_alert_sent_at", ts_type),
         ])
+
+        add_missing_columns("sensor_alerts", [
+            ("occurrence_count", "INTEGER DEFAULT 1"),
+            ("last_seen_at", ts_type),
+        ])
+        if "sensor_alerts" in existing_tables:
+            try:
+                conn.exec_driver_sql("UPDATE sensor_alerts SET occurrence_count = 1 WHERE occurrence_count IS NULL")
+                conn.exec_driver_sql("UPDATE sensor_alerts SET last_seen_at = created_at WHERE last_seen_at IS NULL")
+            except Exception as ex:
+                _logger.warning("Failed backfilling sensor_alerts occurrence/last_seen_at: %s", ex)
 
         for tbl_with_org_site in (
             "asset_documents",

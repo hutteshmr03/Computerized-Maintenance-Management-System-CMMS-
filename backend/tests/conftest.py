@@ -8,6 +8,7 @@ os.environ["CMMS_UPLOADS"] = f"{_tmp}/uploads"
 os.environ.setdefault("CMMS_SECRET", "test-suite-strong-hmac-secret-minimum-32-chars")
 os.environ.setdefault("CMMS_RATE_LIMIT_DISABLED", "1")
 os.environ.setdefault("CMMS_PBKDF2_ITERATIONS", "1000")
+os.environ.setdefault("CMMS_PM_SCHEDULER_DISABLED", "1")
 
 import pytest
 from fastapi.testclient import TestClient

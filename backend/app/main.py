@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, update, delete
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -67,6 +67,7 @@ from .security import (
     signed_file_url,
     tenant_scope,
     validate_new_password_strength,
+    verify_and_record_esig,
     verify_file_signature,
     verify_password,
     verify_sso_identity,
@@ -139,6 +140,74 @@ async def keep_alive_task():
         await asyncio.sleep(180)  # Ping every 3 minutes
 
 
+_PM_SCHEDULER_STATE: dict = {
+    "last_run_at": None,
+    "last_checked_plans": 0,
+    "last_generated_wos": 0,
+    "last_escalated_pms": 0,
+}
+
+
+def run_scheduled_pm_sweep(db: Session) -> dict:
+    """Evaluate due PM plans & escalate overdue PMs across every active organization."""
+    orgs = db.scalars(select(m.Organization).where(m.Organization.is_active == True).order_by(m.Organization.id.asc())).all()  # noqa: E712
+    fallback_actor = db.scalar(
+        select(m.User).where(m.User.role.in_(("super_admin", "admin")), m.User.status != "inactive").order_by(m.User.id.asc())
+    )
+    total_checked = 0
+    total_generated = 0
+    total_escalated = 0
+    for org in orgs:
+        org_actor = db.scalar(
+            select(m.User)
+            .where(
+                m.User.organization_id == org.id,
+                m.User.role.in_(("maintenance_manager", "admin", "super_admin", "maintenance_engineer")),
+                m.User.status != "inactive",
+            )
+            .order_by(m.User.id.asc())
+        ) or fallback_actor
+        if not org_actor:
+            continue
+        res = evaluate_pm_plans_logic(db, org_actor, organization_id=org.id, include_escalation=True)
+        total_checked += int(res.get("checked_plans", 0))
+        total_generated += len(res.get("generated_wos", []))
+        total_escalated += len(res.get("escalated_pms", []))
+        db.commit()
+
+    _PM_SCHEDULER_STATE["last_run_at"] = utcnow().isoformat()
+    _PM_SCHEDULER_STATE["last_checked_plans"] = total_checked
+    _PM_SCHEDULER_STATE["last_generated_wos"] = total_generated
+    _PM_SCHEDULER_STATE["last_escalated_pms"] = total_escalated
+    return dict(_PM_SCHEDULER_STATE)
+
+
+def _pm_scheduler_interval_seconds() -> int:
+    try:
+        return max(60, int((os.getenv("CMMS_PM_SCHEDULER_INTERVAL_SEC", "3600") or "3600").strip()))
+    except ValueError:
+        return 3600
+
+
+async def pm_scheduler_task():
+    """Automatic periodic PM trigger evaluation & missed-PM escalation sweep."""
+    await asyncio.sleep(60)
+    interval = _pm_scheduler_interval_seconds()
+    while True:
+        try:
+            with SessionLocal() as db:
+                summary = run_scheduled_pm_sweep(db)
+                logger.info(
+                    "Automatic PM sweep completed: checked=%s generated=%s escalated=%s",
+                    summary["last_checked_plans"],
+                    summary["last_generated_wos"],
+                    summary["last_escalated_pms"],
+                )
+        except Exception as exc:
+            logger.warning("Automatic PM sweep failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(_app):
     # 1. Run migrations before any queries or superadmin initialization
@@ -203,10 +272,14 @@ async def lifespan(_app):
             db.commit()
 
     ping_task = asyncio.create_task(keep_alive_task())
+    scheduler_disabled = (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() == "1"
+    pm_task = None if scheduler_disabled else asyncio.create_task(pm_scheduler_task())
     try:
         yield
     finally:
         ping_task.cancel()
+        if pm_task:
+            pm_task.cancel()
 
 
 app = FastAPI(
@@ -622,6 +695,8 @@ def get_uat_readiness(db: Session = Depends(get_db), user: m.User = Depends(curr
             "immutable_audit_trail": True,
             "offline_sync_idempotency": True,
             "account_lockout_policy": True,
+            "part11_electronic_signatures": bool(get_security_settings_cached(db).get("require_part11_esig", True)),
+            "automatic_pm_scheduler": (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() != "1",
         },
     }
 
@@ -967,6 +1042,30 @@ def open_job_for(db: Session, asset_id: int, exclude_id: int | None = None):
     return db.scalar(q)
 
 
+def next_wo_number(db: Session, organization_id: int | None = None) -> str:
+    """Atomically allocate the next unique WO-YYYY-XXXX (per-org isolated for multi-org)."""
+    org_id = int(organization_id or 1)
+    yr = date.today().year
+    seq = db.scalar(
+        select(m.WorkOrderSequence).where(
+            m.WorkOrderSequence.organization_id == org_id,
+            m.WorkOrderSequence.year == yr,
+        )
+    )
+    if not seq:
+        existing_max = (db.scalar(select(func.max(m.Job.id))) or 0) if org_id == 1 else 0
+        seq = m.WorkOrderSequence(organization_id=org_id, year=yr, last_number=int(existing_max))
+        db.add(seq)
+        db.flush()
+    prefix = f"WO-{yr}-" if org_id == 1 else f"WO-O{org_id}-{yr}-"
+    while True:
+        seq.last_number = int(seq.last_number or 0) + 1
+        candidate = f"{prefix}{seq.last_number:04d}"
+        if not db.scalar(select(m.Job.id).where(m.Job.wo_number == candidate)):
+            db.flush()
+            return candidate
+
+
 def compute_job_downtime_minutes(job: m.Job) -> float:
     """Compute precise equipment downtime in minutes from breakdown_start_at -> breakdown_end_at or fallback start_time -> end_time."""
     if getattr(job, "breakdown_start_at", None) and getattr(job, "breakdown_end_at", None):
@@ -1073,6 +1172,7 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
         "password_expiry_warning": pw_state["password_expiry_warning"],
         "password_expired": bool(pw_state["expired"]),
         "reset_reason": "expired" if pw_state["expired"] else ("temp_password" if must_reset else None),
+        "require_part11_esig": bool(settings.get("require_part11_esig", True)),
         "permissions": perms,
         "menu": menu,
     }
@@ -1319,6 +1419,24 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
                 .options(joinedload(m.WorkOrderAssignment.user))
                 .where(m.WorkOrderAssignment.job_id == job.id)
                 .order_by(m.WorkOrderAssignment.id.asc())
+            ).all()
+        ],
+        "electronic_signatures": [
+            {
+                "id": es.id,
+                "action": es.action,
+                "meaning": es.meaning,
+                "signer_name": es.signer_name,
+                "signer_email": es.signer_email,
+                "signer_role": es.signer_role,
+                "signature_hash": es.signature_hash,
+                "notes": es.notes,
+                "signed_at": es.signed_at.isoformat() if es.signed_at else None,
+            }
+            for es in db.scalars(
+                select(m.ElectronicSignature)
+                .where(m.ElectronicSignature.entity_type == "job", m.ElectronicSignature.entity_id == job.id)
+                .order_by(m.ElectronicSignature.signed_at.desc(), m.ElectronicSignature.id.desc())
             ).all()
         ],
         "actions": job_actions(job, user),
@@ -2184,6 +2302,8 @@ def plan_dict(db: Session, p: m.MaintenancePlan) -> dict:
         "condition_metric": p.condition_metric,
         "condition_operator": getattr(p, "condition_operator", ">=") or ">=",
         "condition_threshold": p.condition_threshold,
+        "condition_cooldown_hours": int(getattr(p, "condition_cooldown_hours", 24) if getattr(p, "condition_cooldown_hours", None) is not None else 24),
+        "last_triggered_at": p.last_triggered_at.isoformat() if getattr(p, "last_triggered_at", None) else None,
         "event_trigger": getattr(p, "event_trigger", "") or "",
         "last_performed_at": p.last_performed_at.isoformat() if p.last_performed_at else None,
         "last_reading_value": p.last_reading_value,
@@ -2199,6 +2319,7 @@ def plan_dict(db: Session, p: m.MaintenancePlan) -> dict:
         "assigned_to": p.assigned_to,
         "assigned_to_name": user_name(db, p.assigned_to),
         "loto_required": p.loto_required,
+        "requires_approval": bool(getattr(p, "requires_approval", False)),
         "checklist_template": json.loads(p.checklist_template or "[]"),
         "active": p.active,
         "open_wo_id": open_wo.id if open_wo else None,
@@ -2215,14 +2336,15 @@ def _generate_wo_from_plan(
     extra_note: str = "",
 ) -> m.Job:
     """Create a scheduled PM Work Order from a plan template, copying checklists, BOM parts, and LOTO steps."""
-    n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
-    wo_number = f"WO-{date.today().year}-{n:04d}"
+    org_id = plan.organization_id
+    wo_number = next_wo_number(db, org_id)
     desc = plan.description or ""
     if extra_note:
         desc = f"{desc}\n\n[Trigger Engine ({trigger_source})]: {extra_note}".strip()
 
-    org_id = plan.organization_id
     site_id = plan.site_id or (plan.asset.site_id if plan.asset else None)
+    needs_approval = bool(getattr(plan, "requires_approval", False))
+    wo_status = "sent_for_approval" if needs_approval else "approved"
     wo = m.Job(
         organization_id=org_id,
         site_id=site_id,
@@ -2234,7 +2356,7 @@ def _generate_wo_from_plan(
         title=f"[{plan.code}] {plan.title}",
         description=desc,
         priority=plan.priority,
-        status="approved",  # Scheduled PMs auto-enter approved state ready to execute
+        status=wo_status,
         estimated_hours=plan.estimated_hours,
         due_date=plan.next_due_date or date.today(),
         created_by=user.id,
@@ -2257,15 +2379,21 @@ def _generate_wo_from_plan(
         db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=1, hazard_description="Main 415V electrical switch locked & tagged out", loto_type="electrical"))
         db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=2, hazard_description="Residual hydraulic/pneumatic pressure drained to zero", loto_type="hydraulic"))
 
-    plan.last_performed_at = utcnow()
+    now_ts = utcnow()
+    plan.last_performed_at = now_ts
+    plan.last_triggered_at = now_ts
     if plan.asset:
         plan.last_reading_value = float(plan.asset.running_hours or 0.0)
     if plan.trigger_type == "calendar" and plan.interval_days:
         plan.next_due_date = date.today() + timedelta(days=plan.interval_days)
 
     audit(db, user, "auto_generate_wo", "job", wo.id, f"Generated {wo.wo_number} from {plan.code} ({trigger_source})", organization_id=org_id)
-    recipient_ids = [plan.assigned_to] if plan.assigned_to else users_with_role(db, "maintenance_manager", "maintenance_engineer", organization_id=org_id)
-    notify(db, recipient_ids, f"PM Work Order {wo.wo_number} generated from {plan.code}: {plan.title}", f"/jobs/{wo.id}", organization_id=org_id)
+    if getattr(plan, "requires_approval", False):
+        recipient_ids = users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=org_id)
+        notify(db, recipient_ids, f"PM Work Order {wo.wo_number} awaiting approval ({plan.code}): {plan.title}", f"/jobs/{wo.id}", organization_id=org_id)
+    else:
+        recipient_ids = [plan.assigned_to] if plan.assigned_to else users_with_role(db, "maintenance_manager", "maintenance_engineer", organization_id=org_id)
+        notify(db, recipient_ids, f"PM Work Order {wo.wo_number} generated from {plan.code}: {plan.title}", f"/jobs/{wo.id}", organization_id=org_id)
     return wo
 
 
@@ -2281,6 +2409,7 @@ def evaluate_pm_plans_logic(
     event_name: str | None = None,
     asset_id: int | None = None,
     include_escalation: bool = True,
+    organization_id: int | None = None,
 ) -> dict:
     """Evaluate all 4 PM triggers (calendar, running_hours, condition, event) and escalate missed PMs (URS-021)."""
     stmt = tenant_scope(
@@ -2290,6 +2419,8 @@ def evaluate_pm_plans_logic(
         m.MaintenancePlan,
         user,
     ).order_by(m.MaintenancePlan.id)
+    if organization_id is not None:
+        stmt = stmt.where(m.MaintenancePlan.organization_id == organization_id)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
@@ -2349,7 +2480,10 @@ def evaluate_pm_plans_logic(
                 .order_by(m.ConditionReading.id.desc())
             )
             op = getattr(plan, "condition_operator", ">=") or ">="
-            if latest_reading and _condition_breached(float(latest_reading.value), op, float(plan.condition_threshold)) and not existing_open:
+            cooldown_h = int(getattr(plan, "condition_cooldown_hours", 24) if getattr(plan, "condition_cooldown_hours", None) is not None else 24)
+            last_trig = getattr(plan, "last_triggered_at", None)
+            in_cooldown = bool(cooldown_h > 0 and last_trig and (now - last_trig).total_seconds() < cooldown_h * 3600)
+            if latest_reading and _condition_breached(float(latest_reading.value), op, float(plan.condition_threshold)) and not existing_open and not in_cooldown:
                 wo = _generate_wo_from_plan(
                     db,
                     plan,
@@ -2380,6 +2514,8 @@ def evaluate_pm_plans_logic(
             m.Job,
             user,
         )
+        if organization_id is not None:
+            overdue_stmt = overdue_stmt.where(m.Job.organization_id == organization_id)
         if asset_id:
             overdue_stmt = overdue_stmt.where(m.Job.asset_id == asset_id)
         for ojob in db.scalars(overdue_stmt).all():
@@ -2549,6 +2685,17 @@ class EvaluateTriggersIn(BaseModel):
     include_escalation: bool = True
 
 
+@app.get("/api/plans/scheduler-status")
+def get_pm_scheduler_status(user: m.User = Depends(current_user)):
+    """Return status of the automatic background PM trigger & escalation scheduler."""
+    return {
+        "enabled": (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() != "1",
+        "interval_seconds": _pm_scheduler_interval_seconds(),
+        "last_run_at": _PM_SCHEDULER_STATE.get("last_run_at"),
+        "last_checked_plans": int(_PM_SCHEDULER_STATE.get("last_checked_plans", 0) or 0),
+    }
+
+
 @app.post("/api/plans/evaluate-triggers")
 def evaluate_all_pm_triggers(
     body: EvaluateTriggersIn = EvaluateTriggersIn(),
@@ -2579,12 +2726,14 @@ class PlanIn(BaseModel):
     condition_metric: str | None = None
     condition_operator: str = ">="
     condition_threshold: float | None = None
+    condition_cooldown_hours: int = 24
     event_trigger: str = ""
     next_due_date: date | None = None
     priority: str = "medium"
     estimated_hours: float = 2.0
     assigned_to: int | None = None
     loto_required: bool = False
+    requires_approval: bool = False
     checklist_template: list[str] = []
 
 
@@ -2599,12 +2748,14 @@ class PlanUpdateIn(BaseModel):
     condition_metric: str | None = None
     condition_operator: str | None = None
     condition_threshold: float | None = None
+    condition_cooldown_hours: int | None = None
     event_trigger: str | None = None
     next_due_date: date | None = None
     priority: str | None = None
     estimated_hours: float | None = None
     assigned_to: int | None = None
     loto_required: bool | None = None
+    requires_approval: bool | None = None
     checklist_template: list[str] | None = None
     active: bool | None = None
 
@@ -2656,6 +2807,7 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
         condition_metric=body.condition_metric if trig == "condition" else None,
         condition_operator=(body.condition_operator or ">=").strip(),
         condition_threshold=body.condition_threshold if trig == "condition" else None,
+        condition_cooldown_hours=max(0, int(body.condition_cooldown_hours or 0)),
         event_trigger=body.event_trigger.strip() if trig == "event" else "",
         last_reading_value=float(asset.running_hours or 0.0),
         next_due_date=next_due,
@@ -2663,6 +2815,7 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
         estimated_hours=body.estimated_hours,
         assigned_to=body.assigned_to,
         loto_required=body.loto_required,
+        requires_approval=bool(body.requires_approval),
         checklist_template=json.dumps([c.strip() for c in body.checklist_template if c.strip()]),
     )
     db.add(plan)
@@ -2711,6 +2864,8 @@ def update_plan(
         plan.condition_operator = body.condition_operator.strip()
     if body.condition_threshold is not None:
         plan.condition_threshold = body.condition_threshold
+    if body.condition_cooldown_hours is not None:
+        plan.condition_cooldown_hours = max(0, int(body.condition_cooldown_hours))
     if body.event_trigger is not None:
         plan.event_trigger = body.event_trigger.strip()
     if body.next_due_date is not None:
@@ -2723,6 +2878,8 @@ def update_plan(
         plan.assigned_to = body.assigned_to or None
     if body.loto_required is not None:
         plan.loto_required = body.loto_required
+    if body.requires_approval is not None:
+        plan.requires_approval = bool(body.requires_approval)
     if body.checklist_template is not None:
         plan.checklist_template = json.dumps([c.strip() for c in body.checklist_template if c.strip()])
     if body.active is not None:
@@ -3041,8 +3198,7 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
     if existing:
         raise HTTPException(409, f"Asset already has an open work order (#{existing.id}: {existing.title}).")
 
-    n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
-    wo_number = f"WO-{date.today().year}-{n:04d}"
+    wo_number = next_wo_number(db, org_id)
 
     # Auto-flag LOTO requirement for critical assets or high-voltage/press machines
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower()
@@ -3144,12 +3300,22 @@ def patch_job(
 @app.post("/api/jobs/{job_id}/loto/sign")
 def sign_loto_permit(
     job_id: int,
-    body: dict,
+    body: dict | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("job.work")),
 ):
-    """Mandatory safety permit sign-off. Technicians verify each physical lockout."""
+    """Mandatory safety permit sign-off. Technicians verify each physical lockout with 21 CFR Part 11 e-signature."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    esig = verify_and_record_esig(
+        db,
+        user,
+        "job",
+        job.id,
+        "loto_sign",
+        body,
+        "Verified physical Lockout/Tagout zero-energy isolation",
+        organization_id=job.organization_id,
+    )
 
     for step in job.loto_steps:
         step.verified = True
@@ -3160,9 +3326,19 @@ def sign_loto_permit(
     job.loto_signed_by = user.name
     job.loto_signed_at = utcnow()
 
-    audit(db, user, "loto_signoff", "job", job.id, f"LOTO permit signed off by {user.name}")
+    audit(db, user, "loto_signoff", "job", job.id, f"LOTO permit signed off by {user.name}", organization_id=job.organization_id)
     db.commit()
-    return {"message": "Safety Permit to Work / LOTO signed off successfully.", "loto_signed": True}
+    return {
+        "message": "Safety Permit to Work / LOTO signed off successfully.",
+        "loto_signed": True,
+        "electronic_signature": {
+            "id": esig.id,
+            "signer_name": esig.signer_name,
+            "meaning": esig.meaning,
+            "signature_hash": esig.signature_hash,
+            "signed_at": esig.signed_at.isoformat() if esig.signed_at else None,
+        } if esig else None,
+    }
 
 
 # ---------------------------------------------------------------- DIGITAL CHECKLIST STEP TOGGLE
@@ -3288,6 +3464,17 @@ def perform_job_action(
         if job.type == "repair" and not (job.breakdown_reason or body.get("breakdown_reason")):
             raise HTTPException(422, "Please record why it broke before closing.")
 
+        verify_and_record_esig(
+            db,
+            user,
+            "job",
+            job.id,
+            "job_close",
+            body,
+            "Verified work order completion and closure",
+            organization_id=job.organization_id,
+        )
+
         job.status = "completed"  # keep "completed" for backward compatibility with existing tests
         job.end_time = now
         if job.type == "repair" or job.din_type == "repair":
@@ -3328,24 +3515,61 @@ def perform_job_action(
                 )
             )
             if stock_row:
+                issue_now = utcnow()
                 if getattr(jp, "status", "reserved") == "reserved":
-                    stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
-                stock_row.on_hand = max(0, stock_row.on_hand - jp.qty)
-                stock_row.updated_at = now
-                jp.status = "issued"
-                sync_part_total_stock(db, part)
-                record_inventory_tx(
-                    db,
-                    "issue",
-                    part.id,
-                    stock_row.warehouse_id,
-                    jp.qty,
-                    user.name,
-                    job_id=job.id,
-                    reference=job.wo_number or f"WO-{job.id}",
-                    notes="Issued upon Work Order closure",
-                    organization_id=job.organization_id,
-                )
+                    jp_issue_res = db.execute(
+                        update(m.JobPart)
+                        .where(
+                            m.JobPart.id == jp.id,
+                            func.coalesce(m.JobPart.status, "reserved") == "reserved",
+                        )
+                        .values(status="issued")
+                    )
+                    was_reserved = (jp_issue_res.rowcount or 0) > 0
+                else:
+                    jp_issue_res = db.execute(
+                        update(m.JobPart)
+                        .where(
+                            m.JobPart.id == jp.id,
+                            func.coalesce(m.JobPart.status, "reserved") != "issued",
+                        )
+                        .values(status="issued")
+                    )
+                    was_reserved = False
+                if (jp_issue_res.rowcount or 0) > 0:
+                    qty_i = int(jp.qty or 0)
+                    db.execute(
+                        update(m.InventoryStock)
+                        .where(m.InventoryStock.id == stock_row.id)
+                        .values(
+                            reserved_qty=case(
+                                (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
+                                else_=0,
+                            )
+                            if was_reserved
+                            else m.InventoryStock.reserved_qty,
+                            on_hand=case(
+                                (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
+                                else_=0,
+                            ),
+                            updated_at=issue_now,
+                        )
+                    )
+                    db.refresh(stock_row)
+                    db.refresh(jp)
+                    sync_part_total_stock(db, part)
+                    record_inventory_tx(
+                        db,
+                        "issue",
+                        part.id,
+                        stock_row.warehouse_id,
+                        jp.qty,
+                        user.name,
+                        job_id=job.id,
+                        reference=job.wo_number or f"WO-{job.id}",
+                        notes="Issued upon Work Order closure",
+                        organization_id=job.organization_id,
+                    )
             else:
                 part.stock = max(0, part.stock - jp.qty)
 
@@ -4008,12 +4232,23 @@ def add_job_part(
         if not stock_row:
             stock_row = get_or_create_stock_row(db, wh_main.id, part.id, part.location_bin or "A-1", organization_id=job.organization_id)
 
-    avail = max(0, int(stock_row.on_hand or 0) - int(stock_row.reserved_qty or 0))
-    if qty > avail:
+    now_ts = utcnow()
+    res = db.execute(
+        update(m.InventoryStock)
+        .where(
+            m.InventoryStock.id == stock_row.id,
+            (m.InventoryStock.on_hand - m.InventoryStock.reserved_qty) >= qty,
+        )
+        .values(
+            reserved_qty=m.InventoryStock.reserved_qty + qty,
+            updated_at=now_ts,
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        db.refresh(stock_row)
+        avail = max(0, int(stock_row.on_hand or 0) - int(stock_row.reserved_qty or 0))
         raise HTTPException(409, f"Only {avail} available in stock.")
-
-    stock_row.reserved_qty = int(stock_row.reserved_qty or 0) + qty
-    stock_row.updated_at = utcnow()
+    db.refresh(stock_row)
     jp = m.JobPart(
         organization_id=job.organization_id,
         job_id=job.id,
@@ -4058,8 +4293,19 @@ def remove_job_part(
                 )
             )
             if stock_row:
-                stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
-                stock_row.updated_at = utcnow()
+                qty_i = int(jp.qty or 0)
+                db.execute(
+                    update(m.InventoryStock)
+                    .where(m.InventoryStock.id == stock_row.id)
+                    .values(
+                        reserved_qty=case(
+                            (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
+                            else_=0,
+                        ),
+                        updated_at=utcnow(),
+                    )
+                )
+                db.refresh(stock_row)
                 record_inventory_tx(
                     db,
                     "unreserve",
@@ -4096,14 +4342,43 @@ def return_job_part(
     wh_id = getattr(jp, "warehouse_id", None) or wh_main.id
     stock_row = get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
     prev_status = getattr(jp, "status", "reserved") or "reserved"
+    jp_res = db.execute(
+        update(m.JobPart)
+        .where(
+            m.JobPart.id == jp.id,
+            func.coalesce(m.JobPart.status, "reserved") != "returned",
+        )
+        .values(status="returned")
+    )
+    if (jp_res.rowcount or 0) == 0:
+        raise HTTPException(409, "Parts already returned to warehouse.")
+    db.refresh(jp)
+    now_ts = utcnow()
+    qty_i = int(jp.qty or 0)
     if prev_status == "reserved":
-        stock_row.reserved_qty = max(0, stock_row.reserved_qty - jp.qty)
+        db.execute(
+            update(m.InventoryStock)
+            .where(m.InventoryStock.id == stock_row.id)
+            .values(
+                reserved_qty=case(
+                    (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
+                    else_=0,
+                ),
+                updated_at=now_ts,
+            )
+        )
         tx_type = "unreserve"
     else:
-        stock_row.on_hand = int(stock_row.on_hand or 0) + jp.qty
+        db.execute(
+            update(m.InventoryStock)
+            .where(m.InventoryStock.id == stock_row.id)
+            .values(
+                on_hand=m.InventoryStock.on_hand + qty_i,
+                updated_at=now_ts,
+            )
+        )
         tx_type = "return"
-    stock_row.updated_at = utcnow()
-    jp.status = "returned"
+    db.refresh(stock_row)
     if jp.part:
         sync_part_total_stock(db, jp.part)
     record_inventory_tx(
@@ -4342,17 +4617,35 @@ def transfer_inventory_stock(
     dst_wh = load_in_tenant(db, m.Warehouse, body.to_warehouse_id, user)
 
     src_stock = get_or_create_stock_row(db, src_wh.id, part.id, part.location_bin or "A-1", organization_id=src_wh.organization_id)
-    avail = max(0, int(src_stock.on_hand or 0) - int(src_stock.reserved_qty or 0))
-    if body.qty > avail:
+    dst_stock = get_or_create_stock_row(db, dst_wh.id, part.id, body.bin_code or part.location_bin or "A-1", organization_id=dst_wh.organization_id)
+
+    now_ts = utcnow()
+    res = db.execute(
+        update(m.InventoryStock)
+        .where(
+            m.InventoryStock.id == src_stock.id,
+            (m.InventoryStock.on_hand - m.InventoryStock.reserved_qty) >= body.qty,
+        )
+        .values(
+            on_hand=m.InventoryStock.on_hand - body.qty,
+            updated_at=now_ts,
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        db.refresh(src_stock)
+        avail = max(0, int(src_stock.on_hand or 0) - int(src_stock.reserved_qty or 0))
         raise HTTPException(409, f"Only {avail} available to transfer from {src_wh.name}.")
 
-    dst_stock = get_or_create_stock_row(db, dst_wh.id, part.id, body.bin_code or part.location_bin or "A-1", organization_id=dst_wh.organization_id)
-    src_stock.on_hand -= body.qty
-    src_stock.updated_at = utcnow()
-    dst_stock.on_hand += body.qty
-    dst_stock.updated_at = utcnow()
+    dst_vals = {"on_hand": m.InventoryStock.on_hand + body.qty, "updated_at": now_ts}
     if body.bin_code:
-        dst_stock.bin_code = body.bin_code.strip()
+        dst_vals["bin_code"] = body.bin_code.strip()
+    db.execute(
+        update(m.InventoryStock)
+        .where(m.InventoryStock.id == dst_stock.id)
+        .values(**dst_vals)
+    )
+    db.refresh(src_stock)
+    db.refresh(dst_stock)
 
     sync_part_total_stock(db, part)
     record_inventory_tx(
@@ -4674,7 +4967,7 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     asset = load_in_tenant(db, m.Asset, asset_id, user)
 
     metric = body["metric"]
-    val = float(body["value"])
+    val = _validate_reading_value(float(body["value"]))
     unit = body.get("unit", "")
     warn_th = float(body.get("threshold_warning", 0)) or None
     crit_th = float(body.get("threshold_critical", 0)) or None
@@ -4712,11 +5005,11 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     if reading_status == "critical":
         existing = open_job_for(db, asset.id)
         if not existing:
-            n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
+            auto_wo_num = next_wo_number(db, asset.organization_id)
             auto_wo = m.Job(
                 organization_id=asset.organization_id,
                 site_id=asset.site_id,
-                wo_number=f"WO-{date.today().year}-{n:04d}",
+                wo_number=auto_wo_num,
                 type="repair",
                 din_type="repair",
                 asset_id=asset.id,
@@ -4729,7 +5022,8 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
                 loto_required=True,
             )
             db.add(auto_wo)
-            audit(db, user, "auto_condition_wo", "job", n, f"Threshold breach: auto-created emergency WO on {asset.name}", organization_id=asset.organization_id)
+            db.flush()
+            audit(db, user, "auto_condition_wo", "job", auto_wo.id, f"Threshold breach: auto-created emergency WO {auto_wo.wo_number} on {asset.name}", organization_id=asset.organization_id)
 
     audit(db, user, "condition_reading", "condition_reading", reading.id, f"Logged {metric}={val} {unit} ({reading_status}) on {asset.name}", organization_id=asset.organization_id)
     db.commit()
@@ -4743,6 +5037,29 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
 
 
 # ---------------------------------------------------------------- UTILITIES & IOT TELEMETRY (SCR-043 to SCR-047)
+MAX_SENSOR_MAGNITUDE = 1e9
+
+
+def _validate_reading_value(value: float, sensor: m.IoTSensor | None = None) -> float:
+    """Reject NaN/inf and absurd sensor magnitudes with HTTP 422."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Sensor value must be a valid number.")
+    if not math.isfinite(val) or abs(val) > MAX_SENSOR_MAGNITUDE:
+        raise HTTPException(
+            422,
+            f"Sensor reading value out of valid range: must be finite and within [-{MAX_SENSOR_MAGNITUDE:g}, {MAX_SENSOR_MAGNITUDE:g}].",
+        )
+    min_v = getattr(sensor, "min_value", None) if sensor is not None else None
+    max_v = getattr(sensor, "max_value", None) if sensor is not None else None
+    if min_v is not None and val < float(min_v):
+        raise HTTPException(422, f"Sensor reading {val} is below minimum allowed {min_v}.")
+    if max_v is not None and val > float(max_v):
+        raise HTTPException(422, f"Sensor reading {val} exceeds maximum allowed {max_v}.")
+    return val
+
+
 def _eval_sensor_status(value: float, operator: str, warn_th: float | None, crit_th: float | None) -> tuple[str, float | None]:
     op = (operator or ">=").strip()
     if op == "<=":
@@ -5041,10 +5358,15 @@ def create_iot_sensor(
     code = body.sensor_code.strip().upper()
     if not code or not body.name.strip():
         raise HTTPException(422, "Sensor code and name are required.")
-    if db.scalar(select(m.IoTSensor).where(m.IoTSensor.sensor_code == code)):
-        raise HTTPException(409, f"Sensor '{code}' already exists.")
     asset = load_in_tenant(db, m.Asset, body.asset_id, user)
     org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
+    if db.scalar(
+        select(m.IoTSensor).where(
+            m.IoTSensor.organization_id == org_id,
+            m.IoTSensor.sensor_code == code,
+        )
+    ):
+        raise HTTPException(409, f"Sensor '{code}' already exists.")
     sns = m.IoTSensor(
         organization_id=org_id,
         site_id=asset.site_id,
@@ -5112,16 +5434,26 @@ def ingest_iot_telemetry(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("reading.log")),
 ):
-    """SCR-046 & SCR-047: Ingest IoT gateway reading, store telemetry, create alerts, and auto-trigger WOs on critical breach."""
-    sns = db.scalar(
-        select(m.IoTSensor)
-        .options(joinedload(m.IoTSensor.asset))
-        .where(m.IoTSensor.sensor_code == body.sensor_code.strip().upper())
+    """SCR-046 & SCR-047: Ingest IoT gateway reading, validate range, dedup/auto-resolve alerts, and trigger WOs."""
+    code = body.sensor_code.strip().upper()
+    sns_stmt = (
+        tenant_scope(
+            select(m.IoTSensor)
+            .options(joinedload(m.IoTSensor.asset))
+            .where(m.IoTSensor.sensor_code == code),
+            m.IoTSensor,
+            user,
+        )
+        .order_by(
+            case((m.IoTSensor.organization_id == (getattr(user, "organization_id", None) or 1), 0), else_=1),
+            m.IoTSensor.id.asc(),
+        )
     )
+    sns = db.scalars(sns_stmt).first()
     assert_same_tenant(user, sns)
+    val = _validate_reading_value(body.value, sns)
     asset = sns.asset or db.get(m.Asset, sns.asset_id)
     now = utcnow()
-    val = float(body.value)
     status_str, breached_th = _eval_sensor_status(val, sns.operator, sns.warning_threshold, sns.critical_threshold)
 
     sns.last_value = val
@@ -5149,15 +5481,16 @@ def ingest_iot_telemetry(
 
     alert = None
     auto_wo = None
+    aname = asset.name if asset else "Equipment"
     if status_str in ("warning", "critical"):
         if status_str == "critical":
-            existing = open_job_for(db, sns.asset_id)
-            if not existing:
-                n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
+            existing_job = open_job_for(db, sns.asset_id)
+            if not existing_job:
+                auto_wo_num = next_wo_number(db, sns.organization_id)
                 auto_wo = m.Job(
                     organization_id=sns.organization_id,
                     site_id=sns.site_id,
-                    wo_number=f"WO-{date.today().year}-{n:04d}",
+                    wo_number=auto_wo_num,
                     type="repair",
                     din_type="repair",
                     asset_id=sns.asset_id,
@@ -5173,25 +5506,73 @@ def ingest_iot_telemetry(
                 db.flush()
                 audit(db, user, "auto_iot_wo", "job", auto_wo.id, f"IoT critical breach on {sns.sensor_code} created {auto_wo.wo_number}", organization_id=sns.organization_id)
 
-        aname = asset.name if asset else "Equipment"
-        alert = m.SensorAlert(
-            organization_id=sns.organization_id,
-            site_id=sns.site_id,
-            sensor_id=sns.id,
-            asset_id=sns.asset_id,
-            severity=status_str,
-            metric=sns.metric,
-            value=val,
-            threshold=breached_th,
-            unit=sns.unit,
-            message=f"{sns.sensor_code} ({aname}): {sns.metric} reached {val} {sns.unit} ({status_str.upper()} threshold: {breached_th})",
-            status="active",
-            job_id=auto_wo.id if auto_wo else None,
+        msg = f"{sns.sensor_code} ({aname}): {sns.metric} reached {val} {sns.unit} ({status_str.upper()} threshold: {breached_th})"
+        existing_active = db.scalar(
+            select(m.SensorAlert)
+            .where(m.SensorAlert.sensor_id == sns.id, m.SensorAlert.status == "active")
+            .order_by(m.SensorAlert.id.desc())
         )
-        db.add(alert)
-        db.flush()
-        recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin", organization_id=sns.organization_id)
-        notify(db, recips, f"IoT {status_str.upper()} Alert: {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities", organization_id=sns.organization_id)
+        if existing_active:
+            escalated = existing_active.severity == "warning" and status_str == "critical"
+            existing_active.value = val
+            existing_active.last_seen_at = now
+            existing_active.occurrence_count = int(getattr(existing_active, "occurrence_count", 1) or 1) + 1
+            if escalated:
+                existing_active.severity = "critical"
+                existing_active.threshold = breached_th
+                existing_active.message = msg
+            elif existing_active.severity == status_str:
+                existing_active.threshold = breached_th
+                existing_active.message = msg
+            if auto_wo and not existing_active.job_id:
+                existing_active.job_id = auto_wo.id
+            alert = existing_active
+            db.flush()
+            if escalated:
+                recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin", organization_id=sns.organization_id)
+                notify(db, recips, f"IoT CRITICAL Alert (Escalated): {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities", organization_id=sns.organization_id)
+        else:
+            alert = m.SensorAlert(
+                organization_id=sns.organization_id,
+                site_id=sns.site_id,
+                sensor_id=sns.id,
+                asset_id=sns.asset_id,
+                severity=status_str,
+                metric=sns.metric,
+                value=val,
+                threshold=breached_th,
+                unit=sns.unit,
+                message=msg,
+                status="active",
+                occurrence_count=1,
+                last_seen_at=now,
+                job_id=auto_wo.id if auto_wo else None,
+            )
+            db.add(alert)
+            db.flush()
+            recips = users_with_role(db, "maintenance_manager", "maintenance_engineer", "technician", "admin", organization_id=sns.organization_id)
+            notify(db, recips, f"IoT {status_str.upper()} Alert: {sns.sensor_code} on {aname} ({val} {sns.unit})", "/utilities", organization_id=sns.organization_id)
+    else:
+        active_alerts = db.scalars(
+            select(m.SensorAlert).where(
+                m.SensorAlert.sensor_id == sns.id,
+                m.SensorAlert.status == "active",
+            )
+        ).all()
+        for act_alert in active_alerts:
+            act_alert.status = "resolved"
+            act_alert.resolved_by = sns.gateway_id or user.name or "Auto-Resolve"
+            act_alert.resolved_at = now
+            act_alert.last_seen_at = now
+            audit(
+                db,
+                user,
+                "sensor_alert_auto_resolve",
+                "sensor_alert",
+                act_alert.id,
+                f"Auto-resolved alert #{act_alert.id} when {sns.sensor_code} returned to normal ({val} {sns.unit})",
+                organization_id=sns.organization_id,
+            )
 
     audit(db, user, "iot_ingest", "iot_sensor", sns.id, f"Ingested {sns.sensor_code}={val} {sns.unit} ({status_str})", organization_id=sns.organization_id)
     db.commit()
@@ -5299,6 +5680,8 @@ def list_iot_alerts(
             "unit": a.unit,
             "message": a.message,
             "status": a.status,
+            "occurrence_count": int(getattr(a, "occurrence_count", 1) or 1),
+            "last_seen_at": a.last_seen_at.isoformat() if getattr(a, "last_seen_at", None) else None,
             "acknowledged_by": a.acknowledged_by,
             "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
             "resolved_by": a.resolved_by,
@@ -5460,24 +5843,48 @@ def ensure_sops_seeded(db: Session):
         ),
     ]
     for code, title, cat, aid, ver, purp, safe, steps, st, auth, app_by, app_at, rev_d in sops_seed:
-        db.add(
-            m.SOPDocument(
-                sop_code=code,
-                title=title,
-                category=cat,
-                asset_id=aid,
-                version=ver,
-                purpose=purp,
-                safety_precautions=safe,
-                procedure_steps=steps,
-                status=st,
-                author_name=auth,
-                approved_by=app_by,
-                approved_at=app_at,
-                review_due_date=rev_d,
-            )
+        sop_row = m.SOPDocument(
+            sop_code=code,
+            title=title,
+            category=cat,
+            asset_id=aid,
+            version=ver,
+            purpose=purp,
+            safety_precautions=safe,
+            procedure_steps=steps,
+            status=st,
+            author_name=auth,
+            approved_by=app_by,
+            approved_at=app_at,
+            review_due_date=rev_d,
         )
+        db.add(sop_row)
+        db.flush()
+        _snapshot_sop_version(db, sop_row, change_notes="Initial controlled SOP baseline")
     db.flush()
+
+
+def _snapshot_sop_version(db: Session, sop: m.SOPDocument, change_notes: str = "") -> m.SOPVersion:
+    """Persist an immutable SOPVersion revision snapshot."""
+    snap = m.SOPVersion(
+        organization_id=sop.organization_id,
+        sop_id=sop.id,
+        version=sop.version,
+        title=sop.title,
+        category=sop.category,
+        purpose=sop.purpose,
+        safety_precautions=sop.safety_precautions,
+        procedure_steps=list(sop.procedure_steps or []),
+        status=sop.status,
+        author_name=sop.author_name,
+        approved_by=sop.approved_by or "",
+        approved_at=sop.approved_at,
+        change_notes=change_notes[:240],
+        created_at=utcnow(),
+    )
+    db.add(snap)
+    db.flush()
+    return snap
 
 
 @app.get("/api/documents")
@@ -5654,10 +6061,15 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
     code = body.sop_code.strip().upper()
     if not code or not body.title.strip():
         raise HTTPException(422, "SOP code and title are required.")
-    if db.scalar(select(m.SOPDocument).where(m.SOPDocument.sop_code == code)):
-        raise HTTPException(409, f"SOP code '{code}' already exists.")
     asset = load_in_tenant(db, m.Asset, body.asset_id, user) if body.asset_id else None
     org_id = resolve_create_org(user, parent_org_id=(asset.organization_id if asset else None))
+    if db.scalar(
+        select(m.SOPDocument).where(
+            m.SOPDocument.organization_id == org_id,
+            m.SOPDocument.sop_code == code,
+        )
+    ):
+        raise HTTPException(409, f"SOP code '{code}' already exists.")
 
     sop = m.SOPDocument(
         organization_id=org_id,
@@ -5676,29 +6088,81 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
     )
     db.add(sop)
     db.flush()
+    _snapshot_sop_version(db, sop, change_notes=f"Authored initial draft v{sop.version} by {user.name}")
     audit(db, user, "create_sop", "sop_document", sop.id, f"Created {sop.sop_code} v{sop.version}", organization_id=org_id)
     db.commit()
     return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version}
+
+
+@app.get("/api/sops/{sop_id}/versions")
+def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """Return immutable revision history snapshots for a controlled SOP."""
+    sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
+    rows = db.scalars(
+        tenant_scope(select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id), m.SOPVersion, user)
+        .order_by(m.SOPVersion.id.desc())
+    ).all()
+    if not rows:
+        snap = _snapshot_sop_version(db, sop, change_notes="Baseline revision snapshot")
+        db.commit()
+        rows = [snap]
+    return [
+        {
+            "id": v.id,
+            "sop_id": v.sop_id,
+            "version": v.version,
+            "title": v.title,
+            "category": v.category,
+            "purpose": v.purpose,
+            "safety_precautions": v.safety_precautions,
+            "procedure_steps": list(v.procedure_steps or []),
+            "status": v.status,
+            "author_name": v.author_name,
+            "approved_by": v.approved_by,
+            "approved_at": v.approved_at.isoformat() if v.approved_at else None,
+            "change_notes": v.change_notes,
+            "created_at": v.created_at.isoformat() if v.created_at else None,
+        }
+        for v in rows
+    ]
 
 
 @app.post("/api/sops/{sop_id}/action/{action}")
 def sop_workflow_action(
     sop_id: int,
     action: str,
+    body: dict | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
     sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
     now = utcnow()
+    esig = None
     if action == "approve":
         if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager", "plant_head"):
             raise HTTPException(403, "Only Maintenance Manager, Quality Manager, Plant Head, or Admin can approve SOPs.")
+        esig = verify_and_record_esig(
+            db,
+            user,
+            "sop_document",
+            sop.id,
+            "sop_approve",
+            body,
+            f"Approved controlled SOP {sop.sop_code} v{sop.version}",
+            organization_id=sop.organization_id,
+        )
         sop.status = "approved"
         sop.approved_by = user.name
         sop.approved_at = now
+        _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
     elif action == "revise":
         if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager"):
             raise HTTPException(403, "Not authorized to revise SOPs.")
+        existing_cur = db.scalar(
+            select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
+        )
+        if not existing_cur:
+            _snapshot_sop_version(db, sop, change_notes=f"Snapshot prior to revision from v{sop.version}")
         parts = (sop.version or "1.0").split(".")
         try:
             minor = int(parts[-1]) + 1
@@ -5707,17 +6171,76 @@ def sop_workflow_action(
             logger.warning("Could not parse SOP version '%s', appending .1: %s", sop.version, exc)
             sop.version = f"{sop.version}.1"
         sop.status = "draft"
+        sop.approved_by = ""
+        sop.approved_at = None
+        _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
     elif action == "archive":
         if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager"):
             raise HTTPException(403, "Not authorized to archive SOPs.")
         sop.status = "archived"
+        _snapshot_sop_version(db, sop, change_notes=f"Archived v{sop.version} by {user.name}")
     else:
         raise HTTPException(422, "Invalid SOP action. Use approve, revise, or archive.")
 
     sop.updated_at = now
     audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})", organization_id=sop.organization_id)
     db.commit()
-    return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version, "approved_by": sop.approved_by}
+    return {
+        "id": sop.id,
+        "sop_code": sop.sop_code,
+        "status": sop.status,
+        "version": sop.version,
+        "approved_by": sop.approved_by,
+        "electronic_signature": {
+            "id": esig.id,
+            "signer_name": esig.signer_name,
+            "meaning": esig.meaning,
+            "signature_hash": esig.signature_hash,
+            "signed_at": esig.signed_at.isoformat() if esig.signed_at else None,
+        } if esig else None,
+    }
+
+
+@app.get("/api/signatures")
+def list_electronic_signatures(
+    response: Response,
+    entity_type: str = "",
+    entity_id: int | None = None,
+    action: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """21 CFR Part 11 Electronic Signature audit ledger."""
+    stmt = tenant_scope(select(m.ElectronicSignature), m.ElectronicSignature, user).order_by(
+        m.ElectronicSignature.signed_at.desc(), m.ElectronicSignature.id.desc()
+    )
+    if entity_type:
+        stmt = stmt.where(m.ElectronicSignature.entity_type == entity_type)
+    if entity_id is not None:
+        stmt = stmt.where(m.ElectronicSignature.entity_id == entity_id)
+    if action:
+        stmt = stmt.where(m.ElectronicSignature.action == action)
+    rows = paginate(stmt, db, response, limit, offset, default=500, endpoint="/api/signatures")
+    return [
+        {
+            "id": es.id,
+            "entity_type": es.entity_type,
+            "entity_id": es.entity_id,
+            "action": es.action,
+            "meaning": es.meaning,
+            "signer_user_id": es.signer_user_id,
+            "signer_name": es.signer_name,
+            "signer_email": es.signer_email,
+            "signer_role": es.signer_role,
+            "auth_method": es.auth_method,
+            "signature_hash": es.signature_hash,
+            "notes": es.notes,
+            "signed_at": es.signed_at.isoformat() if es.signed_at else None,
+        }
+        for es in rows
+    ]
 
 
 # ---------------------------------------------------------------- VENDOR REGISTER, AMC, WARRANTY & COSTING (SCR-048 to SCR-052)
@@ -6556,6 +7079,7 @@ def get_security_settings(db: Session = Depends(get_db), user: m.User = Depends(
             session_timeout_minutes=30,
             max_login_attempts=5,
             lockout_minutes=30,
+            require_part11_esig=True,
             updated_by="System",
             updated_at=_db.utcnow(),
         )
@@ -6568,6 +7092,7 @@ def get_security_settings(db: Session = Depends(get_db), user: m.User = Depends(
         "session_timeout_minutes": s.session_timeout_minutes,
         "max_login_attempts": s.max_login_attempts,
         "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
+        "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
         "updated_by": s.updated_by,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
@@ -6601,6 +7126,7 @@ class SecuritySettingsUpdateIn(BaseModel):
     session_timeout_minutes: int = Field(default=30, ge=5, le=1440)
     max_login_attempts: int = Field(default=5, ge=0, le=100)
     lockout_minutes: int | None = Field(default=None, ge=0, le=10080)
+    require_part11_esig: bool | None = None
 
 
 @app.put("/api/security-settings")
@@ -6614,7 +7140,7 @@ def update_security_settings(
 
     s = db.get(m.SecuritySettings, 1)
     if not s:
-        s = m.SecuritySettings(id=1, lockout_minutes=30)
+        s = m.SecuritySettings(id=1, lockout_minutes=30, require_part11_esig=True)
         db.add(s)
 
     s.password_expiry_days = body.password_expiry_days
@@ -6624,6 +7150,10 @@ def update_security_settings(
         s.lockout_minutes = body.lockout_minutes
     elif getattr(s, "lockout_minutes", None) is None:
         s.lockout_minutes = 30
+    if body.require_part11_esig is not None:
+        s.require_part11_esig = bool(body.require_part11_esig)
+    elif getattr(s, "require_part11_esig", None) is None:
+        s.require_part11_esig = True
     s.updated_by = user.name or user.email
     s.updated_at = _db.utcnow()
     audit(db, user, "update_security_settings", "security_settings", 1, "Updated enterprise security settings")
@@ -6636,6 +7166,7 @@ def update_security_settings(
         "session_timeout_minutes": s.session_timeout_minutes,
         "max_login_attempts": s.max_login_attempts,
         "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
+        "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
         "updated_by": s.updated_by,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
@@ -7592,8 +8123,7 @@ def convert_request_to_job(
     if existing:
         raise HTTPException(409, f"Equipment {asset.code} already has an open Work Order (#{existing.id}: {existing.title}).")
 
-    n = (db.scalar(select(func.max(m.Job.id))) or 0) + 1
-    wo_number = f"WO-{date.today().year}-{n:04d}"
+    wo_number = next_wo_number(db, req.organization_id)
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower() or req.category in ("electrical", "safety")
     prio = (body.priority or req.severity or "high").strip()
 

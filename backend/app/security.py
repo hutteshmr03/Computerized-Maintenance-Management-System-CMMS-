@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from . import db as _db
 from .db import apply_pg_rls_context, get_db, utcnow
 from .logging_config import set_request_user_context
-from .models import AuditLog, PasswordHistory, SecuritySettings, User
+from .models import AuditLog, ElectronicSignature, PasswordHistory, SecuritySettings, User
 
 _logger = logging.getLogger("cmms.security")
 _WEAK_SECRETS = {"", "change-me-in-production", "your-strong-random-secret-here"}
@@ -116,6 +116,7 @@ def get_security_settings_cached(db: Session) -> dict:
             "session_timeout_minutes": 30,
             "max_login_attempts": 5,
             "lockout_minutes": 30,
+            "require_part11_esig": True,
         }
     else:
         data = {
@@ -123,6 +124,7 @@ def get_security_settings_cached(db: Session) -> dict:
             "session_timeout_minutes": 30 if s.session_timeout_minutes is None else int(s.session_timeout_minutes),
             "max_login_attempts": 5 if s.max_login_attempts is None else int(s.max_login_attempts),
             "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else int(s.lockout_minutes),
+            "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
         }
     _SEC_SETTINGS_CACHE["fetched_at"] = now
     _SEC_SETTINGS_CACHE["data"] = data
@@ -676,3 +678,67 @@ def verify_sso_identity(token_or_payload: dict) -> dict:
         "name": token_or_payload.get("name", email.split("@")[0]),
         "role": token_or_payload.get("role", "technician"),
     }
+
+
+def verify_and_record_esig(
+    db: Session,
+    user: User,
+    entity_type: str,
+    entity_id: int,
+    action: str,
+    payload: dict | None,
+    default_meaning: str,
+    *,
+    organization_id: int | None = None,
+) -> ElectronicSignature | None:
+    """Enforce 21 CFR Part 11 re-authentication and persist a tamper-evident e-signature row."""
+    sec = get_security_settings_cached(db)
+    required = bool(sec.get("require_part11_esig", True))
+    data = payload or {}
+    sig_pw = str(data.get("signature_password") or "")
+    meaning = str(data.get("signature_meaning") or default_meaning).strip() or default_meaning
+    notes = str(data.get("signature_notes") or "").strip()[:240]
+
+    if required and not sig_pw:
+        raise HTTPException(
+            422,
+            "Electronic signature required (21 CFR Part 11): please re-enter your password and confirm signature meaning.",
+        )
+
+    if sig_pw:
+        if not verify_password(sig_pw, user.password_hash):
+            _logger.warning(
+                "event=esig_failed user_id=%s entity_type=%s entity_id=%s action=%s",
+                user.id,
+                entity_type,
+                entity_id,
+                action,
+                extra={"event": "esig_failed"},
+            )
+            raise HTTPException(401, "Electronic signature verification failed: incorrect password.")
+    elif not required:
+        return None
+
+    signed_at = current_utc_now()
+    org_id = int(organization_id or getattr(user, "organization_id", None) or 1)
+    canonical = f"{org_id}:{entity_type}:{entity_id}:{action}:{meaning}:{user.id}:{signed_at.isoformat()}"
+    sig_hash = hmac.new(SECRET.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    esig = ElectronicSignature(
+        organization_id=org_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        meaning=meaning[:160],
+        signer_user_id=user.id,
+        signer_name=user.name or user.email,
+        signer_email=user.email,
+        signer_role=user.role,
+        auth_method="password",
+        signature_hash=sig_hash,
+        notes=notes,
+        signed_at=signed_at,
+    )
+    db.add(esig)
+    db.flush()
+    return esig

@@ -70,6 +70,7 @@ export default function Security() {
   const [sessionTimeoutMinutes, setSessionTimeoutMinutes] = useState(30)
   const [maxLoginAttempts, setMaxLoginAttempts] = useState(5)
   const [lockoutMinutes, setLockoutMinutes] = useState(30)
+  const [requirePart11Esig, setRequirePart11Esig] = useState(true)
   const [origSettings, setOrigSettings] = useState(null)
   const [confirmState, setConfirmState] = useState(null)
 
@@ -84,11 +85,13 @@ export default function Security() {
             session_timeout_minutes: data.session_timeout_minutes ?? 30,
             max_login_attempts: data.max_login_attempts ?? 5,
             lockout_minutes: data.lockout_minutes ?? 30,
+            require_part11_esig: data.require_part11_esig ?? true,
           }
           setPasswordExpiryDays(loaded.password_expiry_days)
           setSessionTimeoutMinutes(loaded.session_timeout_minutes)
           setMaxLoginAttempts(loaded.max_login_attempts)
           setLockoutMinutes(loaded.lockout_minutes)
+          setRequirePart11Esig(loaded.require_part11_esig)
           setOrigSettings(loaded)
         }
       })
@@ -117,11 +120,13 @@ export default function Security() {
         session_timeout_minutes: res.session_timeout_minutes,
         max_login_attempts: res.max_login_attempts,
         lockout_minutes: res.lockout_minutes ?? 30,
+        require_part11_esig: res.require_part11_esig ?? true,
       }
       setPasswordExpiryDays(saved.password_expiry_days)
       setSessionTimeoutMinutes(saved.session_timeout_minutes)
       setMaxLoginAttempts(saved.max_login_attempts)
       setLockoutMinutes(saved.lockout_minutes)
+      setRequirePart11Esig(saved.require_part11_esig)
       setOrigSettings(saved)
       setSuccessMsg('Security settings updated successfully.')
       toast('Security settings saved successfully.', 'ok')
@@ -147,6 +152,7 @@ export default function Security() {
       session_timeout_minutes: parsedTimeout,
       max_login_attempts: parsedAttempts,
       lockout_minutes: parsedLockout,
+      require_part11_esig: Boolean(requirePart11Esig),
     }
 
     const prompts = []
@@ -328,6 +334,16 @@ export default function Security() {
                   0 = locked until an admin unlocks.
                 </span>
               </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: '4px 0 0', fontSize: '13px', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(requirePart11Esig)}
+                  onChange={(e) => setRequirePart11Esig(e.target.checked)}
+                  style={{ width: 'auto' }}
+                />
+                Require 21 CFR Part 11 E-Signature (password verification on LOTO, WO Closure &amp; SOP Approval)
+              </label>
             </div>
           </div>
         </div>

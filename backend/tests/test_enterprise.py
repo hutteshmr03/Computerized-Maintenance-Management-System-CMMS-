@@ -86,9 +86,14 @@ def test_loto_safety_permit_blocks_start_until_signed(client, tech, admin):
     assert r_start.status_code == 400
     assert "Safety violation" in r_start.json()["detail"]
 
-    # Sign LOTO permit
-    r_sign = client.post(f"/api/jobs/{job['id']}/loto/sign", headers=tech, json={})
+    # Sign LOTO permit with Part 11 e-signature
+    r_sign = client.post(
+        f"/api/jobs/{job['id']}/loto/sign",
+        headers=tech,
+        json={"signature_password": "Tech@123", "signature_meaning": "LOTO Physical Isolation Verified"},
+    )
     assert r_sign.status_code == 200
+    assert r_sign.json()["electronic_signature"]["meaning"] == "LOTO Physical Isolation Verified"
 
     # Now can start work!
     r_start_ok = client.post(f"/api/jobs/{job['id']}/action/start", headers=tech, json={})
@@ -914,7 +919,12 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
     close_res = client.post(
         f"/api/jobs/{job['id']}/action/close",
         headers=tech,
-        json={"breakdown_reason": "Worn mechanical seal", "action_taken": "Installed new seal"},
+        json={
+            "breakdown_reason": "Worn mechanical seal",
+            "action_taken": "Installed new seal",
+            "signature_password": "Tech@123",
+            "signature_meaning": "Work Order Closed",
+        },
     )
     assert close_res.status_code == 200, close_res.text
 
@@ -1238,17 +1248,24 @@ def test_document_register_and_sop_vault_workflow(client):
     sop_id = sop_res.json()["id"]
     assert sop_res.json()["status"] == "draft"
 
-    # Engineer cannot self-approve; Manager approves
-    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={}).status_code == 403
-    app_res = client.post(f"/api/sops/{sop_id}/action/approve", headers=manager, json={})
+    # Engineer cannot self-approve; Manager approves with Part 11 e-signature
+    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={"signature_password": "Engineer@123"}).status_code == 403
+    app_res = client.post(
+        f"/api/sops/{sop_id}/action/approve",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "Approved Controlled SOP v1.0"},
+    )
     assert app_res.status_code == 200
     assert app_res.json()["status"] == "approved"
 
-    # Revision bump 1.0 -> 1.1 returns to draft
+    # Revision bump 1.0 -> 1.1 returns to draft while keeping v1.0 snapshot in /versions
     rev_res = client.post(f"/api/sops/{sop_id}/action/revise", headers=engineer, json={})
     assert rev_res.status_code == 200
     assert rev_res.json()["version"] == "1.1"
     assert rev_res.json()["status"] == "draft"
+    vers = client.get(f"/api/sops/{sop_id}/versions", headers=manager).json()
+    assert any(v["version"] == "1.0" and v["status"] == "approved" for v in vers)
+    assert any(v["version"] == "1.1" and v["status"] == "draft" for v in vers)
 
 
 
