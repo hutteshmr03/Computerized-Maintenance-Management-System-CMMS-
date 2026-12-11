@@ -191,20 +191,25 @@ def _pm_scheduler_interval_seconds() -> int:
         return 3600
 
 
+def _run_sweep_in_own_session() -> dict:
+    """Open a fresh DB session inside the worker thread for the scheduled PM sweep."""
+    with SessionLocal() as db:
+        return run_scheduled_pm_sweep(db)
+
+
 async def pm_scheduler_task():
     """Automatic periodic PM trigger evaluation & missed-PM escalation sweep."""
     await asyncio.sleep(60)
     interval = _pm_scheduler_interval_seconds()
     while True:
         try:
-            with SessionLocal() as db:
-                summary = run_scheduled_pm_sweep(db)
-                logger.info(
-                    "Automatic PM sweep completed: checked=%s generated=%s escalated=%s",
-                    summary["last_checked_plans"],
-                    summary["last_generated_wos"],
-                    summary["last_escalated_pms"],
-                )
+            summary = await asyncio.to_thread(_run_sweep_in_own_session)
+            logger.info(
+                "Automatic PM sweep completed: checked=%s generated=%s escalated=%s",
+                summary["last_checked_plans"],
+                summary["last_generated_wos"],
+                summary["last_escalated_pms"],
+            )
         except Exception as exc:
             logger.warning("Automatic PM sweep failed: %s", exc)
         await asyncio.sleep(interval)
@@ -946,6 +951,14 @@ def admin_system_status(db: Session = Depends(get_db), user: m.User = Depends(cu
         "app_version": _APP_VERSION,
         "uptime_seconds": round(time.monotonic() - _APP_STARTED_AT, 1),
         "last_hour": get_last_hour_metrics(),
+        "pm_scheduler": {
+            "enabled": (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() != "1",
+            "interval_seconds": _pm_scheduler_interval_seconds(),
+            "last_run_at": _PM_SCHEDULER_STATE.get("last_run_at"),
+            "last_checked_plans": int(_PM_SCHEDULER_STATE.get("last_checked_plans", 0) or 0),
+            "last_generated_wos": int(_PM_SCHEDULER_STATE.get("last_generated_wos", 0) or 0),
+            "last_escalated_pms": int(_PM_SCHEDULER_STATE.get("last_escalated_pms", 0) or 0),
+        },
     }
 
 
@@ -1045,27 +1058,70 @@ def open_job_for(db: Session, asset_id: int, exclude_id: int | None = None):
 
 
 def next_wo_number(db: Session, organization_id: int | None = None) -> str:
-    """Atomically allocate the next unique WO-YYYY-XXXX (per-org isolated for multi-org)."""
+    """Atomically allocate the next unique WO-YYYY-XXXX (row-locked on Postgres/MySQL, safe on SQLite)."""
     org_id = int(organization_id or 1)
     yr = date.today().year
     seq = db.scalar(
-        select(m.WorkOrderSequence).where(
+        select(m.WorkOrderSequence)
+        .where(
             m.WorkOrderSequence.organization_id == org_id,
             m.WorkOrderSequence.year == yr,
         )
+        .with_for_update()
     )
     if not seq:
         existing_max = (db.scalar(select(func.max(m.Job.id))) or 0) if org_id == 1 else 0
-        seq = m.WorkOrderSequence(organization_id=org_id, year=yr, last_number=int(existing_max))
-        db.add(seq)
-        db.flush()
+        try:
+            with db.begin_nested():
+                seq = m.WorkOrderSequence(organization_id=org_id, year=yr, last_number=int(existing_max))
+                db.add(seq)
+                db.flush()
+        except IntegrityError:
+            pass
+        seq = db.scalar(
+            select(m.WorkOrderSequence)
+            .where(
+                m.WorkOrderSequence.organization_id == org_id,
+                m.WorkOrderSequence.year == yr,
+            )
+            .with_for_update()
+        )
     prefix = f"WO-{yr}-" if org_id == 1 else f"WO-O{org_id}-{yr}-"
     while True:
-        seq.last_number = int(seq.last_number or 0) + 1
-        candidate = f"{prefix}{seq.last_number:04d}"
+        db.execute(
+            update(m.WorkOrderSequence)
+            .where(m.WorkOrderSequence.id == seq.id)
+            .values(last_number=func.coalesce(m.WorkOrderSequence.last_number, 0) + 1)
+        )
+        db.refresh(seq)
+        candidate = f"{prefix}{int(seq.last_number):04d}"
         if not db.scalar(select(m.Job.id).where(m.Job.wo_number == candidate)):
-            db.flush()
             return candidate
+
+
+def _insert_job_with_wo_retry(
+    db: Session,
+    make_job,
+    organization_id: int | None = None,
+    max_attempts: int = 3,
+) -> m.Job:
+    """Allocate wo_number and flush a new Job inside a savepoint, retrying up to 3x on wo_number IntegrityError."""
+    last_exc: Exception | None = None
+    for _ in range(max_attempts):
+        wo_num = next_wo_number(db, organization_id)
+        job = make_job(wo_num)
+        try:
+            with db.begin_nested():
+                db.add(job)
+                db.flush()
+            return job
+        except IntegrityError as exc:
+            last_exc = exc
+            err_txt = str(exc).lower()
+            if "wo_number" not in err_txt and "unique" not in err_txt:
+                raise
+            logger.warning("WO number collision on %s, retrying with fresh number: %s", wo_num, exc)
+    raise last_exc or RuntimeError("Failed to allocate unique work order number.")
 
 
 def compute_job_downtime_minutes(job: m.Job) -> float:
@@ -2339,7 +2395,6 @@ def _generate_wo_from_plan(
 ) -> m.Job:
     """Create a scheduled PM Work Order from a plan template, copying checklists, BOM parts, and LOTO steps."""
     org_id = plan.organization_id
-    wo_number = next_wo_number(db, org_id)
     desc = plan.description or ""
     if extra_note:
         desc = f"{desc}\n\n[Trigger Engine ({trigger_source})]: {extra_note}".strip()
@@ -2347,27 +2402,29 @@ def _generate_wo_from_plan(
     site_id = plan.site_id or (plan.asset.site_id if plan.asset else None)
     needs_approval = bool(getattr(plan, "requires_approval", False))
     wo_status = "sent_for_approval" if needs_approval else "approved"
-    wo = m.Job(
+    wo = _insert_job_with_wo_retry(
+        db,
+        lambda wo_num: m.Job(
+            organization_id=org_id,
+            site_id=site_id,
+            wo_number=wo_num,
+            din_type=plan.din_type,
+            type="scheduled",
+            asset_id=plan.asset_id,
+            plan_id=plan.id,
+            title=f"[{plan.code}] {plan.title}",
+            description=desc,
+            priority=plan.priority,
+            status=wo_status,
+            estimated_hours=plan.estimated_hours,
+            due_date=plan.next_due_date or date.today(),
+            created_by=user.id,
+            assigned_to=plan.assigned_to or user.id,
+            loto_required=plan.loto_required,
+            cost_centre_id=plan.asset.cost_centre_id if plan.asset else None,
+        ),
         organization_id=org_id,
-        site_id=site_id,
-        wo_number=wo_number,
-        din_type=plan.din_type,
-        type="scheduled",
-        asset_id=plan.asset_id,
-        plan_id=plan.id,
-        title=f"[{plan.code}] {plan.title}",
-        description=desc,
-        priority=plan.priority,
-        status=wo_status,
-        estimated_hours=plan.estimated_hours,
-        due_date=plan.next_due_date or date.today(),
-        created_by=user.id,
-        assigned_to=plan.assigned_to or user.id,
-        loto_required=plan.loto_required,
-        cost_centre_id=plan.asset.cost_centre_id if plan.asset else None,
     )
-    db.add(wo)
-    db.flush()
 
     tasks = json.loads(plan.checklist_template or "[]")
     for idx, task in enumerate(tasks, start=1):
@@ -3219,36 +3276,36 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
     if existing:
         raise HTTPException(409, f"Asset already has an open work order (#{existing.id}: {existing.title}).")
 
-    wo_number = next_wo_number(db, org_id)
-
     # Auto-flag LOTO requirement for critical assets or high-voltage/press machines
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower()
 
-    job = m.Job(
+    job = _insert_job_with_wo_retry(
+        db,
+        lambda wo_num: m.Job(
+            organization_id=org_id,
+            site_id=site_id,
+            wo_number=wo_num,
+            type=body.type,
+            din_type=body.din_type,
+            asset_id=asset.id,
+            title=body.title.strip(),
+            description=body.description.strip(),
+            priority=body.priority,
+            status="created",
+            estimated_cost=body.estimated_cost,
+            estimated_hours=body.estimated_hours,
+            due_date=body.due_date,
+            cost_centre_id=cc.id if cc else asset.cost_centre_id,
+            created_by=user.id,
+            assigned_to=body.assigned_to or user.id,
+            contractor_id=body.contractor_id,
+            loto_required=loto_req,
+            warranty_at_creation=asset.under_warranty,
+            breakdown_start_at=utcnow() if (body.type == "repair" or body.din_type == "repair") else None,
+            downtime_type="unplanned" if (body.type == "repair" or body.din_type == "repair") else "planned",
+        ),
         organization_id=org_id,
-        site_id=site_id,
-        wo_number=wo_number,
-        type=body.type,
-        din_type=body.din_type,
-        asset_id=asset.id,
-        title=body.title.strip(),
-        description=body.description.strip(),
-        priority=body.priority,
-        status="created",
-        estimated_cost=body.estimated_cost,
-        estimated_hours=body.estimated_hours,
-        due_date=body.due_date,
-        cost_centre_id=cc.id if cc else asset.cost_centre_id,
-        created_by=user.id,
-        assigned_to=body.assigned_to or user.id,
-        contractor_id=body.contractor_id,
-        loto_required=loto_req,
-        warranty_at_creation=asset.under_warranty,
-        breakdown_start_at=utcnow() if (body.type == "repair" or body.din_type == "repair") else None,
-        downtime_type="unplanned" if (body.type == "repair" or body.din_type == "repair") else "planned",
     )
-    db.add(job)
-    db.flush()
 
     # Pre-fill parts from asset Bill of Materials (BOM)
     for b in asset.boms:
@@ -5026,24 +5083,25 @@ def log_condition_reading(body: dict, db: Session = Depends(get_db), user: m.Use
     if reading_status == "critical":
         existing = open_job_for(db, asset.id)
         if not existing:
-            auto_wo_num = next_wo_number(db, asset.organization_id)
-            auto_wo = m.Job(
+            auto_wo = _insert_job_with_wo_retry(
+                db,
+                lambda wo_num: m.Job(
+                    organization_id=asset.organization_id,
+                    site_id=asset.site_id,
+                    wo_number=wo_num,
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title=f"[Condition Alert] Critical {metric}: {val} {unit}",
+                    description=f"Auto-generated work order triggered by threshold breach: {metric} reached {val} {unit} (Critical limit: {crit_th} {unit}).",
+                    priority="critical",
+                    status="approved",
+                    due_date=date.today(),
+                    created_by=user.id,
+                    loto_required=True,
+                ),
                 organization_id=asset.organization_id,
-                site_id=asset.site_id,
-                wo_number=auto_wo_num,
-                type="repair",
-                din_type="repair",
-                asset_id=asset.id,
-                title=f"[Condition Alert] Critical {metric}: {val} {unit}",
-                description=f"Auto-generated work order triggered by threshold breach: {metric} reached {val} {unit} (Critical limit: {crit_th} {unit}).",
-                priority="critical",
-                status="approved",
-                due_date=date.today(),
-                created_by=user.id,
-                loto_required=True,
             )
-            db.add(auto_wo)
-            db.flush()
             audit(db, user, "auto_condition_wo", "job", auto_wo.id, f"Threshold breach: auto-created emergency WO {auto_wo.wo_number} on {asset.name}", organization_id=asset.organization_id)
 
     audit(db, user, "condition_reading", "condition_reading", reading.id, f"Logged {metric}={val} {unit} ({reading_status}) on {asset.name}", organization_id=asset.organization_id)
@@ -5507,24 +5565,25 @@ def ingest_iot_telemetry(
         if status_str == "critical":
             existing_job = open_job_for(db, sns.asset_id)
             if not existing_job:
-                auto_wo_num = next_wo_number(db, sns.organization_id)
-                auto_wo = m.Job(
+                auto_wo = _insert_job_with_wo_retry(
+                    db,
+                    lambda wo_num: m.Job(
+                        organization_id=sns.organization_id,
+                        site_id=sns.site_id,
+                        wo_number=wo_num,
+                        type="repair",
+                        din_type="repair",
+                        asset_id=sns.asset_id,
+                        title=f"[IoT Alert] {sns.sensor_code}: {sns.metric} = {val} {sns.unit}",
+                        description=f"Auto-created from IoT sensor {sns.sensor_code} ({sns.gateway_id}). Value {val} {sns.unit} breached critical limit {breached_th} {sns.unit}.",
+                        priority="critical",
+                        status="approved",
+                        due_date=date.today(),
+                        created_by=user.id,
+                        loto_required=True,
+                    ),
                     organization_id=sns.organization_id,
-                    site_id=sns.site_id,
-                    wo_number=auto_wo_num,
-                    type="repair",
-                    din_type="repair",
-                    asset_id=sns.asset_id,
-                    title=f"[IoT Alert] {sns.sensor_code}: {sns.metric} = {val} {sns.unit}",
-                    description=f"Auto-created from IoT sensor {sns.sensor_code} ({sns.gateway_id}). Value {val} {sns.unit} breached critical limit {breached_th} {sns.unit}.",
-                    priority="critical",
-                    status="approved",
-                    due_date=date.today(),
-                    created_by=user.id,
-                    loto_required=True,
                 )
-                db.add(auto_wo)
-                db.flush()
                 audit(db, user, "auto_iot_wo", "job", auto_wo.id, f"IoT critical breach on {sns.sensor_code} created {auto_wo.wo_number}", organization_id=sns.organization_id)
 
         msg = f"{sns.sensor_code} ({aname}): {sns.metric} reached {val} {sns.unit} ({status_str.upper()} threshold: {breached_th})"
@@ -8144,36 +8203,37 @@ def convert_request_to_job(
     if existing:
         raise HTTPException(409, f"Equipment {asset.code} already has an open Work Order (#{existing.id}: {existing.title}).")
 
-    wo_number = next_wo_number(db, req.organization_id)
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower() or req.category in ("electrical", "safety")
     prio = (body.priority or req.severity or "high").strip()
 
     extra_notes = f"\n\n[Manager Triage Notes]: {body.notes.strip()}" if body.notes.strip() else ""
     desc = f"Converted from Operator Request {req.req_number} (Category: {req.category}, Machine Stopped: {'Yes' if req.machine_stopped else 'No'}).\n{req.description}{extra_notes}".strip()
 
-    job = m.Job(
+    job = _insert_job_with_wo_retry(
+        db,
+        lambda wo_num: m.Job(
+            organization_id=req.organization_id,
+            site_id=req.site_id,
+            wo_number=wo_num,
+            type="repair",
+            din_type="repair",
+            asset_id=asset.id,
+            title=req.title,
+            description=desc,
+            priority=prio,
+            status="approved" if body.assigned_to else "created",
+            estimated_hours=body.estimated_hours or 2.0,
+            due_date=body.due_date,
+            cost_centre_id=asset.cost_centre_id,
+            created_by=req.requested_by or user.id,
+            assigned_to=body.assigned_to or user.id,
+            loto_required=loto_req,
+            warranty_at_creation=asset.under_warranty,
+            breakdown_start_at=req.reported_down_at or req.created_at or utcnow(),
+            downtime_type="unplanned" if req.machine_stopped else "minor_stop",
+        ),
         organization_id=req.organization_id,
-        site_id=req.site_id,
-        wo_number=wo_number,
-        type="repair",
-        din_type="repair",
-        asset_id=asset.id,
-        title=req.title,
-        description=desc,
-        priority=prio,
-        status="approved" if body.assigned_to else "created",
-        estimated_hours=body.estimated_hours or 2.0,
-        due_date=body.due_date,
-        cost_centre_id=asset.cost_centre_id,
-        created_by=req.requested_by or user.id,
-        assigned_to=body.assigned_to or user.id,
-        loto_required=loto_req,
-        warranty_at_creation=asset.under_warranty,
-        breakdown_start_at=req.reported_down_at or req.created_at or utcnow(),
-        downtime_type="unplanned" if req.machine_stopped else "minor_stop",
     )
-    db.add(job)
-    db.flush()
 
     for b in asset.boms:
         db.add(m.JobPart(organization_id=req.organization_id, job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))

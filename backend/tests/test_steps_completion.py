@@ -634,3 +634,80 @@ def test_concurrent_pm_scheduler_creates_no_duplicate_wos(client):
     plan_wos = [j for j in jobs if f"[{plan['code']}]" in j["title"]]
     assert len(plan_wos) == 1
 
+
+def test_pm_scheduler_worker_thread_and_system_status_and_wo_collision_retry(client, superadmin, monkeypatch):
+    """Verify: (1) scheduler runs via asyncio.to_thread, (2) system-status exposes pm_scheduler, (3) wo_number collision retries cleanly."""
+    import asyncio
+    from app import main as app_main
+
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+
+    # 1. Worker-thread execution helper runs in asyncio.to_thread without blocking
+    sweep = asyncio.run(asyncio.to_thread(app_main._run_sweep_in_own_session))
+    assert "last_run_at" in sweep and sweep["last_run_at"] is not None
+
+    # 2. Admin system-status exposes pm_scheduler; /api/plans/scheduler-status keeps existing shape
+    sys_st = client.get("/api/admin/system-status", headers=superadmin)
+    assert sys_st.status_code == 200, sys_st.text
+    pm_st = sys_st.json()["pm_scheduler"]
+    for k in (
+        "enabled",
+        "interval_seconds",
+        "last_run_at",
+        "last_checked_plans",
+        "last_generated_wos",
+        "last_escalated_pms",
+    ):
+        assert k in pm_st
+
+    plan_st = client.get("/api/plans/scheduler-status", headers=manager)
+    assert plan_st.status_code == 200
+    assert {"enabled", "interval_seconds", "last_run_at", "last_checked_plans"} <= set(plan_st.json().keys())
+
+    # 3. Pre-insert a Job holding the next sequential wo_number -> create succeeds with the following number
+    blocker_asset = client.post("/api/assets", headers=manager, json={"name": "Collision Blocker Asset", "location_id": loc_id}).json()
+    target_asset = client.post("/api/assets", headers=manager, json={"name": "Collision Target Asset", "location_id": loc_id}).json()
+
+    yr = date.today().year
+    with _db.SessionLocal() as db:
+        seq = db.query(m.WorkOrderSequence).filter_by(organization_id=1, year=yr).first()
+        next_num_expected = (int(seq.last_number) if seq else 0) + 1
+        colliding_wo = f"WO-{yr}-{next_num_expected:04d}"
+        db.add(
+            m.Job(
+                organization_id=1,
+                site_id=1,
+                wo_number=colliding_wo,
+                type="repair",
+                din_type="repair",
+                asset_id=blocker_asset["id"],
+                title="Pre-inserted colliding WO",
+                status="closed",
+                created_by=1,
+            )
+        )
+        db.commit()
+
+    # Force first next_wo_number call to return colliding_wo (simulating concurrent race after select)
+    real_next = app_main.next_wo_number
+    calls = {"n": 0}
+
+    def racing_next(db, organization_id=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return colliding_wo
+        return real_next(db, organization_id)
+
+    monkeypatch.setattr(app_main, "next_wo_number", racing_next)
+    created = client.post(
+        "/api/jobs",
+        headers=manager,
+        json={"type": "repair", "asset_id": target_asset["id"], "title": "After Collision Retry"},
+    )
+    assert created.status_code == 201, created.text
+    assert calls["n"] >= 2
+    assert created.json()["wo_number"] != colliding_wo
+    assert created.json()["wo_number"] == f"WO-{yr}-{next_num_expected + 1:04d}"
+
+
