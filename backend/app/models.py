@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from sqlalchemy import String, Integer, Float, Boolean, DateTime, Date, ForeignKey, Text, CheckConstraint, JSON, Column, LargeBinary, UniqueConstraint
+from sqlalchemy import String, Integer, Float, Boolean, DateTime, Date, ForeignKey, Text, CheckConstraint, JSON, Column, LargeBinary, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from .db import Base, utcnow
 
@@ -116,6 +116,9 @@ class Asset(Base):
     Criticality: A (Critical/High risk), B (Important/Medium), C (Low risk/Run-to-failure)
     """
     __tablename__ = "assets"
+    __table_args__ = (
+        Index("ix_assets_org_code", "organization_id", "code"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     name: Mapped[str] = mapped_column(String(140))
@@ -255,6 +258,9 @@ class MaintenancePlan(Base):
     Auto-generates work orders on due threshold.
     """
     __tablename__ = "maintenance_plans"
+    __table_args__ = (
+        Index("ix_maintenance_plans_org_asset", "organization_id", "asset_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
@@ -507,6 +513,10 @@ class Job(Base):
     Lifecycle: created -> planned -> approved -> in_progress -> review -> closed
     """
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_org_status", "organization_id", "status"),
+        Index("ix_jobs_org_created_at", "organization_id", "created_at"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
@@ -701,6 +711,9 @@ class AuditLog(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_org_created_at", "organization_id", "created_at"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
@@ -757,6 +770,10 @@ class MaintenanceRequest(Base):
     Lifecycle: submitted -> converted | rejected
     """
     __tablename__ = "maintenance_requests"
+    __table_args__ = (
+        Index("ix_maintenance_requests_org_status", "organization_id", "status"),
+        Index("ix_maintenance_requests_org_created_at", "organization_id", "created_at"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     req_number: Mapped[str] = mapped_column(String(30), unique=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)

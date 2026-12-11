@@ -4,11 +4,14 @@ Ensures zero-downtime, safe, idempotent migrations run on every startup
 before any application models or superadmin initialization are accessed.
 Supports SQLite, PostgreSQL, and MySQL/MariaDB (MilesWeb hosting ready).
 """
+import logging
 from pathlib import Path
 from alembic.config import Config
 from alembic import command
 from sqlalchemy import inspect as sa_inspect, text as text_sql
 from .db import engine, DATABASE_URL
+
+_logger = logging.getLogger("cmms.migrations")
 
 
 def run_alembic_migrations():
@@ -21,9 +24,9 @@ def run_alembic_migrations():
             alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
             alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL)
             command.upgrade(alembic_cfg, "head")
-            print("[Migrations] Alembic upgrade head executed successfully.")
+            _logger.info("Alembic upgrade head executed successfully.")
     except Exception as e:
-        print(f"[Migrations] Note during alembic upgrade: {e}")
+        _logger.warning("Note during alembic upgrade: %s", e)
 
 
 def run_schema_self_heal():
@@ -49,9 +52,9 @@ def run_schema_self_heal():
                 if col_name not in existing_cols:
                     try:
                         conn.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
-                        print(f"[Migrations] Added missing column {table_name}.{col_name}")
+                        _logger.info("Added missing column %s.%s", table_name, col_name)
                     except Exception as ex:
-                        print(f"[Migrations] Notice adding {table_name}.{col_name}: {ex}")
+                        _logger.warning("Notice adding %s.%s: %s", table_name, col_name, ex)
 
         add_missing_columns("users", [
             ("organization_id", "INTEGER"),
@@ -83,20 +86,20 @@ def run_schema_self_heal():
                     text_sql("UPDATE users SET last_activity_at = :now WHERE last_activity_at IS NULL"),
                     {"now": now_val},
                 )
-            except Exception:
-                pass
+            except Exception as ex:
+                _logger.warning("Failed backfilling users.last_activity_at: %s", ex)
             try:
                 conn.execute(
                     text_sql("UPDATE users SET password_changed_at = :now WHERE password_changed_at IS NULL"),
                     {"now": now_val},
                 )
-            except Exception:
-                pass
+            except Exception as ex:
+                _logger.warning("Failed backfilling users.password_changed_at: %s", ex)
         if "security_settings" in existing_tables:
             try:
                 conn.exec_driver_sql("UPDATE security_settings SET lockout_minutes = 30 WHERE lockout_minutes IS NULL")
-            except Exception:
-                pass
+            except Exception as ex:
+                _logger.warning("Failed backfilling security_settings.lockout_minutes: %s", ex)
 
         add_missing_columns("assets", [
             ("organization_id", "INTEGER"),

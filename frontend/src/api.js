@@ -179,9 +179,12 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
   if (!res.ok) {
     let msg = data?.detail
     if (Array.isArray(msg)) msg = 'Please check the form: ' + msg.map((e) => e.loc?.slice(-1)[0]).join(', ')
-    const err = new Error(msg || `Something went wrong (${res.status}).`)
+    const baseMsg = msg || `Something went wrong (${res.status}).`
+    const finalMsg = data?.request_id ? `${baseMsg} (Ref: ${data.request_id})` : baseMsg
+    const err = new Error(finalMsg)
     err.status = res.status
     err.code = data?.code
+    err.requestId = data?.request_id
     throw err
   }
 

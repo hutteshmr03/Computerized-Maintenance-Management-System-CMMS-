@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from . import db as _db
 from .db import apply_pg_rls_context, get_db, utcnow
+from .logging_config import set_request_user_context
 from .models import AuditLog, PasswordHistory, SecuritySettings, User
 
 _logger = logging.getLogger("cmms.security")
@@ -504,6 +505,18 @@ def assert_same_tenant(user: User, record, *, allow_none: bool = False):
         else getattr(record, "organization_id", None)
     )
     if rec_org_id is None or int(rec_org_id) != org_id:
+        _logger.warning(
+            "event=tenant_violation user_id=%s org_id=%s model=%s record_id=%s",
+            getattr(user, "id", None),
+            org_id,
+            type(record).__name__,
+            getattr(record, "id", None),
+            extra={
+                "event": "tenant_violation",
+                "model": type(record).__name__,
+                "record_id": getattr(record, "id", None),
+            },
+        )
         raise HTTPException(404, "Resource not found.")
     return record
 
@@ -552,6 +565,10 @@ def current_user(
         raise HTTPException(401, "Your session has expired. Please log in again.")
     exp_ts = data.get("exp")
     if exp_ts is not None and now.replace(tzinfo=timezone.utc).timestamp() > float(exp_ts):
+        _logger.warning(
+            "event=session_expired reason=jwt_expired",
+            extra={"event": "session_expired"},
+        )
         raise HTTPException(
             401,
             "Your session has expired. Please log in again.",
@@ -562,6 +579,7 @@ def current_user(
         raise HTTPException(401, "Account not found.")
     if user.status == "inactive":
         raise HTTPException(403, "Your account has been deactivated.")
+    set_request_user_context(user.id, getattr(user, "organization_id", None))
     is_admin = is_admin_user(user)
     if not is_admin and not getattr(user, "organization_id", None):
         raise HTTPException(403, "Access denied: user has no assigned organization.")
@@ -574,6 +592,13 @@ def current_user(
     timeout_minutes = int(settings.get("session_timeout_minutes", 30) or 30)
     last_act = getattr(user, "last_activity_at", None)
     if last_act is not None and (now - last_act) > timedelta(minutes=timeout_minutes):
+        _logger.warning(
+            "event=session_expired user_id=%s org_id=%s timeout_minutes=%s",
+            user.id,
+            getattr(user, "organization_id", None),
+            timeout_minutes,
+            extra={"event": "session_expired"},
+        )
         already_audited = db.scalar(
             select(AuditLog.id).where(
                 AuditLog.action == "session_expired",

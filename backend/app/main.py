@@ -2,8 +2,10 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -26,6 +28,17 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from . import db as _db
 from . import models as m
 from .db import Base, SessionLocal, engine, get_db, utcnow
+from .logging_config import (
+    configure_logging,
+    get_last_hour_metrics,
+    get_request_context,
+    init_request_context,
+    record_5xx_error,
+    record_failed_login,
+    record_rate_limited,
+    reset_request_context,
+)
+from .sentry_init import init_sentry
 from .security import (
     CMMS_ENV,
     DEFAULT_BUILTIN_ROLES,
@@ -58,6 +71,12 @@ from .security import (
     verify_password,
     verify_sso_identity,
 )
+
+configure_logging()
+logger = logging.getLogger("cmms.api")
+_APP_STARTED_AT = time.monotonic()
+_APP_VERSION = "2.0.0"
+init_sentry(release=_APP_VERSION)
 
 UPLOAD_DIR = Path(os.getenv("CMMS_UPLOADS", "./uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -115,8 +134,8 @@ async def keep_alive_task():
             try:
                 async with httpx.AsyncClient(timeout=15.0) as client:
                     await client.get(ping_url)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Keep-alive ping to %s failed: %s", ping_url, exc)
         await asyncio.sleep(180)  # Ping every 3 minutes
 
 
@@ -125,6 +144,7 @@ async def lifespan(_app):
     # 1. Run migrations before any queries or superadmin initialization
     from .migrations import run_all_migrations
     run_all_migrations()
+    configure_logging()
     Base.metadata.create_all(engine)
 
     # 2. Ensure performance indexes
@@ -132,8 +152,8 @@ async def lifespan(_app):
         for idx in INDEXES_SQL:
             try:
                 conn.exec_driver_sql(idx)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Index statement failed (%s): %s", idx, exc)
         conn.commit()
 
     # 3. Seed initialization or role updates
@@ -207,6 +227,24 @@ def _password_reset_required_handler(_request: Request, _exc: PasswordResetRequi
         },
     )
 
+
+@app.exception_handler(Exception)
+def _unhandled_exception_handler(request: Request, _exc: Exception):
+    req_id, _uid, _oid = get_request_context()
+    if not req_id or req_id == "-":
+        req_id = uuid.uuid4().hex
+    logger.exception(
+        "Unhandled exception in route handler",
+        extra={"event": "unhandled_exception", "method": request.method, "path": request.url.path},
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Something went wrong on our side. Please try again or contact support.",
+            "request_id": req_id,
+        },
+    )
+
 def _resolve_cors_settings() -> tuple[list[str], bool]:
     """Parse CORS_ORIGINS; disallow '*' or empty list in production."""
     raw = (os.getenv("CORS_ORIGINS", "") or "").strip()
@@ -233,6 +271,7 @@ app.add_middleware(
     allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count", "X-Result-Truncated", "X-Request-ID", "X-Idempotent-Replay"],
 )
 
 _IDEMPOTENCY_TTL_HOURS = 24
@@ -251,7 +290,8 @@ def _get_redis_client():
     try:
         import redis  # type: ignore
         _REDIS_CLIENT = redis.Redis.from_url(redis_url, decode_responses=False)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Redis client initialization failed, falling back to DB/in-memory: %s", exc)
         _REDIS_CLIENT = None
     return _REDIS_CLIENT
 
@@ -391,6 +431,61 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+@app.middleware("http")
+async def request_id_and_access_log_middleware(request: Request, call_next):
+    """Outermost middleware: assign/echo X-Request-ID, track contextvars, catch unhandled errors, emit access log."""
+    incoming_id = (request.headers.get("X-Request-ID") or "").strip()
+    req_id = incoming_id if _REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex
+    ctx_tokens = init_request_context(req_id)
+    start = time.perf_counter()
+    try:
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "Unhandled exception during request",
+                extra={"event": "unhandled_exception", "method": request.method, "path": request.url.path},
+            )
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "detail": "Something went wrong on our side. Please try again or contact support.",
+                    "request_id": req_id,
+                },
+            )
+        status_code = response.status_code
+        response.headers["X-Request-ID"] = req_id
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        if status_code >= 500:
+            record_5xx_error()
+            log_level = logging.ERROR
+        elif status_code >= 400 and status_code not in (401, 404):
+            log_level = logging.WARNING
+        else:
+            log_level = logging.INFO
+        logger.log(
+            log_level,
+            "%s %s -> %s (%.2fms)",
+            request.method,
+            request.url.path,
+            status_code,
+            duration_ms,
+            extra={
+                "event": "http_access",
+                "method": request.method,
+                "path": request.url.path,
+                "status": status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        return response
+    finally:
+        reset_request_context(ctx_tokens)
+
+
 # ---------------------------------------------------------------- AUTH RATE LIMITING (Per-IP Failure Cap)
 AUTH_RATE_LIMIT_IP_MAX = 50
 AUTH_RATE_LIMIT_WINDOW_SEC = 300
@@ -441,6 +536,13 @@ def _check_ip_rate_limit(scope_name: str, request: Request) -> None:
             oldest = rds.zrange(r_key, 0, 0, withscores=True)
             earliest = float(oldest[0][1]) if oldest else now
             retry_after = max(1, int(math.ceil(earliest + AUTH_RATE_LIMIT_WINDOW_SEC - now)))
+            record_rate_limited()
+            logger.warning(
+                "event=rate_limited scope=%s retry_after=%s",
+                scope_name,
+                retry_after,
+                extra={"event": "rate_limited", "scope": scope_name, "retry_after": retry_after},
+            )
             raise HTTPException(
                 status_code=429,
                 detail=f"Too many failed attempts from this IP. Try again in {retry_after} seconds.",
@@ -453,6 +555,13 @@ def _check_ip_rate_limit(scope_name: str, request: Request) -> None:
         _AUTH_RATE_BUCKETS[bucket_key] = hits
         if len(hits) >= AUTH_RATE_LIMIT_IP_MAX:
             retry_after = max(1, int(math.ceil(hits[0] + AUTH_RATE_LIMIT_WINDOW_SEC - now)))
+            record_rate_limited()
+            logger.warning(
+                "event=rate_limited scope=%s retry_after=%s",
+                scope_name,
+                retry_after,
+                extra={"event": "rate_limited", "scope": scope_name, "retry_after": retry_after},
+            )
             raise HTTPException(
                 status_code=429,
                 detail=f"Too many failed attempts from this IP. Try again in {retry_after} seconds.",
@@ -544,7 +653,8 @@ def _check_magic_bytes(ext: str, header: bytes) -> bool:
 def _get_max_upload_bytes() -> int:
     try:
         mb = max(1, int((os.getenv("CMMS_MAX_UPLOAD_MB", "15") or "15").strip()))
-    except ValueError:
+    except ValueError as exc:
+        logger.warning("Invalid CMMS_MAX_UPLOAD_MB value, defaulting to 15: %s", exc)
         mb = 15
     return mb * 1024 * 1024
 
@@ -553,6 +663,11 @@ def save_validated_upload(file: UploadFile, prefix: str, allowed_exts: set[str])
     """Validate extension, magic bytes, emptiness, and chunked streaming size limit."""
     raw_ext = Path(file.filename or "").suffix.lower()
     if not raw_ext or raw_ext not in allowed_exts:
+        logger.warning(
+            "event=upload_rejected reason=unsupported_extension ext=%s",
+            raw_ext or "none",
+            extra={"event": "upload_rejected", "reason": "unsupported_extension"},
+        )
         raise HTTPException(
             415,
             f"Unsupported file type '{raw_ext or '(none)'}'. Allowed: {', '.join(sorted(allowed_exts))}.",
@@ -560,18 +675,33 @@ def save_validated_upload(file: UploadFile, prefix: str, allowed_exts: set[str])
 
     try:
         file.file.seek(0)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Upload stream seek(0) failed: %s", exc)
 
     chunk_size = 64 * 1024
     first_chunk = file.file.read(chunk_size)
     if not first_chunk:
+        logger.warning(
+            "event=upload_rejected reason=empty_file ext=%s",
+            raw_ext,
+            extra={"event": "upload_rejected", "reason": "empty_file"},
+        )
         raise HTTPException(400, "Uploaded file is empty.")
     if not _check_magic_bytes(raw_ext, first_chunk[:32]):
+        logger.warning(
+            "event=upload_rejected reason=magic_bytes_mismatch ext=%s",
+            raw_ext,
+            extra={"event": "upload_rejected", "reason": "magic_bytes_mismatch"},
+        )
         raise HTTPException(415, f"File content does not match declared '{raw_ext}' format.")
 
     max_bytes = _get_max_upload_bytes()
     if len(first_chunk) > max_bytes:
+        logger.warning(
+            "event=upload_rejected reason=size_exceeded limit_bytes=%s",
+            max_bytes,
+            extra={"event": "upload_rejected", "reason": "size_exceeded"},
+        )
         raise HTTPException(413, f"File too large. Maximum allowed upload size is {max_bytes // (1024 * 1024)} MB.")
 
     safe_name = f"{prefix}_{uuid.uuid4().hex}{raw_ext}"
@@ -588,6 +718,11 @@ def save_validated_upload(file: UploadFile, prefix: str, allowed_exts: set[str])
                 if total_size > max_bytes:
                     out.close()
                     dest.unlink(missing_ok=True)
+                    logger.warning(
+                        "event=upload_rejected reason=size_exceeded limit_bytes=%s",
+                        max_bytes,
+                        extra={"event": "upload_rejected", "reason": "size_exceeded"},
+                    )
                     raise HTTPException(
                         413,
                         f"File too large. Maximum allowed upload size is {max_bytes // (1024 * 1024)} MB.",
@@ -598,6 +733,7 @@ def save_validated_upload(file: UploadFile, prefix: str, allowed_exts: set[str])
         raise
     except Exception as exc:
         dest.unlink(missing_ok=True)
+        logger.exception("Failed saving validated upload")
         raise HTTPException(500, "Failed to save uploaded file.") from exc
 
     return safe_name, total_size
@@ -611,8 +747,16 @@ def serve_uploaded_file(
 ):
     """Serve uploaded files only with a valid HMAC-signed expiring URL."""
     if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        logger.warning(
+            "event=signed_url_rejected reason=invalid_filename",
+            extra={"event": "signed_url_rejected", "reason": "invalid_filename"},
+        )
         raise HTTPException(403, "Invalid or expired file link.")
     if not verify_file_signature(filename, exp, sig):
+        logger.warning(
+            "event=signed_url_rejected reason=invalid_or_expired_signature",
+            extra={"event": "signed_url_rejected", "reason": "invalid_or_expired_signature"},
+        )
         raise HTTPException(403, "Invalid or expired file link.")
 
     base_dir = UPLOAD_DIR.resolve()
@@ -634,6 +778,11 @@ def serve_uploaded_file(
     return FileResponse(path=target, media_type="application/octet-stream", headers=safe_headers)
 
 
+def _ping_database() -> None:
+    with engine.connect() as conn:
+        conn.exec_driver_sql("SELECT 1")
+
+
 @app.get("/health")
 @app.get("/api/health")
 def health_check():
@@ -641,9 +790,9 @@ def health_check():
     db_status = "connected"
     dialect = engine.dialect.name
     try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1")
-    except Exception:
+        _ping_database()
+    except Exception as exc:
+        logger.warning("Health check database ping failed: %s", exc)
         db_status = "error"
     return {
         "status": "ok" if db_status == "connected" else "degraded",
@@ -653,6 +802,110 @@ def health_check():
         "timestamp": utcnow().isoformat(),
         "keep_alive_every": "3min",
     }
+
+
+@app.get("/api/health/ready")
+def health_ready():
+    """Minimal unauthenticated readiness probe; returns HTTP 503 if DB ping fails."""
+    try:
+        _ping_database()
+        return {"status": "ok"}
+    except Exception as exc:
+        logger.warning("Readiness database ping failed: %s", exc)
+        return JSONResponse(status_code=503, content={"status": "degraded"})
+
+
+@app.get("/api/admin/system-status")
+def admin_system_status(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """Admin-only operational diagnostics: DB, schema revision, disk, Redis, uptime, 1h counters."""
+    if user.role not in ("admin", "super_admin"):
+        raise HTTPException(403, "Admin access required.")
+
+    db_ok = True
+    try:
+        _ping_database()
+    except Exception as exc:
+        logger.warning("System status DB check failed: %s", exc)
+        db_ok = False
+
+    schema_revision = "self-healed"
+    try:
+        with engine.connect() as conn:
+            res = conn.exec_driver_sql("SELECT version_num FROM alembic_version LIMIT 1").scalar()
+            if res:
+                schema_revision = str(res)
+    except Exception as exc:
+        logger.warning("Could not read alembic_version table: %s", exc)
+        schema_revision = "self-healed"
+
+    uploads_writable = os.access(UPLOAD_DIR, os.W_OK)
+    free_disk_mb = 0
+    try:
+        free_disk_mb = int(shutil.disk_usage(UPLOAD_DIR).free // (1024 * 1024))
+    except Exception as exc:
+        logger.warning("Failed reading upload disk usage: %s", exc)
+
+    redis_url = (os.getenv("REDIS_URL", "") or "").strip()
+    redis_status = "disabled"
+    if redis_url:
+        try:
+            rds = _get_redis_client()
+            if rds is not None and rds.ping():
+                redis_status = "ok"
+            else:
+                redis_status = "error"
+        except Exception as exc:
+            logger.warning("System status Redis ping failed: %s", exc)
+            redis_status = "error"
+
+    return {
+        "database_ok": db_ok,
+        "dialect": engine.dialect.name,
+        "schema_revision": schema_revision,
+        "uploads_writable": uploads_writable,
+        "free_disk_mb": free_disk_mb,
+        "disk_warning": free_disk_mb < 500,
+        "redis_status": redis_status,
+        "app_version": _APP_VERSION,
+        "uptime_seconds": round(time.monotonic() - _APP_STARTED_AT, 1),
+        "last_hour": get_last_hour_metrics(),
+    }
+
+
+DEFAULT_PAGE_LIMIT = 1000
+MAX_PAGE_LIMIT = 5000
+
+
+def paginate(
+    stmt,
+    db: Session,
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    default: int = DEFAULT_PAGE_LIMIT,
+    max_limit: int = MAX_PAGE_LIMIT,
+    endpoint: str = "",
+    unique_results: bool = False,
+):
+    """Apply LIMIT/OFFSET pagination, expose X-Total-Count, and warn/flag if default-truncated."""
+    total = db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+    caller_passed_limit = limit is not None
+    eff_limit = default if limit is None else max(1, min(int(limit), max_limit))
+    eff_offset = max(0, int(offset or 0))
+
+    response.headers["X-Total-Count"] = str(total)
+    if not caller_passed_limit and total > default:
+        response.headers["X-Result-Truncated"] = "true"
+        logger.warning(
+            "Result truncated for %s: returning first %d of %d rows",
+            endpoint or "list_endpoint",
+            default,
+            total,
+            extra={"event": "result_truncated", "endpoint": endpoint, "total": total},
+        )
+
+    res = db.scalars(stmt.limit(eff_limit).offset(eff_offset))
+    return list(res.unique()) if unique_results else list(res)
 
 
 # ---------------------------------------------------------------- helpers & auditing
@@ -1150,6 +1403,8 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
 
     if not user or not pw_ok:
         _record_ip_failure("login", request)
+        record_failed_login()
+        email_hash = hashlib.sha256(req_email.encode("utf-8")).hexdigest()[:8]
         if user:
             user.failed_logins += 1
             sec_data = get_security_settings_cached(db)
@@ -1164,11 +1419,29 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
                     unlock_at = now + timedelta(minutes=lockout_mins)
                     user.locked_until = unlock_at
                     msg_423 = f"Maximum login attempts reached. Account locked until {unlock_at.strftime('%Y-%m-%d %H:%M UTC')}. Please try again later or contact your system administrator to reset your password."
+                logger.warning(
+                    "event=account_locked user_id=%s email_hash=%s",
+                    user.id,
+                    email_hash,
+                    extra={"event": "account_locked", "email_hash": email_hash},
+                )
                 audit(db, user, "login_locked", "user", user.id, f"Account locked after {max_attempts} wrong attempts for {user.email}")
                 db.commit()
                 raise HTTPException(423, msg_423)
+            logger.warning(
+                "event=login_failed user_id=%s email_hash=%s",
+                user.id,
+                email_hash,
+                extra={"event": "login_failed", "email_hash": email_hash},
+            )
             audit(db, user, "login_failed", "user", user.id, f"Wrong password attempt for {user.email}")
             db.commit()
+        else:
+            logger.warning(
+                "event=login_failed email_hash=%s",
+                email_hash,
+                extra={"event": "login_failed", "email_hash": email_hash},
+            )
         raise HTTPException(401, "The email address or password you entered is not correct. Please check your credentials and try again.")
 
     if user.status == "inactive":
@@ -1184,6 +1457,12 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     pw_state = compute_password_expiry_state(user, sec_data, now=now)
     if pw_state["expired"]:
         user.must_reset_password = True
+        logger.warning(
+            "event=password_expired user_id=%s expiry_days=%s",
+            user.id,
+            pw_state["password_expiry_days"],
+            extra={"event": "password_expired"},
+        )
         audit(db, user, "password_expired", "user", user.id, f"Password expired after {pw_state['password_expiry_days']} days for {user.email}")
     audit(db, user, "login", "user", user.id, f"User {user.name} ({user.role}) logged in")
     db.commit()
@@ -1299,8 +1578,15 @@ def me(user: m.User = Depends(current_user), db: Session = Depends(get_db)):
 
 
 @app.get("/api/users")
-def list_users(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_users(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/users")
     return [
         {
             "id": u.id,
@@ -1309,7 +1595,7 @@ def list_users(db: Session = Depends(get_db), user: m.User = Depends(current_use
             "email": u.email,
             "contractor_company": u.contractor_company,
         }
-        for u in db.scalars(stmt)
+        for u in rows
     ]
 
 
@@ -1639,7 +1925,16 @@ def list_locations(db: Session = Depends(get_db), user: m.User = Depends(current
 
 
 @app.get("/api/assets")
-def list_assets(q: str = "", tier: str = "", utility_type: str = "", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_assets(
+    response: Response,
+    q: str = "",
+    tier: str = "",
+    utility_type: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     stmt = tenant_scope(
         select(m.Asset).options(joinedload(m.Asset.location), joinedload(m.Asset.cost_centre)),
         m.Asset,
@@ -1658,7 +1953,8 @@ def list_assets(q: str = "", tier: str = "", utility_type: str = "", db: Session
                 func.lower(m.Asset.category).like(like),
             )
         )
-    return [asset_dict(db, a) for a in db.scalars(stmt).unique()]
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/assets", unique_results=True)
+    return [asset_dict(db, a) for a in rows]
 
 
 class AssetIn(BaseModel):
@@ -2106,9 +2402,12 @@ def evaluate_pm_plans_logic(
 
 @app.get("/api/plans")
 def list_maintenance_plans(
+    response: Response,
     trigger_type: str = "",
     asset_id: int | None = None,
     active_only: bool = False,
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -2125,7 +2424,7 @@ def list_maintenance_plans(
         stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
     if active_only:
         stmt = stmt.where(m.MaintenancePlan.active == True)  # noqa: E712
-    plans = db.scalars(stmt).all()
+    plans = paginate(stmt, db, response, limit, offset, endpoint="/api/plans")
     return [plan_dict(db, p) for p in plans]
 
 
@@ -2143,7 +2442,8 @@ def get_pm_calendar(
             y_str, m_str = month.split("-")[:2]
             year_i, month_i = int(y_str), int(m_str)
             start_d = date(year_i, month_i, 1)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Invalid calendar month '%s', defaulting to current month: %s", month, exc)
             start_d = date(today.year, today.month, 1)
     else:
         start_d = date(today.year, today.month, 1)
@@ -2594,11 +2894,14 @@ class JobIn(BaseModel):
 
 @app.get("/api/jobs")
 def list_jobs(
+    response: Response,
     status: str = "",
     din_type: str = "",
     priority: str = "",
     asset_id: int | None = None,
     q: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -2630,7 +2933,7 @@ def list_jobs(
         like = f"%{q.lower()}%"
         stmt = stmt.where(or_(func.lower(m.Job.title).like(like), func.lower(m.Job.wo_number).like(like)))
 
-    rows = list(db.scalars(stmt).unique())
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/jobs", unique_results=True)
     return [job_dict(db, j, user) for j in rows]
 
 
@@ -3181,10 +3484,17 @@ def ensure_workforce_seeded(db: Session):
 
 
 @app.get("/api/shifts")
-def list_shifts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_shifts(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     ensure_workforce_seeded(db)
     db.commit()
-    shifts = db.scalars(tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code)).all()
+    stmt = tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code)
+    shifts = paginate(stmt, db, response, limit, offset, endpoint="/api/shifts")
     profiles = db.scalars(tenant_scope(select(m.TechnicianProfile), m.TechnicianProfile, user)).all()
     return [
         {
@@ -3893,35 +4203,41 @@ def create_warehouse(body: WarehouseIn, db: Session = Depends(get_db), user: m.U
 
 @app.get("/api/inventory/stock")
 def list_inventory_stock(
+    response: Response,
     warehouse_id: int | None = None,
     part_id: int | None = None,
     low_only: bool = False,
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
     ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
     db.commit()
-    stmt = tenant_scope(
-        select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse), joinedload(m.InventoryStock.part)),
-        m.InventoryStock,
-        user,
-    ).order_by(m.InventoryStock.warehouse_id, m.InventoryStock.part_id)
+    stmt = (
+        tenant_scope(
+            select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse), joinedload(m.InventoryStock.part)),
+            m.InventoryStock,
+            user,
+        )
+        .join(m.InventoryStock.part)
+        .join(m.InventoryStock.warehouse)
+        .order_by(m.InventoryStock.warehouse_id, m.InventoryStock.part_id)
+    )
     if warehouse_id:
         load_in_tenant(db, m.Warehouse, warehouse_id, user)
         stmt = stmt.where(m.InventoryStock.warehouse_id == warehouse_id)
     if part_id:
         load_in_tenant(db, m.SparePart, part_id, user)
         stmt = stmt.where(m.InventoryStock.part_id == part_id)
+    if low_only:
+        stmt = stmt.where(m.SparePart.stock <= m.SparePart.min_level)
 
-    rows = db.scalars(stmt).all()
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/inventory/stock")
     out = []
     for s in rows:
-        if not s.part or not s.warehouse:
-            continue
         avail = max(0, int(s.on_hand or 0) - int(s.reserved_qty or 0))
         is_low = s.part.stock <= s.part.min_level
-        if low_only and not is_low:
-            continue
         out.append({
             "id": s.id,
             "warehouse_id": s.warehouse_id,
@@ -3945,10 +4261,12 @@ def list_inventory_stock(
 
 @app.get("/api/inventory/transactions")
 def list_inventory_transactions(
+    response: Response,
     warehouse_id: int | None = None,
     part_id: int | None = None,
     tx_type: str = "",
-    limit: int = 100,
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -3960,7 +4278,7 @@ def list_inventory_transactions(
         ),
         m.InventoryTransaction,
         user,
-    ).order_by(m.InventoryTransaction.created_at.desc(), m.InventoryTransaction.id.desc()).limit(min(limit, 500))
+    ).order_by(m.InventoryTransaction.created_at.desc(), m.InventoryTransaction.id.desc())
     if warehouse_id:
         load_in_tenant(db, m.Warehouse, warehouse_id, user)
         stmt = stmt.where(
@@ -3975,7 +4293,7 @@ def list_inventory_transactions(
     if tx_type and tx_type != "all":
         stmt = stmt.where(m.InventoryTransaction.tx_type == tx_type)
 
-    txs = db.scalars(stmt).all()
+    txs = paginate(stmt, db, response, limit, offset, default=500, endpoint="/api/inventory/transactions")
     return [
         {
             "id": t.id,
@@ -4209,8 +4527,15 @@ def add_asset_bom_item(asset_id: int, body: dict, db: Session = Depends(get_db),
 
 # ---------------------------------------------------------------- PROCUREMENT WORKFLOW
 @app.get("/api/procurement/requests")
-def list_purchase_requests(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    reqs = db.scalars(tenant_scope(select(m.PurchaseRequest), m.PurchaseRequest, user).order_by(m.PurchaseRequest.created_at.desc())).all()
+def list_purchase_requests(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    stmt = tenant_scope(select(m.PurchaseRequest), m.PurchaseRequest, user).order_by(m.PurchaseRequest.created_at.desc())
+    reqs = paginate(stmt, db, response, limit, offset, endpoint="/api/procurement/requests")
     return [
         {
             "id": r.id,
@@ -4312,11 +4637,19 @@ def procurement_action(
 
 # ---------------------------------------------------------------- CONDITION MONITORING & AUTO-WORK ORDERS
 @app.get("/api/condition/readings")
-def list_condition_readings(asset_id: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_condition_readings(
+    response: Response,
+    asset_id: int | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     stmt = tenant_scope(select(m.ConditionReading), m.ConditionReading, user).order_by(m.ConditionReading.recorded_at.desc())
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.ConditionReading.asset_id == asset_id)
+    rows = paginate(stmt, db, response, limit, offset, default=50, endpoint="/api/condition/readings")
     return [
         {
             "id": r.id,
@@ -4331,7 +4664,7 @@ def list_condition_readings(asset_id: int | None = None, db: Session = Depends(g
             "recorded_at": r.recorded_at.isoformat(),
             "notes": r.notes,
         }
-        for r in db.scalars(stmt.limit(50))
+        for r in rows
     ]
 
 
@@ -4932,8 +5265,11 @@ def get_iot_dashboard(
 
 @app.get("/api/iot/alerts")
 def list_iot_alerts(
+    response: Response,
     status: str = "",
     severity: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -4947,7 +5283,7 @@ def list_iot_alerts(
         stmt = stmt.where(m.SensorAlert.status == status)
     if severity and severity != "all":
         stmt = stmt.where(m.SensorAlert.severity == severity)
-    alerts = db.scalars(stmt.limit(100)).all()
+    alerts = paginate(stmt, db, response, limit, offset, default=100, endpoint="/api/iot/alerts")
     return [
         {
             "id": a.id,
@@ -5146,9 +5482,12 @@ def ensure_sops_seeded(db: Session):
 
 @app.get("/api/documents")
 def list_all_documents(
+    response: Response,
     doc_type: str = "",
     asset_id: int | None = None,
     q: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -5156,24 +5495,34 @@ def list_all_documents(
     ensure_sops_seeded(db)
     db.commit()
 
-    stmt = tenant_scope(
-        select(m.AssetDocument).options(joinedload(m.AssetDocument.asset)),
-        m.AssetDocument,
-        user,
-    ).order_by(m.AssetDocument.uploaded_at.desc(), m.AssetDocument.id.desc())
+    stmt = (
+        tenant_scope(
+            select(m.AssetDocument).options(joinedload(m.AssetDocument.asset)),
+            m.AssetDocument,
+            user,
+        )
+        .outerjoin(m.AssetDocument.asset)
+        .order_by(m.AssetDocument.uploaded_at.desc(), m.AssetDocument.id.desc())
+    )
     if doc_type and doc_type != "all":
         stmt = stmt.where(m.AssetDocument.doc_type == doc_type)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.AssetDocument.asset_id == asset_id)
-
-    docs = db.scalars(stmt).all()
     ql = q.strip().lower()
-    items = []
-    for d in docs:
-        if ql and ql not in (d.title or "").lower() and ql not in (d.notes or "").lower() and ql not in (d.asset.name if d.asset else "").lower():
-            continue
-        items.append({
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.AssetDocument.title).like(like),
+                func.lower(m.AssetDocument.notes).like(like),
+                func.lower(m.Asset.name).like(like),
+            )
+        )
+
+    docs = paginate(stmt, db, response, limit, offset, endpoint="/api/documents")
+    items = [
+        {
             "id": d.id,
             "asset_id": d.asset_id,
             "asset_code": d.asset.code if d.asset else "",
@@ -5187,7 +5536,9 @@ def list_all_documents(
             "uploaded_by": d.uploaded_by,
             "uploaded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
             "notes": d.notes,
-        })
+        }
+        for d in docs
+    ]
 
     all_docs = db.scalars(tenant_scope(select(m.AssetDocument), m.AssetDocument, user)).all()
     all_sops = db.scalars(tenant_scope(select(m.SOPDocument), m.SOPDocument, user)).all()
@@ -5352,7 +5703,8 @@ def sop_workflow_action(
         try:
             minor = int(parts[-1]) + 1
             sop.version = f"{parts[0]}.{minor}"
-        except Exception:
+        except Exception as exc:
+            logger.warning("Could not parse SOP version '%s', appending .1: %s", sop.version, exc)
             sop.version = f"{sop.version}.1"
         sop.status = "draft"
     elif action == "archive":
@@ -5403,11 +5755,18 @@ def ensure_vendors_seeded(db: Session):
 
 
 @app.get("/api/vendors")
-def list_vendors(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_vendors(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     """SCR-048: Vendor Register."""
     ensure_vendors_seeded(db)
     db.commit()
-    vendors = db.scalars(tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code)).all()
+    stmt = tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code)
+    vendors = paginate(stmt, db, response, limit, offset, endpoint="/api/vendors")
     contracts = db.scalars(tenant_scope(select(m.Contract), m.Contract, user)).all()
     return [
         {
@@ -5490,13 +5849,20 @@ def update_vendor(vendor_id: int, body: dict, db: Session = Depends(get_db), use
 
 
 @app.get("/api/contracts")
-def list_contracts(contract_type: str = "", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_contracts(
+    response: Response,
+    contract_type: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     ensure_vendors_seeded(db)
     db.commit()
     stmt = tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user).order_by(m.Contract.end_date)
     if contract_type and contract_type != "all":
         stmt = stmt.where(m.Contract.contract_type == contract_type)
-    contracts = db.scalars(stmt).all()
+    contracts = paginate(stmt, db, response, limit, offset, endpoint="/api/contracts")
     today = date.today()
     out = []
     for c in contracts:
@@ -5739,8 +6105,15 @@ def contractor_assigned_jobs(db: Session = Depends(get_db), user: m.User = Depen
 
 # ---------------------------------------------------------------- USER MANAGEMENT & ROLES (Admin)
 @app.get("/api/admin/users")
-def admin_list_users(db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
-    users = db.scalars(tenant_scope(select(m.User), m.User, user).order_by(m.User.name)).all()
+def admin_list_users(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("user.manage")),
+):
+    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
+    users = paginate(stmt, db, response, limit, offset, endpoint="/api/admin/users")
     return [
         {
             "id": u.id,
@@ -5996,6 +6369,7 @@ def admin_delete_user(
         return {"message": f"User '{name}' deleted successfully."}
     except Exception as e:
         db.rollback()
+        logger.warning("Hard delete blocked for user_id=%s, archiving instead: %s", user_id, e)
         # If foreign key constraints prevent physical deletion due to historical work orders/audits,
         # deactivate the user instead to maintain audit compliance.
         target = db.get(m.User, user_id)
@@ -6004,7 +6378,7 @@ def admin_delete_user(
             audit(db, user, "archive_user", "user", target.id, f"Deactivated user {name} ({email}) to preserve compliance history.")
             db.commit()
             return {"message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history."}
-        raise HTTPException(500, f"Failed to delete user: {str(e)}")
+        raise HTTPException(500, "Failed to delete user.")
 
 
 # ---------------------------------------------------------------- CUSTOM ROLES MANAGEMENT (Admin)
@@ -6677,8 +7051,15 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
 
 # ---------------------------------------------------------------- TRANSFERS
 @app.get("/api/transfers")
-def list_transfers(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_transfers(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     stmt = tenant_scope(select(m.Transfer), m.Transfer, user).order_by(m.Transfer.created_at.desc())
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/transfers")
     return [
         {
             "id": t.id,
@@ -6689,7 +7070,7 @@ def list_transfers(db: Session = Depends(get_db), user: m.User = Depends(current
             "requested_by": user_name(db, t.requested_by),
             "created_at": t.created_at.isoformat(),
         }
-        for t in db.scalars(stmt)
+        for t in rows
     ]
 
 
@@ -6747,7 +7128,14 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
 
 # ---------------------------------------------------------------- AUDIT LOG & NOTIFICATIONS
 @app.get("/api/audit")
-def list_audit(q: str = "", db: Session = Depends(get_db), user: m.User = Depends(require("audit.view"))):
+def list_audit(
+    response: Response,
+    q: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("audit.view")),
+):
     stmt = tenant_scope(select(m.AuditLog), m.AuditLog, user).order_by(m.AuditLog.at.desc())
     if q:
         like = f"%{q.lower()}%"
@@ -6759,6 +7147,7 @@ def list_audit(q: str = "", db: Session = Depends(get_db), user: m.User = Depend
                 func.lower(m.AuditLog.detail).like(like),
             )
         )
+    rows = paginate(stmt, db, response, limit, offset, default=100, endpoint="/api/audit")
     return [
         {
             "id": a.id,
@@ -6771,20 +7160,36 @@ def list_audit(q: str = "", db: Session = Depends(get_db), user: m.User = Depend
             "before_state": a.before_state,
             "after_state": a.after_state,
         }
-        for a in db.scalars(stmt.limit(100))
+        for a in rows
     ]
 
 
 @app.get("/api/notifications")
-def get_notifications(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    notes = db.scalars(
-        tenant_scope(select(m.Notification).where(m.Notification.user_id == user.id), m.Notification, user)
-        .order_by(m.Notification.created_at.desc())
-        .limit(20)
-    ).all()
-    unread = sum(1 for n in notes if not n.read)
+def get_notifications(
+    response: Response,
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    base_stmt = tenant_scope(select(m.Notification).where(m.Notification.user_id == user.id), m.Notification, user)
+    unread = db.scalar(
+        tenant_scope(
+            select(func.count(m.Notification.id)).where(m.Notification.user_id == user.id, m.Notification.read == False),  # noqa: E712
+            m.Notification,
+            user,
+        )
+    ) or 0
+    notes = paginate(
+        base_stmt.order_by(m.Notification.created_at.desc()),
+        db,
+        response,
+        limit,
+        offset,
+        endpoint="/api/notifications",
+    )
     return {
-        "unread": unread,
+        "unread": int(unread),
         "items": [
             {"id": n.id, "message": n.message, "link": n.link, "read": n.read, "at": n.created_at.isoformat()}
             for n in notes
@@ -6850,9 +7255,12 @@ def calibration_dict(c: m.Calibration) -> dict:
 
 @app.get("/api/calibrations")
 def list_calibrations(
+    response: Response,
     asset_id: int | None = None,
     due_within_days: int | None = None,
     due_soon: bool = False,
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -6864,7 +7272,8 @@ def list_calibrations(
         days = due_within_days or 30
         cutoff = date.today() + timedelta(days=days)
         stmt = stmt.where(m.Calibration.next_due_date <= cutoff)
-    return [calibration_dict(c) for c in db.scalars(stmt)]
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/calibrations")
+    return [calibration_dict(c) for c in rows]
 
 
 @app.post("/api/calibrations", status_code=201)
@@ -7064,8 +7473,11 @@ def request_dict(db: Session, req: m.MaintenanceRequest) -> dict:
 
 @app.get("/api/requests")
 def list_maintenance_requests(
+    response: Response,
     status: str = "",
     asset_id: int | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -7079,7 +7491,7 @@ def list_maintenance_requests(
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenanceRequest.asset_id == asset_id)
-    rows = db.scalars(stmt).all()
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/requests")
     return [request_dict(db, r) for r in rows]
 
 
@@ -7359,9 +7771,12 @@ def breakdown_summary_dict(db: Session, job: m.Job) -> dict:
 
 @app.get("/api/breakdowns")
 def list_breakdown_register(
+    response: Response,
     status: str = "",
     asset_id: int | None = None,
     downtime_type: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -7378,17 +7793,8 @@ def list_breakdown_register(
     if downtime_type and downtime_type != "all":
         stmt = stmt.where(m.Job.downtime_type == downtime_type)
 
-    jobs = db.scalars(stmt).all()
+    jobs = db.scalars(stmt).unique().all()
     items = [breakdown_summary_dict(db, j) for j in jobs]
-
-    if status == "active":
-        filtered = [x for x in items if x["status"] in OPEN_STATES]
-    elif status == "needs_rca":
-        filtered = [x for x in items if not x["rca_completed"]]
-    elif status == "closed":
-        filtered = [x for x in items if x["status"] in ("completed", "closed")]
-    else:
-        filtered = items
 
     total_breakdowns = len(items)
     active_breakdowns = sum(1 for x in items if x["status"] in OPEN_STATES)
@@ -7397,6 +7803,20 @@ def list_breakdown_register(
     avg_mttr_hours = round(sum(x["mttr_minutes"] for x in closed_items) / 60.0 / max(1, len(closed_items)), 2) if closed_items else 0.0
     rca_done_count = sum(1 for x in items if x["rca_completed"])
     rca_completed_pct = round((rca_done_count / max(1, total_breakdowns)) * 100.0, 1) if total_breakdowns else 100.0
+
+    filtered_stmt = stmt
+    if status == "active":
+        filtered_stmt = filtered_stmt.where(m.Job.status.in_(OPEN_STATES))
+    elif status == "needs_rca":
+        filtered_stmt = filtered_stmt.where(
+            or_(m.Job.root_cause_analysis == "", m.Job.root_cause_analysis.is_(None)),
+            or_(m.Job.corrective_action == "", m.Job.corrective_action.is_(None)),
+        )
+    elif status == "closed":
+        filtered_stmt = filtered_stmt.where(m.Job.status.in_(("completed", "closed")))
+
+    paged_jobs = paginate(filtered_stmt, db, response, limit, offset, unique_results=True, endpoint="/api/breakdowns")
+    filtered = [breakdown_summary_dict(db, j) for j in paged_jobs]
 
     return {
         "summary": {

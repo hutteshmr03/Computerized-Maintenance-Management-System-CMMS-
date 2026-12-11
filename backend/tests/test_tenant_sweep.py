@@ -27,6 +27,8 @@ from app.security import hash_password
 GLOBAL_ALLOWLIST_ROUTES = {
     ("GET", "/health"),
     ("GET", "/api/health"),
+    ("GET", "/api/health/ready"),
+    ("GET", "/api/admin/system-status"),
     ("POST", "/api/login"),
     ("POST", "/api/auth/sso/callback"),
     ("POST", "/api/auth/reset-password"),

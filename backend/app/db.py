@@ -1,8 +1,11 @@
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
+
+_logger = logging.getLogger("cmms.db")
 
 try:
     from dotenv import load_dotenv
@@ -13,7 +16,7 @@ try:
     else:
         load_dotenv()
 except ImportError:
-    pass
+    _logger.debug("python-dotenv not installed; relying on process environment variables.")
 
 
 def normalize_database_url(url: str) -> str:
@@ -84,8 +87,8 @@ def apply_pg_rls_context(db_session, org_id: int | None, is_admin: bool) -> None
                 ),
                 {"org": str(int(org_id)) if org_id else "", "adm": "true" if is_admin else "false"},
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.warning("Failed to apply PostgreSQL RLS context: %s", exc)
 
 
 @event.listens_for(SessionLocal, "after_begin")

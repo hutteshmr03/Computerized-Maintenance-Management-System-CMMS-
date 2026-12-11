@@ -83,6 +83,16 @@ Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_ap
   2. Adjust `connect-src` / `img-src` / `font-src` if a custom API or CDN origin is added.
   3. Rename the header key from `Content-Security-Policy-Report-Only` to `Content-Security-Policy` in `vercel.json` and `frontend/vercel.json` and redeploy.
 
+### Observability, Request IDs & How to Find an Error from a Ref ID
+
+- Every API response includes an `X-Request-ID` header. When an unexpected 500 error occurs, the UI displays `(Ref: <request_id>)` (for example, `(Ref: 4f9c2a1b8e7d...)`).
+- **How to trace an error from a Ref ID**:
+  1. Copy the hexadecimal ID inside `(Ref: ...)` from the user's error message.
+  2. Search your backend host logs (Render / server stdout) for `"request_id": "<id>"` (production JSON logs) or `[req=<id> ...]` (development text logs) — sensitive fields (`sig=`, `token=`, passwords, raw failed-login emails) are automatically redacted/hashed.
+  3. If `SENTRY_DSN` is enabled, search Sentry by tag `request_id:<id>` (events carry `request_id` and `organization_id` tags with headers/cookies/bodies/query strings stripped).
+  4. Admins can also call `GET /api/admin/system-status` for database connectivity, schema revision, disk space, Redis status, uptime, and last-1h failed login / rate-limit / 5xx counts.
+- Environment variables: `CMMS_LOG_LEVEL` (default `INFO`), `CMMS_LOG_FORMAT` (`text` or `json`, defaults to `json` in production), `SENTRY_DSN` (optional), `SENTRY_TRACES_RATE` (default `0`).
+
 ---
 
 ## Project structure
