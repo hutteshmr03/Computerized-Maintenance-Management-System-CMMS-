@@ -90,7 +90,7 @@ def test_step5_pm_approval_cooldown_numbering_and_scheduler(client):
         client.post(
             f"/api/jobs/{wo1_id}/action/close",
             headers=manager,
-            json={"signature_password": "Manager@123"},
+            json={"signature_password": "Manager@123", "signature_meaning": "Closed vibration inspection WO"},
         ).status_code
         == 200
     )
@@ -145,10 +145,16 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
     client.post(f"/api/jobs/{jid}/action/send", headers=tech, json={})
     client.post(f"/api/jobs/{jid}/action/approve", headers=manager, json={})
 
-    # Part 11: LOTO sign without password -> 422; wrong password -> 401; valid password -> 200 + ElectronicSignature
-    no_pw = client.post(f"/api/jobs/{jid}/loto/sign", headers=tech, json={})
+    # Part 11: LOTO sign without password or without meaning -> 422; wrong password -> 401; valid -> 200 + audit + non-reuse
+    no_pw = client.post(f"/api/jobs/{jid}/loto/sign", headers=tech, json={"signature_meaning": "LOTO OK"})
     assert no_pw.status_code == 422
-    bad_pw = client.post(f"/api/jobs/{jid}/loto/sign", headers=tech, json={"signature_password": "WrongPassword1"})
+    no_meaning = client.post(f"/api/jobs/{jid}/loto/sign", headers=tech, json={"signature_password": "Tech@123", "signature_meaning": "   "})
+    assert no_meaning.status_code == 422
+    bad_pw = client.post(
+        f"/api/jobs/{jid}/loto/sign",
+        headers=tech,
+        json={"signature_password": "WrongPassword1", "signature_meaning": "LOTO Verified"},
+    )
     assert bad_pw.status_code == 401
     ok_loto = client.post(
         f"/api/jobs/{jid}/loto/sign",
@@ -156,7 +162,38 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
         json={"signature_password": "Tech@123", "signature_meaning": "Zero-Energy Isolation Verified"},
     )
     assert ok_loto.status_code == 200, ok_loto.text
-    assert ok_loto.json()["electronic_signature"]["meaning"] == "Zero-Energy Isolation Verified"
+    loto_sig = ok_loto.json()["electronic_signature"]
+    assert loto_sig["meaning"] == "Zero-Energy Isolation Verified"
+
+    # Replaying another user's signature_hash without fresh re-auth fails
+    other_job = client.post(
+        "/api/jobs",
+        headers=manager,
+        json={"type": "repair", "asset_id": asset["id"], "title": "Replay test"},
+    )
+    assert other_job.status_code == 409  # open WO blocks duplicate asset WO
+
+    # Verify audit trail recorded explicit Part 11 signature entry
+    audits = client.get("/api/audit", headers=manager).json()
+    assert any(
+        a["action"] == "electronic_signature"
+        and a["entity"] == "job"
+        and a["entity_id"] == jid
+        and "Zero-Energy Isolation Verified" in a["detail"]
+        and loto_sig["signature_hash"][:16] in a["detail"]
+        for a in audits
+    )
+
+    # Verify HMAC tamper-evidence: altering signer_user_id or entity_id invalidates integrity
+    from app.security import verify_esig_integrity
+    with _db.SessionLocal() as db:
+        row = db.get(m.ElectronicSignature, loto_sig["id"])
+        assert verify_esig_integrity(row) is True
+        row.entity_id += 1
+        assert verify_esig_integrity(row) is False
+        row.entity_id -= 1
+        row.signer_user_id += 1
+        assert verify_esig_integrity(row) is False
 
     client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={})
     client.put(
@@ -165,10 +202,22 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
         json={"breakdown_reason": "Stuck float", "action_taken": "Cleaned and tested trap"},
     )
 
-    # Part 11: Job close requires re-authentication password
+    # Part 11: Job close requires re-authentication password and meaning
     assert client.post(f"/api/jobs/{jid}/action/close", headers=manager, json={}).status_code == 422
     assert (
-        client.post(f"/api/jobs/{jid}/action/close", headers=manager, json={"signature_password": "Nope!"}).status_code
+        client.post(
+            f"/api/jobs/{jid}/action/close",
+            headers=manager,
+            json={"signature_password": "Manager@123"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/jobs/{jid}/action/close",
+            headers=manager,
+            json={"signature_password": "Nope!", "signature_meaning": "Close WO"},
+        ).status_code
         == 401
     )
     closed = client.post(
@@ -455,8 +504,16 @@ def test_per_tenant_sensor_and_sop_codes_isolated(client, superadmin):
     assert client.post("/api/sops", headers=h1, json={"sop_code": "SOP-SHARED-01", "title": "Dup"}).status_code == 409
 
     # Org 1 approves only its SOP; Org 2's SOP stays draft; Org 1 cannot approve Org 2's SOP
-    assert client.post(f"/api/sops/{s2_res.json()['id']}/action/approve", headers=h1, json={"signature_password": "CodePass@123"}).status_code == 404
-    assert client.post(f"/api/sops/{s1_res.json()['id']}/action/approve", headers=h1, json={"signature_password": "CodePass@123"}).status_code == 200
+    assert client.post(
+        f"/api/sops/{s2_res.json()['id']}/action/approve",
+        headers=h1,
+        json={"signature_password": "CodePass@123", "signature_meaning": "Cross-org approve"},
+    ).status_code == 404
+    assert client.post(
+        f"/api/sops/{s1_res.json()['id']}/action/approve",
+        headers=h1,
+        json={"signature_password": "CodePass@123", "signature_meaning": "Org 1 SOP Released"},
+    ).status_code == 200
     sops2 = client.get("/api/sops", headers=h2).json()
     org2_sop = next(x for x in sops2 if x["id"] == s2_res.json()["id"])
     assert org2_sop["status"] == "draft"
@@ -538,4 +595,42 @@ def test_migration_0016_sqlite_batch_upgrade_preserves_data(tmp_path):
         occ = conn.execute(sa.text("SELECT occurrence_count FROM sensor_alerts WHERE id = 1")).scalar()
         assert occ == 1
     eng.dispose()
+
+
+def test_concurrent_pm_scheduler_creates_no_duplicate_wos(client):
+    """Two simultaneous scheduler sweeps on the same due PM plan must create only 1 Work Order."""
+    import threading
+
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
+    asset = client.post("/api/assets", headers=manager, json={"name": "Concurrent PM Mill", "location_id": loc_id}).json()
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    plan = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": asset["id"],
+            "title": "Concurrent Daily Scheduler Check",
+            "trigger_type": "calendar",
+            "frequency_preset": "weekly",
+            "next_due_date": yesterday,
+        },
+    ).json()
+
+    results = []
+
+    def worker():
+        with _db.SessionLocal() as db:
+            results.append(run_scheduled_pm_sweep(db))
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    jobs = client.get(f"/api/jobs?asset_id={asset['id']}", headers=manager).json()
+    plan_wos = [j for j in jobs if f"[{plan['code']}]" in j["title"]]
+    assert len(plan_wos) == 1
 

@@ -69,6 +69,8 @@ def upgrade() -> None:
                 batch.add_column(sa.Column("condition_cooldown_hours", sa.Integer(), server_default="24", nullable=False))
             if "last_triggered_at" not in mp_cols:
                 batch.add_column(sa.Column("last_triggered_at", sa.DateTime(), nullable=True))
+            if "trigger_seq" not in mp_cols:
+                batch.add_column(sa.Column("trigger_seq", sa.Integer(), server_default="0", nullable=False))
             if "requires_approval" not in mp_cols:
                 batch.add_column(
                     sa.Column(
@@ -200,5 +202,6 @@ def downgrade() -> None:
         batch.drop_column("require_part11_esig")
     with op.batch_alter_table("maintenance_plans") as batch:
         batch.drop_column("requires_approval")
+        batch.drop_column("trigger_seq")
         batch.drop_column("last_triggered_at")
         batch.drop_column("condition_cooldown_hours")

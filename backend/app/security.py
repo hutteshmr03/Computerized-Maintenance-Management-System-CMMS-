@@ -696,32 +696,38 @@ def verify_and_record_esig(
     required = bool(sec.get("require_part11_esig", True))
     data = payload or {}
     sig_pw = str(data.get("signature_password") or "")
-    meaning = str(data.get("signature_meaning") or default_meaning).strip() or default_meaning
+    raw_meaning = data.get("signature_meaning")
+    meaning = str(raw_meaning or "").strip()
     notes = str(data.get("signature_notes") or "").strip()[:240]
 
-    if required and not sig_pw:
-        raise HTTPException(
-            422,
-            "Electronic signature required (21 CFR Part 11): please re-enter your password and confirm signature meaning.",
-        )
-
-    if sig_pw:
-        if not verify_password(sig_pw, user.password_hash):
-            _logger.warning(
-                "event=esig_failed user_id=%s entity_type=%s entity_id=%s action=%s",
-                user.id,
-                entity_type,
-                entity_id,
-                action,
-                extra={"event": "esig_failed"},
+    if required:
+        if not sig_pw or not meaning:
+            raise HTTPException(
+                422,
+                "Electronic signature required (21 CFR Part 11): both signature_password and signature_meaning are required.",
             )
-            raise HTTPException(401, "Electronic signature verification failed: incorrect password.")
-    elif not required:
+    elif not sig_pw:
         return None
+    elif not meaning:
+        meaning = default_meaning
+
+    if not verify_password(sig_pw, user.password_hash):
+        _logger.warning(
+            "event=esig_failed user_id=%s entity_type=%s entity_id=%s action=%s",
+            user.id,
+            entity_type,
+            entity_id,
+            action,
+            extra={"event": "esig_failed"},
+        )
+        raise HTTPException(401, "Electronic signature verification failed: incorrect password.")
 
     signed_at = current_utc_now()
     org_id = int(organization_id or getattr(user, "organization_id", None) or 1)
-    canonical = f"{org_id}:{entity_type}:{entity_id}:{action}:{meaning}:{user.id}:{signed_at.isoformat()}"
+    canonical = (
+        f"{org_id}:{entity_type}:{entity_id}:{action}:{meaning}:"
+        f"{user.id}:{user.role}:{signed_at.isoformat()}"
+    )
     sig_hash = hmac.new(SECRET.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
     esig = ElectronicSignature(
@@ -741,4 +747,31 @@ def verify_and_record_esig(
     )
     db.add(esig)
     db.flush()
+    db.add(
+        AuditLog(
+            organization_id=org_id,
+            user_name=user.name or user.email,
+            action="electronic_signature",
+            entity=entity_type,
+            entity_id=entity_id,
+            detail=(
+                f"Part 11 E-Signature #{esig.id} ({action}) by {esig.signer_name} "
+                f"[{esig.signer_role}] | meaning='{esig.meaning}' | sig={esig.signature_hash[:16]}"
+            ),
+            at=signed_at,
+        )
+    )
+    db.flush()
     return esig
+
+
+def verify_esig_integrity(esig: ElectronicSignature) -> bool:
+    """Recompute HMAC binding over record, signer, meaning, and timestamp to prevent reuse/tampering."""
+    if not esig or not esig.signed_at or not esig.signature_hash:
+        return False
+    canonical = (
+        f"{esig.organization_id}:{esig.entity_type}:{esig.entity_id}:{esig.action}:{esig.meaning}:"
+        f"{esig.signer_user_id}:{esig.signer_role}:{esig.signed_at.isoformat()}"
+    )
+    expected = hmac.new(SECRET.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, esig.signature_hash)

@@ -31,7 +31,7 @@ def _advance_job_to_in_progress(client, worker_headers, manager_headers, job_dic
         assert client.post(
             f"/api/jobs/{jid}/loto/sign",
             headers=worker_headers,
-            json={"signature_password": worker_password},
+            json={"signature_password": worker_password, "signature_meaning": "LOTO Isolation Verified"},
         ).status_code == 200
     r_start = client.post(f"/api/jobs/{jid}/action/start", headers=worker_headers, json={})
     assert r_start.status_code == 200, r_start.text

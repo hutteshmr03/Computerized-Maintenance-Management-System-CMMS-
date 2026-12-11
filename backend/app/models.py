@@ -313,6 +313,7 @@ class MaintenancePlan(Base):
     next_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     last_escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     escalation_count: Mapped[int] = mapped_column(Integer, default=0)
+    trigger_seq: Mapped[int] = mapped_column(Integer, default=0)
     priority: Mapped[str] = mapped_column(String(10), default="medium")
     estimated_hours: Mapped[float] = mapped_column(Float, default=2.0)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

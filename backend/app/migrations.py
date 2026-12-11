@@ -140,6 +140,7 @@ def run_schema_self_heal():
             ("last_triggered_at", ts_type),
             ("last_escalated_at", ts_type),
             ("escalation_count", "INTEGER DEFAULT 0"),
+            ("trigger_seq", "INTEGER DEFAULT 0"),
             ("requires_approval", bool_false_def),
         ])
 

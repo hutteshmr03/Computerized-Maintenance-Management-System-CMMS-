@@ -89,7 +89,11 @@ def test_full_lifecycle_and_stock_deduction(client, superadmin, tech, manager):
     assert client.post(f"/api/jobs/{jid}/action/close", headers=tech, json={}).status_code == 422
     client.put(f"/api/jobs/{jid}/work", headers=tech,
                json={"breakdown_reason": "Blown fuse", "action_taken": "Replaced", "labour_hours": 2, "labour_rate": 100})
-    done = client.post(f"/api/jobs/{jid}/action/close", headers=tech, json={"signature_password": "Tech@123"}).json()
+    done = client.post(
+        f"/api/jobs/{jid}/action/close",
+        headers=tech,
+        json={"signature_password": "Tech@123", "signature_meaning": "Verified fuse replacement"},
+    ).json()
     assert done["status"] == "completed"
     assert done["total_cost"] == 4 * 15 + 2 * 100
 

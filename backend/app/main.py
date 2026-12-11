@@ -140,6 +140,7 @@ async def keep_alive_task():
         await asyncio.sleep(180)  # Ping every 3 minutes
 
 
+_PM_SWEEP_LOCK = threading.Lock()
 _PM_SCHEDULER_STATE: dict = {
     "last_run_at": None,
     "last_checked_plans": 0,
@@ -150,36 +151,37 @@ _PM_SCHEDULER_STATE: dict = {
 
 def run_scheduled_pm_sweep(db: Session) -> dict:
     """Evaluate due PM plans & escalate overdue PMs across every active organization."""
-    orgs = db.scalars(select(m.Organization).where(m.Organization.is_active == True).order_by(m.Organization.id.asc())).all()  # noqa: E712
-    fallback_actor = db.scalar(
-        select(m.User).where(m.User.role.in_(("super_admin", "admin")), m.User.status != "inactive").order_by(m.User.id.asc())
-    )
-    total_checked = 0
-    total_generated = 0
-    total_escalated = 0
-    for org in orgs:
-        org_actor = db.scalar(
-            select(m.User)
-            .where(
-                m.User.organization_id == org.id,
-                m.User.role.in_(("maintenance_manager", "admin", "super_admin", "maintenance_engineer")),
-                m.User.status != "inactive",
-            )
-            .order_by(m.User.id.asc())
-        ) or fallback_actor
-        if not org_actor:
-            continue
-        res = evaluate_pm_plans_logic(db, org_actor, organization_id=org.id, include_escalation=True)
-        total_checked += int(res.get("checked_plans", 0))
-        total_generated += len(res.get("generated_wos", []))
-        total_escalated += len(res.get("escalated_pms", []))
-        db.commit()
+    with _PM_SWEEP_LOCK:
+        orgs = db.scalars(select(m.Organization).where(m.Organization.is_active == True).order_by(m.Organization.id.asc())).all()  # noqa: E712
+        fallback_actor = db.scalar(
+            select(m.User).where(m.User.role.in_(("super_admin", "admin")), m.User.status != "inactive").order_by(m.User.id.asc())
+        )
+        total_checked = 0
+        total_generated = 0
+        total_escalated = 0
+        for org in orgs:
+            org_actor = db.scalar(
+                select(m.User)
+                .where(
+                    m.User.organization_id == org.id,
+                    m.User.role.in_(("maintenance_manager", "admin", "super_admin", "maintenance_engineer")),
+                    m.User.status != "inactive",
+                )
+                .order_by(m.User.id.asc())
+            ) or fallback_actor
+            if not org_actor:
+                continue
+            res = evaluate_pm_plans_logic(db, org_actor, organization_id=org.id, include_escalation=True)
+            total_checked += int(res.get("checked_plans", 0))
+            total_generated += len(res.get("generated_wos", []))
+            total_escalated += len(res.get("escalated_pms", []))
+            db.commit()
 
-    _PM_SCHEDULER_STATE["last_run_at"] = utcnow().isoformat()
-    _PM_SCHEDULER_STATE["last_checked_plans"] = total_checked
-    _PM_SCHEDULER_STATE["last_generated_wos"] = total_generated
-    _PM_SCHEDULER_STATE["last_escalated_pms"] = total_escalated
-    return dict(_PM_SCHEDULER_STATE)
+        _PM_SCHEDULER_STATE["last_run_at"] = utcnow().isoformat()
+        _PM_SCHEDULER_STATE["last_checked_plans"] = total_checked
+        _PM_SCHEDULER_STATE["last_generated_wos"] = total_generated
+        _PM_SCHEDULER_STATE["last_escalated_pms"] = total_escalated
+        return dict(_PM_SCHEDULER_STATE)
 
 
 def _pm_scheduler_interval_seconds() -> int:
@@ -2403,6 +2405,25 @@ def _condition_breached(value: float, operator_str: str, threshold: float) -> bo
     return value >= threshold
 
 
+def _claim_plan_trigger(db: Session, plan: m.MaintenancePlan) -> bool:
+    """Atomically claim a plan trigger slot using trigger_seq CAS to block concurrent duplicate WOs."""
+    cur_seq = int(getattr(plan, "trigger_seq", 0) or 0)
+    res = db.execute(
+        update(m.MaintenancePlan)
+        .where(
+            m.MaintenancePlan.id == plan.id,
+            func.coalesce(m.MaintenancePlan.trigger_seq, 0) == cur_seq,
+        )
+        .values(trigger_seq=cur_seq + 1)
+    )
+    if (res.rowcount or 0) == 0:
+        return False
+    plan.trigger_seq = cur_seq + 1
+    if open_wo_for_plan(db, plan.id):
+        return False
+    return True
+
+
 def evaluate_pm_plans_logic(
     db: Session,
     user: m.User,
@@ -2439,7 +2460,7 @@ def evaluate_pm_plans_logic(
         trigger = (plan.trigger_type or "calendar").strip().lower()
 
         if trigger == "calendar" and plan.next_due_date and plan.next_due_date <= today:
-            if not existing_open:
+            if not existing_open and _claim_plan_trigger(db, plan):
                 was_overdue = plan.next_due_date < today
                 due_was = plan.next_due_date
                 wo = _generate_wo_from_plan(
@@ -2463,7 +2484,7 @@ def evaluate_pm_plans_logic(
         elif trigger == "running_hours" and plan.interval_hours and plan.interval_hours > 0:
             baseline = float(plan.last_reading_value or 0.0)
             elapsed = float(asset.running_hours or 0.0) - baseline
-            if elapsed >= float(plan.interval_hours) and not existing_open:
+            if elapsed >= float(plan.interval_hours) and not existing_open and _claim_plan_trigger(db, plan):
                 wo = _generate_wo_from_plan(
                     db,
                     plan,
@@ -2483,7 +2504,7 @@ def evaluate_pm_plans_logic(
             cooldown_h = int(getattr(plan, "condition_cooldown_hours", 24) if getattr(plan, "condition_cooldown_hours", None) is not None else 24)
             last_trig = getattr(plan, "last_triggered_at", None)
             in_cooldown = bool(cooldown_h > 0 and last_trig and (now - last_trig).total_seconds() < cooldown_h * 3600)
-            if latest_reading and _condition_breached(float(latest_reading.value), op, float(plan.condition_threshold)) and not existing_open and not in_cooldown:
+            if latest_reading and _condition_breached(float(latest_reading.value), op, float(plan.condition_threshold)) and not existing_open and not in_cooldown and _claim_plan_trigger(db, plan):
                 wo = _generate_wo_from_plan(
                     db,
                     plan,
@@ -2495,7 +2516,7 @@ def evaluate_pm_plans_logic(
 
         elif trigger == "event" and event_name:
             plan_evt = (getattr(plan, "event_trigger", "") or "").strip().lower()
-            if plan_evt == event_name.strip().lower() and not existing_open:
+            if plan_evt == event_name.strip().lower() and not existing_open and _claim_plan_trigger(db, plan):
                 wo = _generate_wo_from_plan(
                     db,
                     plan,
