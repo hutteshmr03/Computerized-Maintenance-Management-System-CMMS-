@@ -17,7 +17,6 @@ import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, update, delete
@@ -46,13 +45,16 @@ from .security import (
     is_admin_user,
     load_in_tenant,
     make_token,
+    password_needs_rehash,
     push_password_history,
     require,
     require_tenant_org_id,
     resolve_create_org,
     resolve_create_site,
+    signed_file_url,
     tenant_scope,
     validate_new_password_strength,
+    verify_file_signature,
     verify_password,
     verify_sso_identity,
 )
@@ -374,6 +376,21 @@ async def offline_sync_idempotency_middleware(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    """Apply hardened HTTP security headers on every response."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    if (os.getenv("CMMS_ENV", CMMS_ENV) or "development").strip().lower() == "production":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
 # ---------------------------------------------------------------- AUTH RATE LIMITING (Per-IP Failure Cap)
 AUTH_RATE_LIMIT_IP_MAX = 50
 AUTH_RATE_LIMIT_WINDOW_SEC = 300
@@ -499,7 +516,122 @@ def get_uat_readiness(db: Session = Depends(get_db), user: m.User = Depends(curr
         },
     }
 
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+DOCUMENT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".docx", ".xlsx"}
+_INLINE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+
+
+def _check_magic_bytes(ext: str, header: bytes) -> bool:
+    if ext in (".jpg", ".jpeg"):
+        return header.startswith(b"\xff\xd8\xff")
+    if ext == ".png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext == ".webp":
+        return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+    if ext == ".pdf":
+        return header.startswith(b"%PDF")
+    if ext in (".docx", ".xlsx"):
+        return header.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+    return False
+
+
+def _get_max_upload_bytes() -> int:
+    try:
+        mb = max(1, int((os.getenv("CMMS_MAX_UPLOAD_MB", "15") or "15").strip()))
+    except ValueError:
+        mb = 15
+    return mb * 1024 * 1024
+
+
+def save_validated_upload(file: UploadFile, prefix: str, allowed_exts: set[str]) -> tuple[str, int]:
+    """Validate extension, magic bytes, emptiness, and chunked streaming size limit."""
+    raw_ext = Path(file.filename or "").suffix.lower()
+    if not raw_ext or raw_ext not in allowed_exts:
+        raise HTTPException(
+            415,
+            f"Unsupported file type '{raw_ext or '(none)'}'. Allowed: {', '.join(sorted(allowed_exts))}.",
+        )
+
+    try:
+        file.file.seek(0)
+    except Exception:
+        pass
+
+    chunk_size = 64 * 1024
+    first_chunk = file.file.read(chunk_size)
+    if not first_chunk:
+        raise HTTPException(400, "Uploaded file is empty.")
+    if not _check_magic_bytes(raw_ext, first_chunk[:32]):
+        raise HTTPException(415, f"File content does not match declared '{raw_ext}' format.")
+
+    max_bytes = _get_max_upload_bytes()
+    if len(first_chunk) > max_bytes:
+        raise HTTPException(413, f"File too large. Maximum allowed upload size is {max_bytes // (1024 * 1024)} MB.")
+
+    safe_name = f"{prefix}_{uuid.uuid4().hex}{raw_ext}"
+    dest = UPLOAD_DIR / safe_name
+    total_size = len(first_chunk)
+    try:
+        with dest.open("wb") as out:
+            out.write(first_chunk)
+            while True:
+                chunk = file.file.read(chunk_size)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_bytes:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(
+                        413,
+                        f"File too large. Maximum allowed upload size is {max_bytes // (1024 * 1024)} MB.",
+                    )
+                out.write(chunk)
+    except HTTPException:
+        dest.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(500, "Failed to save uploaded file.") from exc
+
+    return safe_name, total_size
+
+
+@app.get("/uploads/{filename}")
+def serve_uploaded_file(
+    filename: str,
+    exp: str | None = Query(default=None),
+    sig: str | None = Query(default=None),
+):
+    """Serve uploaded files only with a valid HMAC-signed expiring URL."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise HTTPException(403, "Invalid or expired file link.")
+    if not verify_file_signature(filename, exp, sig):
+        raise HTTPException(403, "Invalid or expired file link.")
+
+    base_dir = UPLOAD_DIR.resolve()
+    target = (base_dir / filename).resolve()
+    if target.parent != base_dir or not target.is_file():
+        raise HTTPException(404, "File not found.")
+
+    ext = target.suffix.lower()
+    safe_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=300",
+    }
+    inline_mime = _INLINE_MEDIA_TYPES.get(ext)
+    if inline_mime:
+        safe_headers["Content-Disposition"] = f'inline; filename="{target.name}"'
+        return FileResponse(path=target, media_type=inline_mime, headers=safe_headers)
+
+    safe_headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+    return FileResponse(path=target, media_type="application/octet-stream", headers=safe_headers)
 
 
 @app.get("/health")
@@ -899,7 +1031,7 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "photos": [
             {
                 "id": p.id,
-                "url": f"/uploads/{p.filename}",
+                "url": signed_file_url(p.filename),
                 "note": p.note,
                 "at": p.created_at.isoformat(),
             }
@@ -1046,6 +1178,8 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     user.failed_logins = 0
     user.locked_until = None
     user.last_activity_at = now
+    if password_needs_rehash(user.password_hash):
+        user.password_hash = hash_password(body.password)
     sec_data = get_security_settings_cached(db)
     pw_state = compute_password_expiry_state(user, sec_data, now=now)
     if pw_state["expired"]:
@@ -1612,7 +1746,7 @@ def asset_detail(asset_id: int, db: Session = Depends(get_db), user: m.User = De
             "doc_type": d.doc_type,
             "version": d.version,
             "filename": d.filename,
-            "url": f"/uploads/{d.filename}",
+            "url": signed_file_url(d.filename),
             "uploaded_by": d.uploaded_by,
             "uploaded_at": d.uploaded_at.isoformat(),
         }
@@ -3688,11 +3822,7 @@ def upload_job_photo(
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
 
-    ext = Path(file.filename or "").suffix or ".jpg"
-    filename = f"wo_{job.id}_{uuid.uuid4().hex[:8]}{ext}"
-    dest = UPLOAD_DIR / filename
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+    filename, _ = save_validated_upload(file, f"wo_{job.id}", PHOTO_EXTENSIONS)
 
     p = m.JobPhoto(organization_id=job.organization_id, job_id=job.id, filename=filename, note=note)
     db.add(p)
@@ -4882,7 +5012,7 @@ def list_asset_documents(asset_id: int, db: Session = Depends(get_db), user: m.U
             "doc_type": d.doc_type,
             "version": d.version,
             "filename": d.filename,
-            "url": f"/uploads/{d.filename}",
+            "url": signed_file_url(d.filename),
             "file_size_bytes": d.file_size_bytes,
             "uploaded_by": d.uploaded_by,
             "uploaded_at": d.uploaded_at.isoformat(),
@@ -4905,13 +5035,7 @@ def upload_asset_document(
 ):
     asset = load_in_tenant(db, m.Asset, asset_id, user)
 
-    ext = Path(file.filename or "").suffix or ".pdf"
-    safe_name = f"doc_{asset.id}_{uuid.uuid4().hex[:8]}{ext}"
-    dest = UPLOAD_DIR / safe_name
-    size = 0
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
-        size = dest.stat().st_size
+    safe_name, size = save_validated_upload(file, f"doc_{asset.id}", DOCUMENT_EXTENSIONS)
 
     doc = m.AssetDocument(
         organization_id=asset.organization_id,
@@ -4928,7 +5052,7 @@ def upload_asset_document(
     db.add(doc)
     audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.name}", organization_id=asset.organization_id)
     db.commit()
-    return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
+    return {"id": doc.id, "title": doc.title, "version": doc.version, "url": signed_file_url(safe_name)}
 
 
 # ---------------------------------------------------------------- DOCUMENT REGISTER & SOP VAULT (SCR-053, SCR-054)
@@ -5058,7 +5182,7 @@ def list_all_documents(
             "doc_type": d.doc_type,
             "version": d.version,
             "filename": d.filename,
-            "url": f"/uploads/{d.filename}",
+            "url": signed_file_url(d.filename),
             "file_size_bytes": d.file_size_bytes,
             "uploaded_by": d.uploaded_by,
             "uploaded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
@@ -5095,12 +5219,7 @@ def upload_central_document(
         raise HTTPException(403, "Not authorized to upload controlled documents.")
     asset = load_in_tenant(db, m.Asset, asset_id, user)
 
-    ext = Path(file.filename or "").suffix or ".pdf"
-    safe_name = f"doc_{asset.id}_{uuid.uuid4().hex[:8]}{ext}"
-    dest = UPLOAD_DIR / safe_name
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
-    size = dest.stat().st_size
+    safe_name, size = save_validated_upload(file, f"doc_{asset.id}", DOCUMENT_EXTENSIONS)
 
     doc = m.AssetDocument(
         organization_id=asset.organization_id,
@@ -5118,7 +5237,7 @@ def upload_central_document(
     db.flush()
     audit(db, user, "upload_document", "asset_document", doc.id, f"Uploaded {doc.title} (v{doc.version}) for {asset.code}", organization_id=asset.organization_id)
     db.commit()
-    return {"id": doc.id, "title": doc.title, "version": doc.version, "url": f"/uploads/{safe_name}"}
+    return {"id": doc.id, "title": doc.title, "version": doc.version, "url": signed_file_url(safe_name)}
 
 
 @app.get("/api/sops")
@@ -6928,7 +7047,7 @@ def request_dict(db: Session, req: m.MaintenanceRequest) -> dict:
         "machine_stopped": bool(req.machine_stopped),
         "reported_down_at": req.reported_down_at.isoformat() if req.reported_down_at else None,
         "photo_filename": req.photo_filename or "",
-        "photo_url": f"/uploads/{req.photo_filename}" if req.photo_filename else None,
+        "photo_url": signed_file_url(req.photo_filename) if req.photo_filename else None,
         "status": req.status,
         "requested_by": req.requested_by,
         "requester_name": (requester.full_name or requester.name) if requester else "Operator",
@@ -7029,11 +7148,7 @@ def upload_request_photo(
 ):
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
 
-    ext = Path(file.filename or "").suffix or ".jpg"
-    filename = f"req_{req.id}_{uuid.uuid4().hex[:8]}{ext}"
-    dest = UPLOAD_DIR / filename
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+    filename, _ = save_validated_upload(file, f"req_{req.id}", PHOTO_EXTENSIONS)
 
     req.photo_filename = filename
     audit(db, user, "upload_request_photo", "maintenance_request", req.id, f"Attached photo {filename} to {req.req_number}", organization_id=req.organization_id)

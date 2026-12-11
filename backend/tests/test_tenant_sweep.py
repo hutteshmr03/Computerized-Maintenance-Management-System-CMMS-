@@ -42,6 +42,7 @@ GLOBAL_ALLOWLIST_ROUTES = {
     ("GET", "/api/security-settings/impact"),
     ("PUT", "/api/security-settings"),
     ("POST", "/api/organizations"),
+    ("GET", "/uploads/{filename}"),  # signature-protected
 }
 
 TENANT_SCOPED_ROUTES = {
@@ -473,7 +474,7 @@ def test_all_registered_routes_classified_for_tenancy():
     for route in app.routes:
         if not isinstance(route, APIRoute):
             continue
-        if route.path == "/health" or route.path.startswith("/api/"):
+        if route.path == "/health" or route.path.startswith("/api/") or route.path.startswith("/uploads/"):
             for method in route.methods:
                 if method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
                     discovered.add((method, route.path))

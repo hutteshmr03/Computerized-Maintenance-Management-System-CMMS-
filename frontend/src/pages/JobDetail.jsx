@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { api } from '../api'
+import { api, resolveUrl } from '../api'
 import { useAuth } from '../auth.jsx'
 import {
   CriticalityBadge,
@@ -563,8 +563,8 @@ export default function JobDetail() {
             <div className="photos" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px' }}>
               {job.photos.map((p) => (
                 <figure key={p.id} style={{ margin: 0 }}>
-                  <a href={p.url} target="_blank" rel="noreferrer">
-                    <img src={p.url} alt={p.note || 'Photo'} style={{ width: '100%', borderRadius: '4px', height: '100px', objectFit: 'cover' }} />
+                  <a href={resolveUrl(p.url)} target="_blank" rel="noreferrer">
+                    <img src={resolveUrl(p.url)} alt={p.note || 'Photo'} style={{ width: '100%', borderRadius: '4px', height: '100px', objectFit: 'cover' }} />
                   </a>
                   <figcaption className="small muted">{p.note}</figcaption>
                 </figure>

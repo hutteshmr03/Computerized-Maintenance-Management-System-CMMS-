@@ -494,10 +494,11 @@ def test_operator_maintenance_request_portal_lifecycle(client, superadmin, manag
     photo_res = client.post(
         f"/api/requests/{req_id}/photo",
         headers=prod_h,
-        files={"file": ("motor_fault.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+        files={"file": ("motor_fault.jpg", b"\xff\xd8\xff\xe0fake-jpeg-bytes", "image/jpeg")},
     )
     assert photo_res.status_code == 200
     assert photo_res.json()["photo_url"].startswith("/uploads/")
+    assert "sig=" in photo_res.json()["photo_url"]
 
     # 4. Non-manager (technician) cannot triage/convert
     forbidden = client.post(

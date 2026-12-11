@@ -42,6 +42,42 @@ def _resolve_jwt_secret() -> tuple[str, str]:
 CMMS_ENV, SECRET = _resolve_jwt_secret()
 ALGO = "HS256"
 bearer = HTTPBearer(auto_error=False)
+_FILE_SIGNING_KEY = hmac.new(SECRET.encode("utf-8"), b"file-url-v1", hashlib.sha256).digest()
+
+
+def get_file_url_ttl_minutes() -> int:
+    try:
+        return max(1, int((os.getenv("CMMS_FILE_URL_TTL_MIN", "480") or "480").strip()))
+    except ValueError:
+        return 480
+
+
+def sign_file_token(filename: str, exp: int) -> str:
+    msg = f"{filename}:{int(exp)}".encode("utf-8")
+    return hmac.new(_FILE_SIGNING_KEY, msg, hashlib.sha256).hexdigest()
+
+
+def signed_file_url(filename: str) -> str:
+    if not filename:
+        return ""
+    now_ts = int(current_utc_now().replace(tzinfo=timezone.utc).timestamp())
+    exp = now_ts + get_file_url_ttl_minutes() * 60
+    sig = sign_file_token(filename, exp)
+    return f"/uploads/{filename}?exp={exp}&sig={sig}"
+
+
+def verify_file_signature(filename: str, exp_raw: str | int | None, sig: str | None) -> bool:
+    if not filename or exp_raw is None or not sig:
+        return False
+    try:
+        exp = int(exp_raw)
+    except (TypeError, ValueError):
+        return False
+    now_ts = int(current_utc_now().replace(tzinfo=timezone.utc).timestamp())
+    if exp < now_ts:
+        return False
+    expected = sign_file_token(filename, exp)
+    return hmac.compare_digest(expected, str(sig))
 
 
 def current_utc_now() -> datetime:
@@ -363,17 +399,58 @@ DEFAULT_BUILTIN_ROLES = [
 ]
 
 
-def hash_password(password: str, salt: str | None = None) -> str:
-    salt = salt or secrets.token_hex(8)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 120_000).hex()
-    return f"{salt}${digest}"
+def get_pbkdf2_iterations() -> int:
+    try:
+        return max(1000, int((os.getenv("CMMS_PBKDF2_ITERATIONS", "600000") or "600000").strip()))
+    except ValueError:
+        return 600_000
+
+
+def hash_password(password: str, salt: str | None = None, iterations: int | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    iters = int(iterations) if iterations is not None else get_pbkdf2_iterations()
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iters).hex()
+    return f"pbkdf2_sha256${iters}${salt}${digest}"
 
 
 def verify_password(password: str, stored: str) -> bool:
-    if "$" not in stored:
+    if not stored or "$" not in stored:
         return False
-    salt, _ = stored.split("$", 1)
-    return hmac.compare_digest(hash_password(password, salt), stored)
+    if stored.startswith("pbkdf2_sha256$"):
+        parts = stored.split("$")
+        if len(parts) != 4:
+            return False
+        _, iter_str, salt, expected = parts
+        try:
+            iters = int(iter_str)
+        except ValueError:
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), iters
+        ).hex()
+        return hmac.compare_digest(candidate, expected)
+    # Legacy format: "<salt>$<digest>" with 120,000 iterations
+    parts = stored.split("$", 1)
+    if len(parts) != 2:
+        return False
+    salt, expected = parts
+    candidate = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    ).hex()
+    return hmac.compare_digest(candidate, expected)
+
+
+def password_needs_rehash(stored: str) -> bool:
+    if not stored or not stored.startswith("pbkdf2_sha256$"):
+        return True
+    parts = stored.split("$")
+    if len(parts) != 4:
+        return True
+    try:
+        iters = int(parts[1])
+    except ValueError:
+        return True
+    return iters < get_pbkdf2_iterations()
 
 
 def make_token(user: User) -> str:

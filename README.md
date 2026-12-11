@@ -74,6 +74,15 @@ Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_ap
 - `render.yaml` launches `uvicorn app.main:app --host 0.0.0.0 --port $PORT` directly without pre-running `alembic upgrade head`.
 - `app.main` runs `run_all_migrations()` and `Base.metadata.create_all(engine)` inside its FastAPI `lifespan`, so the app boots and initializes schema cleanly on an empty database (whereas standalone `alembic upgrade head` on an empty DB fails at revision `0002` with `NoSuchTableError: users`). For pre-existing PostgreSQL databases managed via Alembic, create/stamp tables before upgrading.
 
+### Signed File Uploads, Hashing & Security Headers
+
+- Uploaded files are validated by extension and magic bytes (`CMMS_MAX_UPLOAD_MB`, default `15`), assigned UUID filenames, and served via `GET /uploads/{filename}` with expiring HMAC signatures (`CMMS_FILE_URL_TTL_MIN`, default `480`).
+- Passwords use `pbkdf2_sha256$<iterations>$<salt>$<digest>` (`CMMS_PBKDF2_ITERATIONS`, default `600000`), upgrading legacy hashes silently on login.
+- **Content Security Policy (Vercel)**: `vercel.json` and `frontend/vercel.json` currently ship `Content-Security-Policy-Report-Only`. Before switching to enforcing mode:
+  1. Deploy and browse all workflows (login, QR camera scanner, reports/charts, file previews/downloads) while watching the browser DevTools Console for any CSP violation warnings.
+  2. Adjust `connect-src` / `img-src` / `font-src` if a custom API or CDN origin is added.
+  3. Rename the header key from `Content-Security-Policy-Report-Only` to `Content-Security-Policy` in `vercel.json` and `frontend/vercel.json` and redeploy.
+
 ---
 
 ## Project structure
@@ -111,11 +120,11 @@ cmms-poc/
 
 ```bash
 cd backend
-pip install pytest httpx --break-system-packages
+pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-All 20 tests should pass. They cover: login/lockout, role menus, one-open-job rule, full job lifecycle with stock deduction, reject/revise, edit-only-in-created, stock limits, scheduled jobs needing due dates, asset transfers, low-stock alerts, MTBF formula, downtime report, audit log, notifications, and dashboard per role.
+All tests (core business rules, multi-tenant sweep, UAT suite, security hardening, session/password policy, and file/header checks) should pass.
 
 ---
 

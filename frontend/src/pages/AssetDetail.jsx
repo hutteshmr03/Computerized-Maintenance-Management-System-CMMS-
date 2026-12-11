@@ -1,7 +1,7 @@
 import { useState, useRef } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { QRCodeSVG } from 'qrcode.react'
-import { api } from '../api'
+import { api, resolveUrl } from '../api'
 import { useAuth } from '../auth.jsx'
 import {
   CriticalityBadge,
@@ -297,7 +297,7 @@ export default function AssetDetail() {
                           <div className="small muted">{fmtDate(d.uploaded_at)}</div>
                         </td>
                         <td style={{ textAlign: 'right' }}>
-                          <a href={d.url} target="_blank" rel="noreferrer" className="btn small">
+                          <a href={resolveUrl(d.url)} target="_blank" rel="noreferrer" className="btn small">
                             Download 📥
                           </a>
                         </td>
