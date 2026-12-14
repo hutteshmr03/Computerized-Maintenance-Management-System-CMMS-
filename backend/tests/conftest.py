@@ -13,13 +13,31 @@ os.environ.setdefault("CMMS_PM_SCHEDULER_DISABLED", "1")
 import pytest
 from fastapi.testclient import TestClient
 
+from sqlalchemy import text
+
+from app.db import Base, IS_SQLITE, engine
 from app.main import app
 
 
 @pytest.fixture(scope="session")
 def client():
-    with TestClient(app) as c:
-        yield c
+    try:
+        with TestClient(app) as c:
+            yield c
+    finally:
+        # Clean test rows after a non-SQLite test session so consecutive runs
+        # on the same Postgres/MySQL DB start from a clean slate while preserving schema.
+        if os.getenv("CMMS_ENV") == "test" and not IS_SQLITE:
+            engine.dispose()
+            preparer = engine.dialect.identifier_preparer
+            table_names = ", ".join(preparer.quote(t.name) for t in reversed(Base.metadata.sorted_tables))
+            if table_names:
+                with engine.begin() as conn:
+                    if engine.dialect.name == "postgresql":
+                        conn.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+                    else:
+                        for t in reversed(Base.metadata.sorted_tables):
+                            conn.execute(t.delete())
 
 
 def login(client, email, password):

@@ -24,7 +24,9 @@ def normalize_database_url(url: str) -> str:
     if not url:
         return "sqlite:///./cmms.db"
     if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql://", 1)
+        return url.replace("postgres://", "postgresql+psycopg2://", 1)
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+psycopg2://", 1)
     if url.startswith("mysql://"):
         return url.replace("mysql://", "mysql+pymysql://", 1)
     return url

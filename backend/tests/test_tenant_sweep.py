@@ -12,6 +12,7 @@ programmatically sweeps EVERY route registered on FastAPI `app.routes`, verifies
 """
 from datetime import date, timedelta
 import json
+import uuid
 import pytest
 from fastapi.routing import APIRoute
 
@@ -446,14 +447,16 @@ def two_tenant_fixture(client):
                 "transfer_id": transfer.id,
             }
 
-        org_a = _seed_tenant("ORGA")
-        org_b = _seed_tenant("ORGB")
+        run_id = uuid.uuid4().hex[:5].upper()
+        org_a = _seed_tenant(f"OA{run_id}")
+        org_b = _seed_tenant(f"OB{run_id}")
 
+        null_email = f"nullorg_{run_id.lower()}@cmms.test"
         null_org_user = m.User(
             name="Null Org Worker",
             full_name="Null Org Worker",
-            username="nullorg_worker",
-            email="nullorg@cmms.test",
+            username=f"nullorg_{run_id.lower()}",
+            email=null_email,
             password_hash=hash_password("NullOrg@123"),
             role="technician",
             organization_id=None,
@@ -469,7 +472,7 @@ def two_tenant_fixture(client):
         "org_b": org_b,
         "headers_a": login(client, org_a["email"], "Sweep@123"),
         "headers_b": login(client, org_b["email"], "Sweep@123"),
-        "headers_null_org": login(client, "nullorg@cmms.test", "NullOrg@123"),
+        "headers_null_org": login(client, null_email, "NullOrg@123"),
     }
 
 
@@ -497,24 +500,25 @@ def test_route_sweep_get_and_detail_isolation(client, two_tenant_fixture):
     org_b = two_tenant_fixture["org_b"]
     hb = two_tenant_fixture["headers_b"]
 
+    t = org_a["tag"]
     orga_sentinels = [
-        "ORGA SENTINEL",
-        "ORG-ORGA",
+        f"{t} SENTINEL",
+        f"ORG-{t}",
         org_a["asset_code"],
-        "WO-ORGA-01",
-        "SKU-ORGA-01",
-        "AMC-ORGA-01",
-        "PM-ORGA-01",
-        "PR-ORGA-01",
-        "REQ-ORGA-01",
-        "WH-ORGA",
-        "SNS-ORGA-01",
-        "VND-ORGA",
-        "SOP-ORGA-01",
-        "CAL-ORGA-01",
-        "CC-ORGA",
-        "SHF-ORGA",
-        "SITE-ORGA",
+        f"WO-{t}-01",
+        f"SKU-{t}-01",
+        f"AMC-{t}-01",
+        f"PM-{t}-01",
+        f"PR-{t}-01",
+        f"REQ-{t}-01",
+        f"WH-{t}",
+        f"SNS-{t}-01",
+        f"VND-{t}",
+        f"SOP-{t}-01",
+        f"CAL-{t}-01",
+        f"CC-{t}",
+        f"SHF-{t}",
+        f"SITE-{t}",
     ]
 
     path_params_a = {
@@ -661,11 +665,12 @@ def test_auto_stamp_ignores_client_organization_id(client, two_tenant_fixture):
     org_a = two_tenant_fixture["org_a"]
     org_b = two_tenant_fixture["org_b"]
     hb = two_tenant_fixture["headers_b"]
+    uid = uuid.uuid4().hex[:6].upper()
 
     r_part = client.post(
         "/api/parts",
         headers=hb,
-        json={"sku": "SKU-STAMP-B1", "name": "Auto Stamped Part", "stock": 2, "organization_id": org_a["org_id"]},
+        json={"sku": f"SKU-STAMP-{uid}", "name": "Auto Stamped Part", "stock": 2, "organization_id": org_a["org_id"]},
     )
     assert r_part.status_code == 201, r_part.text
     part_id = r_part.json()["id"]
@@ -673,7 +678,7 @@ def test_auto_stamp_ignores_client_organization_id(client, two_tenant_fixture):
     r_site = client.post(
         "/api/sites",
         headers=hb,
-        json={"organization_id": org_a["org_id"], "code": "SITE-STAMP-B", "name": "Stamped B Site"},
+        json={"organization_id": org_a["org_id"], "code": f"SITE-STAMP-{uid}", "name": "Stamped B Site"},
     )
     assert r_site.status_code == 201, r_site.text
     assert r_site.json()["organization_id"] == org_b["org_id"]

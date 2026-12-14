@@ -88,12 +88,13 @@ jobs:
           python - <<'PY'
           import os
           from sqlalchemy import create_engine, text
+          from sqlalchemy.orm import Session
           from alembic.config import Config
           from alembic import command
-          from app.db import Base
-          import app.models  # noqa: F401
+          from app.db import Base, normalize_database_url
+          import app.models as m
 
-          owner_url = os.environ["DATABASE_URL"]
+          owner_url = normalize_database_url(os.environ["DATABASE_URL"])
           eng = create_engine(owner_url)
           with eng.begin() as conn:
               conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
@@ -109,11 +110,24 @@ jobs:
               conn.execute(text("GRANT USAGE ON SCHEMA public TO cmms_app"))
               conn.execute(text("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cmms_app"))
               conn.execute(text("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cmms_app"))
-              conn.execute(text("INSERT INTO organizations (id, code, name, is_active, created_at) VALUES (1, 'ORG-1', 'Org One', true, NOW()), (2, 'ORG-2', 'Org Two', true, NOW())"))
-              conn.execute(text("INSERT INTO locations (id, name, organization_id) VALUES (1, 'Loc1', 1), (2, 'Loc2', 2)"))
-              conn.execute(text("INSERT INTO assets (code, name, location_id, organization_id, created_at) VALUES ('A-1', 'Asset One', 1, 1, NOW()), ('A-2', 'Asset Two', 2, 2, NOW())"))
+          with Session(eng) as sess:
+              sess.add_all([
+                  m.Organization(id=1, code="ORG-1", name="Org One"),
+                  m.Organization(id=2, code="ORG-2", name="Org Two"),
+              ])
+              sess.flush()
+              sess.add_all([
+                  m.Location(id=1, name="Loc1", organization_id=1),
+                  m.Location(id=2, name="Loc2", organization_id=2),
+              ])
+              sess.flush()
+              sess.add_all([
+                  m.Asset(code="A-1", name="Asset One", location_id=1, organization_id=1),
+                  m.Asset(code="A-2", name="Asset Two", location_id=2, organization_id=2),
+              ])
+              sess.commit()
 
-          app_eng = create_engine("postgresql://cmms_app:cmms_app_pw@127.0.0.1:5432/cmms_ci")
+          app_eng = create_engine(normalize_database_url("postgresql://cmms_app:cmms_app_pw@127.0.0.1:5432/cmms_ci"))
           with app_eng.begin() as conn:
               conn.execute(text("SET LOCAL app.current_org = '1'"))
               conn.execute(text("SET LOCAL app.is_admin = 'false'"))

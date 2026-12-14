@@ -7284,10 +7284,15 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
     """
     now = utcnow()
     target_year = year or now.year
+    y_start, y_end = datetime(target_year, 1, 1), datetime(target_year + 1, 1, 1)
 
     completed_jobs = db.scalars(
         tenant_scope(
-            select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(target_year)),
+            select(m.Job).where(
+                m.Job.status.in_(["completed", "closed"]),
+                m.Job.created_at >= y_start,
+                m.Job.created_at < y_end,
+            ),
             m.Job,
             user,
         )
@@ -7395,10 +7400,19 @@ def get_failure_frequency_heatmap(db: Session = Depends(get_db), user: m.User = 
 @app.get("/api/reports/downtime")
 def get_downtime_report(asset_id: int | None = None, year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     y = year or utcnow().year
+    y_start, y_end = datetime(y, 1, 1), datetime(y + 1, 1, 1)
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     monthly = {m_name: {"month": m_name, "repair": 0.0, "scheduled": 0.0, "total": 0.0} for m_name in months}
 
-    stmt = tenant_scope(select(m.Job).where(m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y)), m.Job, user)
+    stmt = tenant_scope(
+        select(m.Job).where(
+            m.Job.status.in_(["completed", "closed"]),
+            m.Job.created_at >= y_start,
+            m.Job.created_at < y_end,
+        ),
+        m.Job,
+        user,
+    )
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
@@ -7432,10 +7446,20 @@ def get_mtbf_report(asset_id: int | None = None, year: int | None = None, db: Se
     now = utcnow()
     y = year or now.year
     start_of_year = datetime(y, 1, 1)
+    next_year_start = datetime(y + 1, 1, 1)
     end_window = min(now, datetime(y, 12, 31, 23, 59, 59))
     elapsed_hours = max(1.0, (end_window - start_of_year).total_seconds() / 3600)
 
-    stmt = tenant_scope(select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"]), func.strftime("%Y", m.Job.created_at) == str(y)), m.Job, user)
+    stmt = tenant_scope(
+        select(m.Job).where(
+            m.Job.type == "repair",
+            m.Job.status.in_(["completed", "closed"]),
+            m.Job.created_at >= start_of_year,
+            m.Job.created_at < next_year_start,
+        ),
+        m.Job,
+        user,
+    )
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
@@ -7533,12 +7557,14 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     downtime_data = get_downtime_report(None, cur_year, db, user)["months"]
 
     # Month cost
+    m_start = datetime(cur_year, cur_month, 1)
+    m_end = datetime(cur_year + 1, 1, 1) if cur_month == 12 else datetime(cur_year, cur_month + 1, 1)
     month_jobs = db.scalars(
         tenant_scope(
             select(m.Job).where(
                 m.Job.status.in_(["completed", "closed"]),
-                func.strftime("%Y", m.Job.created_at) == str(cur_year),
-                func.strftime("%m", m.Job.created_at) == f"{cur_month:02d}",
+                m.Job.created_at >= m_start,
+                m.Job.created_at < m_end,
             ),
             m.Job,
             user,

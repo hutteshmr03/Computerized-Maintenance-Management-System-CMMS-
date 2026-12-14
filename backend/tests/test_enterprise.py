@@ -440,8 +440,12 @@ def test_first_login_password_reset_and_account_lockout_policy(client, superadmi
 def test_database_config_and_health_check(client):
     from app.db import normalize_database_url, build_engine_kwargs
 
-    assert normalize_database_url("postgres://u:p@host:5432/db") == "postgresql://u:p@host:5432/db"
+    assert normalize_database_url("postgres://u:p@host:5432/db") == "postgresql+psycopg2://u:p@host:5432/db"
+    assert normalize_database_url("postgresql://u:p@host:5432/db") == "postgresql+psycopg2://u:p@host:5432/db"
+    assert normalize_database_url("postgresql+psycopg2://u:p@host:5432/db") == "postgresql+psycopg2://u:p@host:5432/db"
+    assert normalize_database_url("postgresql+psycopg://u:p@host:5432/db") == "postgresql+psycopg://u:p@host:5432/db"
     assert normalize_database_url("mysql://u:p@host:3306/db") == "mysql+pymysql://u:p@host:3306/db"
+    assert normalize_database_url("mysql+pymysql://u:p@host:3306/db") == "mysql+pymysql://u:p@host:3306/db"
     assert normalize_database_url("sqlite:///./cmms.db") == "sqlite:///./cmms.db"
 
     pg_kwargs = build_engine_kwargs("postgresql://u:p@host:5432/db")
