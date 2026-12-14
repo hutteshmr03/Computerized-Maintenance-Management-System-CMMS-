@@ -457,7 +457,7 @@ def test_database_config_and_health_check(client):
     body = res.json()
     assert body["status"] == "ok"
     assert body["database"] == "connected"
-    assert body["dialect"] == "sqlite"
+    assert body["dialect"] in ("sqlite", "postgresql", "mysql")
 
 
 def test_operator_maintenance_request_portal_lifecycle(client, superadmin, manager, tech):

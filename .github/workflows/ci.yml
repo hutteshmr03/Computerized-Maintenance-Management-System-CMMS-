@@ -1,0 +1,142 @@
+name: CMMS CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  backend-sqlite:
+    name: Backend Tests (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run full pytest suite (SQLite)
+        working-directory: backend
+        env:
+          CMMS_ENV: test
+          CMMS_SECRET: ci-sqlite-test-secret-minimum-32-characters
+          CMMS_RATE_LIMIT_DISABLED: "1"
+          CMMS_PBKDF2_ITERATIONS: "1000"
+          CMMS_PM_SCHEDULER_DISABLED: "1"
+        run: python -m pytest -v
+
+  backend-postgres:
+    name: Backend Tests & RLS (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cmms_owner
+          POSTGRES_PASSWORD: ci_pg_password
+          POSTGRES_DB: cmms_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run full pytest suite on PostgreSQL 16
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://cmms_owner:ci_pg_password@127.0.0.1:5432/cmms_ci
+          CMMS_ENV: test
+          CMMS_SECRET: ci-postgres-test-secret-minimum-32-characters
+          CMMS_RATE_LIMIT_DISABLED: "1"
+          CMMS_PBKDF2_ITERATIONS: "1000"
+          CMMS_PM_SCHEDULER_DISABLED: "1"
+        run: python -m pytest -v
+
+      - name: Verify PostgreSQL RLS policies & non-superuser isolation
+        working-directory: backend
+        env:
+          PGPASSWORD: ci_pg_password
+          DATABASE_URL: postgresql://cmms_owner:ci_pg_password@127.0.0.1:5432/cmms_ci
+        run: |
+          python - <<'PY'
+          import os
+          from sqlalchemy import create_engine, text
+          from alembic.config import Config
+          from alembic import command
+          from app.db import Base
+          import app.models  # noqa: F401
+
+          owner_url = os.environ["DATABASE_URL"]
+          eng = create_engine(owner_url)
+          with eng.begin() as conn:
+              conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
+          Base.metadata.create_all(eng)
+
+          cfg = Config("alembic.ini")
+          cfg.set_main_option("sqlalchemy.url", owner_url)
+          command.stamp(cfg, "0011_tenant_isolation")
+          command.upgrade(cfg, "head")
+
+          with eng.begin() as conn:
+              conn.execute(text("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cmms_app') THEN CREATE ROLE cmms_app LOGIN PASSWORD 'cmms_app_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;"))
+              conn.execute(text("GRANT USAGE ON SCHEMA public TO cmms_app"))
+              conn.execute(text("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cmms_app"))
+              conn.execute(text("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cmms_app"))
+              conn.execute(text("INSERT INTO organizations (id, code, name, is_active, created_at) VALUES (1, 'ORG-1', 'Org One', true, NOW()), (2, 'ORG-2', 'Org Two', true, NOW())"))
+              conn.execute(text("INSERT INTO locations (id, name, organization_id) VALUES (1, 'Loc1', 1), (2, 'Loc2', 2)"))
+              conn.execute(text("INSERT INTO assets (code, name, location_id, organization_id, created_at) VALUES ('A-1', 'Asset One', 1, 1, NOW()), ('A-2', 'Asset Two', 2, 2, NOW())"))
+
+          app_eng = create_engine("postgresql://cmms_app:cmms_app_pw@127.0.0.1:5432/cmms_ci")
+          with app_eng.begin() as conn:
+              conn.execute(text("SET LOCAL app.current_org = '1'"))
+              conn.execute(text("SET LOCAL app.is_admin = 'false'"))
+              rows = conn.execute(text("SELECT code FROM assets ORDER BY id")).fetchall()
+              assert [r[0] for r in rows] == ["A-1"], f"RLS failed: {rows}"
+          print("PostgreSQL RLS verification passed cleanly.")
+          PY
+
+  frontend:
+    name: Frontend Lint & Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, lint & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run build

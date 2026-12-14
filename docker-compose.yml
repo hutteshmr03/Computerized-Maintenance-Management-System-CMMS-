@@ -1,0 +1,66 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sumant_cmms}
+      POSTGRES_USER: ${POSTGRES_USER:-cmms_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres-init-rls.sql:/docker-entrypoint-initdb.d/01-init-rls.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cmms_owner} -d ${POSTGRES_DB:-sumant_cmms}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cmms_owner}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sumant_cmms}
+      CMMS_ENV: ${CMMS_ENV:-production}
+      CMMS_SECRET: ${CMMS_SECRET:?Set a 32+ char random CMMS_SECRET in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-1}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      CMMS_UPLOADS: /app/uploads
+      CMMS_LOG_FORMAT: ${CMMS_LOG_FORMAT:-json}
+      CMMS_LOG_LEVEL: ${CMMS_LOG_LEVEL:-INFO}
+      CMMS_MAX_UPLOAD_MB: ${CMMS_MAX_UPLOAD_MB:-15}
+      CMMS_FILE_URL_TTL_MIN: ${CMMS_FILE_URL_TTL_MIN:-480}
+      CMMS_PBKDF2_ITERATIONS: ${CMMS_PBKDF2_ITERATIONS:-600000}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_TRACES_RATE: ${SENTRY_TRACES_RATE:-0}
+      MAIL_USERNAME: ${MAIL_USERNAME:-}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_SERVER: ${MAIL_SERVER:-}
+      MAIL_PORT: ${MAIL_PORT:-587}
+    volumes:
+      - cmms_uploads:/app/uploads
+      - cmms_backups:/app/backups
+    expose:
+      - "8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${APP_HTTP_PORT:-80}:80"
+
+volumes:
+  pgdata:
+  cmms_uploads:
+  cmms_backups:

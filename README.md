@@ -73,6 +73,7 @@ Then point `DATABASE_URL` in `backend/.env` to `cmms_app` (`postgresql://cmms_ap
 
 - `render.yaml` launches `uvicorn app.main:app --host 0.0.0.0 --port $PORT` directly without pre-running `alembic upgrade head`.
 - `app.main` runs `run_all_migrations()` and `Base.metadata.create_all(engine)` inside its FastAPI `lifespan`, so the app boots and initializes schema cleanly on an empty database (whereas standalone `alembic upgrade head` on an empty DB fails at revision `0002` with `NoSuchTableError: users`). For pre-existing PostgreSQL databases managed via Alembic, create/stamp tables before upgrading.
+- For full **Step 13 production deployment** (Docker Compose stack, MilesWeb VPS + Nginx + Let's Encrypt SSL, non-superuser PostgreSQL RLS role, and automated backup/restore), see [`DEPLOYMENT_MILESWEB.md`](DEPLOYMENT_MILESWEB.md).
 
 ### Signed File Uploads, Hashing & Security Headers
 
