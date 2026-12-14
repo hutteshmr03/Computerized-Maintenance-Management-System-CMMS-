@@ -305,6 +305,9 @@ def test_app_boots_on_empty_database(tmp_path):
     env["CMMS_ENV"] = "production"
     env["CMMS_SECRET"] = "boot-test-secret-with-more-than-thirty-two-characters"
     env["CORS_ORIGINS"] = "https://computerized-maintenance-management.vercel.app"
+    env["CMMS_ADMIN_EMAIL"] = "bootadmin@example.com"
+    env["CMMS_ADMIN_PASSWORD"] = "BootAdminPass123"
+    env.pop("CMMS_SEED_DEMO", None)
 
     script = "\n".join([
         "from fastapi.testclient import TestClient",
@@ -312,7 +315,7 @@ def test_app_boots_on_empty_database(tmp_path):
         "with TestClient(m.app) as c:",
         "    h = c.get('/api/health')",
         "    assert h.status_code == 200, h.text",
-        "    l = c.post('/api/login', json={'email': 'tech@cmms.test', 'password': 'Tech@123'})",
+        "    l = c.post('/api/login', json={'email': 'bootadmin@example.com', 'password': 'BootAdminPass123'})",
         "    assert l.status_code == 200, l.text",
     ])
     proc = subprocess.run(

@@ -19,3 +19,6 @@ services:
         value: "1"
       - key: TRUSTED_PROXY_HOPS
         value: "1"
+      # Demo deployment only — remove or set CMMS_ADMIN_EMAIL/CMMS_ADMIN_PASSWORD for real production
+      - key: CMMS_SEED_DEMO
+        value: "1"

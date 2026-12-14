@@ -36,6 +36,7 @@ def normalize_database_url(url: str) -> str:
 # For MilesWeb PostgreSQL set: DATABASE_URL=postgresql://user:pass@localhost:5432/cmms
 # For MilesWeb MySQL/MariaDB set: DATABASE_URL=mysql+pymysql://user:pass@localhost:3306/cmms
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./cmms.db"))
+DATABASE_URL_MIGRATE = normalize_database_url(os.getenv("DATABASE_URL_MIGRATE", "")) if (os.getenv("DATABASE_URL_MIGRATE", "") or "").strip() else DATABASE_URL
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 
@@ -56,6 +57,22 @@ def build_engine_kwargs(db_url: str) -> dict:
 
 
 engine = create_engine(DATABASE_URL, **build_engine_kwargs(DATABASE_URL))
+
+
+def get_migration_url() -> str:
+    """Return normalized migration DB URL (DATABASE_URL_MIGRATE if set, else DATABASE_URL)."""
+    raw = (os.getenv("DATABASE_URL_MIGRATE", "") or "").strip()
+    if raw:
+        return normalize_database_url(raw)
+    return normalize_database_url(os.getenv("DATABASE_URL", DATABASE_URL))
+
+
+def get_migration_engine():
+    """Return (engine, should_dispose) using DATABASE_URL_MIGRATE when configured, else the main engine."""
+    mig_url = get_migration_url()
+    if mig_url != DATABASE_URL:
+        return create_engine(mig_url, **build_engine_kwargs(mig_url)), True
+    return engine, False
 
 if IS_SQLITE:
     @event.listens_for(engine, "connect")

@@ -6,9 +6,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-sumant_cmms}
       POSTGRES_USER: ${POSTGRES_USER:-cmms_owner}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      CMMS_APP_DB_PASSWORD: ${CMMS_APP_DB_PASSWORD:?Set CMMS_APP_DB_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./deploy/postgres-init-rls.sql:/docker-entrypoint-initdb.d/01-init-rls.sql:ro
+      - ./deploy/postgres-init-rls.sh:/docker-entrypoint-initdb.d/01-init-rls.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cmms_owner} -d ${POSTGRES_DB:-sumant_cmms}"]
       interval: 10s
@@ -24,9 +25,13 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-cmms_owner}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sumant_cmms}
+      DATABASE_URL: postgresql://cmms_app:${CMMS_APP_DB_PASSWORD:?Set CMMS_APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-sumant_cmms}
+      DATABASE_URL_MIGRATE: postgresql://${POSTGRES_USER:-cmms_owner}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sumant_cmms}
       CMMS_ENV: ${CMMS_ENV:-production}
       CMMS_SECRET: ${CMMS_SECRET:?Set a 32+ char random CMMS_SECRET in .env}
+      CMMS_ADMIN_EMAIL: ${CMMS_ADMIN_EMAIL:?Set initial CMMS_ADMIN_EMAIL in .env}
+      CMMS_ADMIN_PASSWORD: ${CMMS_ADMIN_PASSWORD:?Set strong initial CMMS_ADMIN_PASSWORD in .env}
+      CMMS_SEED_DEMO: ${CMMS_SEED_DEMO:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
       TRUSTED_PROXY: ${TRUSTED_PROXY:-1}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}

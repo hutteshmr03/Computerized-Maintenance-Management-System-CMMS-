@@ -9,7 +9,7 @@ from pathlib import Path
 from alembic.config import Config
 from alembic import command
 from sqlalchemy import inspect as sa_inspect, text as text_sql
-from .db import engine, DATABASE_URL
+from .db import get_migration_engine, get_migration_url
 
 _logger = logging.getLogger("cmms.migrations")
 
@@ -22,7 +22,7 @@ def run_alembic_migrations():
         if ini_path.exists():
             alembic_cfg = Config(str(ini_path))
             alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
-            alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL)
+            alembic_cfg.set_main_option("sqlalchemy.url", get_migration_url())
             command.upgrade(alembic_cfg, "head")
             _logger.info("Alembic upgrade head executed successfully.")
     except Exception as e:
@@ -35,7 +35,16 @@ def run_schema_self_heal():
     Directly inspects existing tables and adds any newly introduced columns
     before any queries run, preserving all user, asset, and maintenance data.
     """
-    with engine.connect() as conn:
+    mig_engine, should_dispose = get_migration_engine()
+    try:
+        _run_schema_self_heal_with_engine(mig_engine)
+    finally:
+        if should_dispose:
+            mig_engine.dispose()
+
+
+def _run_schema_self_heal_with_engine(target_engine):
+    with target_engine.connect() as conn:
         inspector = sa_inspect(conn)
         existing_tables = set(inspector.get_table_names())
         dialect = conn.dialect.name  # 'sqlite', 'postgresql', 'mysql'

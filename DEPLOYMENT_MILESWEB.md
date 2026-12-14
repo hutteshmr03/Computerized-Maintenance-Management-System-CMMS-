@@ -21,10 +21,13 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```env
 POSTGRES_DB=sumant_cmms
 POSTGRES_USER=cmms_owner
-POSTGRES_PASSWORD=<strong-db-password>
+POSTGRES_PASSWORD=<strong-db-owner-password>
+CMMS_APP_DB_PASSWORD=<strong-non-superuser-rls-role-password>
 
 CMMS_ENV=production
 CMMS_SECRET=<generated-64-char-secret>
+CMMS_ADMIN_EMAIL=admin@yourdomain.com
+CMMS_ADMIN_PASSWORD=<strong-temp-password-min-10-chars>
 CORS_ORIGINS=https://cmms.yourdomain.com
 TRUSTED_PROXY=1
 TRUSTED_PROXY_HOPS=1
@@ -40,22 +43,20 @@ APP_HTTP_PORT=8080
 ```bash
 docker compose up -d --build
 ```
-- The database service (`db`) runs [`deploy/postgres-init-rls.sql`](deploy/postgres-init-rls.sql) on first boot to provision the non-superuser `cmms_app` role (`NOBYPASSRLS`) for PostgreSQL Row-Level Security.
+- The database service (`db`) runs [`deploy/postgres-init-rls.sh`](deploy/postgres-init-rls.sh) on first boot using `CMMS_APP_DB_PASSWORD` to provision the non-superuser `cmms_app` role (`NOBYPASSRLS`) and grant schema/default privileges for PostgreSQL Row-Level Security.
+- In production (`CMMS_ENV=production`), `backend` runs DDL and Alembic migrations over `DATABASE_URL_MIGRATE` (`cmms_owner`) and serves all runtime application queries over `DATABASE_URL` (`cmms_app`) so PostgreSQL RLS policies are enforced automatically on every request.
+- When starting against an empty database in production without `CMMS_SEED_DEMO=1`, no `@cmms.test` demo accounts or sample plant records are created; instead, only the baseline roles/failure library/security policy and the single administrator specified by `CMMS_ADMIN_EMAIL` / `CMMS_ADMIN_PASSWORD` are created (flagged for mandatory password reset on first login).
 - Check readiness:
   ```bash
   curl -fsS http://127.0.0.1:8080/api/health/ready
   ```
 
-### 4. Apply Non-Superuser PostgreSQL RLS Role (After Initial Schema Boot)
-Once the backend has booted and initialized tables + Alembic migrations:
+### 4. Standalone / Manual PostgreSQL RLS Provisioning (If Upgrading an Existing DB)
+If your PostgreSQL cluster already has a volume or runs outside Compose (e.g., MilesWeb managed Postgres), run [`deploy/postgres-init-rls.sh`](deploy/postgres-init-rls.sh) with `CMMS_APP_DB_PASSWORD` set:
 ```bash
-docker compose exec db psql -U cmms_owner -d sumant_cmms -c "
-  ALTER ROLE cmms_app WITH PASSWORD '<app-role-password>';
-  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cmms_app;
-  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cmms_app;
-"
+docker compose exec -e CMMS_APP_DB_PASSWORD="$CMMS_APP_DB_PASSWORD" db /docker-entrypoint-initdb.d/01-init-rls.sh
 ```
-Then set `DATABASE_URL=postgresql://cmms_app:<app-role-password>@db:5432/sumant_cmms` in `.env` for the `backend` container and run `docker compose up -d backend`. Keep `cmms_owner` for Alembic migrations/owner maintenance.
+Configure `DATABASE_URL_MIGRATE=postgresql://cmms_owner:<owner-password>@db:5432/sumant_cmms` for startup schema migrations and `DATABASE_URL=postgresql://cmms_app:<app-role-password>@db:5432/sumant_cmms` for runtime RLS-enforced connections.
 
 ### 5. Host Nginx Reverse Proxy + Let's Encrypt SSL
 Create `/etc/nginx/sites-available/cmms.yourdomain.com`:
@@ -91,9 +92,10 @@ certbot --nginx -d cmms.yourdomain.com --redirect --hsts
 
 1. **MilesWeb Database**: Create a PostgreSQL or MySQL/MariaDB database and allow remote SSL connections from Render outbound IPs.
 2. **Render Dashboard (`cmms-backend`)**: Confirm environment variables match [`render.yaml`](render.yaml):
-   - `DATABASE_URL`: MilesWeb Postgres/MySQL connection string
+   - `DATABASE_URL`: MilesWeb Postgres/MySQL connection string (plus optional `DATABASE_URL_MIGRATE` if `DATABASE_URL` uses the non-superuser `cmms_app` role)
    - `CMMS_ENV=production`
    - `CMMS_SECRET`: auto-generated (`32+` chars)
+   - `CMMS_ADMIN_EMAIL` & `CMMS_ADMIN_PASSWORD` (for live production; omit `CMMS_SEED_DEMO=1` which is demo-only)
    - `CORS_ORIGINS=https://computerized-maintenance-management.vercel.app`
    - `TRUSTED_PROXY=1`
    - `TRUSTED_PROXY_HOPS=1`
@@ -130,7 +132,8 @@ python3 scripts/restore_cmms.py \
 ---
 
 ## Mandatory Go-Live Security Checklist
-1. Log in as `superadmin` and **immediately rotate or remove all seeded `@cmms.test` demo accounts/passwords**.
+1. Ensure `CMMS_SEED_DEMO` is unset (or `0`), log in as the bootstrapped `CMMS_ADMIN_EMAIL` user, and complete the forced first-login password reset immediately.
+2. Confirm no `@cmms.test` accounts exist in `users` (`SELECT email FROM users;` shows only authorized users).
 2. Verify `GET /api/health/ready` returns `200 {"status": "ok"}` over HTTPS.
 3. Verify `GET /api/admin/system-status` shows `database_ok: true`, `uploads_writable: true`, and `pm_scheduler.enabled: true`.
 4. Confirm SSL/TLS (`https://`) redirects HTTP -> HTTPS and `Strict-Transport-Security` header is present.

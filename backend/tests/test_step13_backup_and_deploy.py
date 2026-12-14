@@ -83,11 +83,26 @@ def test_step13_deployment_files_and_render_env_vars():
     assert "TRUSTED_PROXY" in render_txt
     assert "TRUSTED_PROXY_HOPS" in render_txt
     assert "--no-access-log" in render_txt
+    assert "CMMS_SEED_DEMO" in render_txt
 
     compose_txt = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "postgres:16-alpine" in compose_txt
-    assert "postgres-init-rls.sql" in compose_txt
+    assert "postgres-init-rls.sh" in compose_txt
     assert "CMMS_SECRET" in compose_txt
+    assert "CMMS_ADMIN_EMAIL: ${CMMS_ADMIN_EMAIL:?" in compose_txt
+    assert "CMMS_ADMIN_PASSWORD: ${CMMS_ADMIN_PASSWORD:?" in compose_txt
+    assert "CMMS_APP_DB_PASSWORD: ${CMMS_APP_DB_PASSWORD:?" in compose_txt
+    assert "DATABASE_URL_MIGRATE" in compose_txt
+    assert "CMMS_SEED_DEMO" in compose_txt
+
+    rls_sh = (REPO_ROOT / "deploy" / "postgres-init-rls.sh").read_bytes()
+    assert b"\r" not in rls_sh
+    assert b"CMMS_APP_DB_PASSWORD" in rls_sh
+    assert b"set -eu" in rls_sh or b"set -e" in rls_sh
+    assert b"NOBYPASSRLS" in rls_sh
+
+    gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.sh text eol=lf" in gitattrs
 
     be_df = (REPO_ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
     assert "USER cmms" in be_df

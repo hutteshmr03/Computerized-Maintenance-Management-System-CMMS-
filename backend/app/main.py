@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import db as _db
 from . import models as m
-from .db import Base, SessionLocal, engine, get_db, utcnow
+from .db import Base, SessionLocal, apply_pg_rls_context, engine, get_db, get_migration_engine, utcnow
 from .logging_config import (
     configure_logging,
     get_last_hour_metrics,
@@ -217,66 +217,124 @@ async def pm_scheduler_task():
 
 @asynccontextmanager
 async def lifespan(_app):
-    # 1. Run migrations before any queries or superadmin initialization
+    # 1. Run migrations before any queries or admin initialization (uses DATABASE_URL_MIGRATE if set)
     from .migrations import run_all_migrations
     run_all_migrations()
     configure_logging()
-    Base.metadata.create_all(engine)
+    mig_engine, should_dispose = get_migration_engine()
+    try:
+        Base.metadata.create_all(mig_engine)
 
-    # 2. Ensure performance indexes
-    with engine.connect() as conn:
-        for idx in INDEXES_SQL:
-            try:
-                conn.exec_driver_sql(idx)
-            except Exception as exc:
-                logger.warning("Index statement failed (%s): %s", idx, exc)
-        conn.commit()
+        # 2. Ensure performance indexes
+        with mig_engine.connect() as conn:
+            for idx in INDEXES_SQL:
+                try:
+                    conn.exec_driver_sql(idx)
+                except Exception as exc:
+                    logger.warning("Index statement failed (%s): %s", idx, exc)
+            conn.commit()
+    finally:
+        if should_dispose:
+            mig_engine.dispose()
 
-    # 3. Seed initialization or role updates
+    # 3. Seed demo data (dev/test/CMMS_SEED_DEMO=1) or run production admin bootstrap
+    env_mode = (os.getenv("CMMS_ENV", CMMS_ENV) or "development").strip().lower()
+    seed_demo_flag = (os.getenv("CMMS_SEED_DEMO", "") or "").strip() == "1"
+    if seed_demo_flag and env_mode == "production":
+        logger.warning(
+            "SECURITY WARNING: CMMS_SEED_DEMO=1 is enabled in production! "
+            "Demo @cmms.test accounts with published passwords are active."
+        )
+    should_seed_demo = seed_demo_flag or (env_mode != "production")
+
     with SessionLocal() as db:
-        if not db.scalar(select(func.count()).select_from(m.User)):
-            from .seed import seed
-            seed(db)
-        else:
-            # Ensure new roles and users exist in DB
-            from .seed import DEMO_USERS
-            default_org = db.scalar(select(m.Organization).where(m.Organization.id == 1))
-            default_site = db.scalar(select(m.Site).where(m.Site.id == 1))
-            org_id = default_org.id if default_org else 1
-            site_id = default_site.id if default_site else 1
+        db.info["rls_bound"] = True
+        db.info["rls_org_id"] = None
+        db.info["rls_is_admin"] = True
+        apply_pg_rls_context(db, None, True)
 
-            for name, email, pw, role, company, phone in DEMO_USERS:
-                existing = db.scalar(select(m.User).where(func.lower(m.User.email) == email.lower()))
-                if not existing:
-                    db.add(m.User(
-                        name=name,
-                        full_name=name,
-                        username=email.split("@")[0],
-                        email=email,
-                        password_hash=hash_password(pw),
-                        role=role,
-                        organization_id=org_id,
-                        site_id=site_id,
-                        locations=["Plant A", "Plant B"] if role in ("admin", "plant_head", "quality_manager") else ["Plant A"],
-                        contractor_company=company,
-                        phone=phone,
-                        status="active",
-                    ))
-            # Ensure sample calibrations exist
-            if not db.scalar(select(func.count()).select_from(m.Calibration)):
-                ast = db.scalar(select(m.Asset))
-                if ast:
-                    db.add(m.Calibration(
-                        asset_id=ast.id,
-                        last_calibrated_date=date.today() - timedelta(days=120),
-                        next_due_date=date.today() + timedelta(days=14),
-                        calibrated_by="TÜV SÜD Calibration Services",
-                        certificate_number="CAL-2026-0091",
-                        standard_used="ISO 230-1 / VDI/DGQ 3441",
-                        result="pass",
-                        notes="Calibration compliant with ISO standards.",
-                    ))
+        has_users = bool(db.scalar(select(func.count()).select_from(m.User)))
+        if should_seed_demo:
+            if not has_users:
+                from .seed import seed
+                seed(db)
+            else:
+                # Ensure new roles and demo users exist in DB
+                from .seed import DEMO_USERS
+                default_org = db.scalar(select(m.Organization).where(m.Organization.id == 1))
+                default_site = db.scalar(select(m.Site).where(m.Site.id == 1))
+                org_id = default_org.id if default_org else 1
+                site_id = default_site.id if default_site else 1
+
+                for name, email, pw, role, company, phone in DEMO_USERS:
+                    existing = db.scalar(select(m.User).where(func.lower(m.User.email) == email.lower()))
+                    if not existing:
+                        db.add(m.User(
+                            name=name,
+                            full_name=name,
+                            username=email.split("@")[0],
+                            email=email,
+                            password_hash=hash_password(pw),
+                            role=role,
+                            organization_id=org_id,
+                            site_id=site_id,
+                            locations=["Plant A", "Plant B"] if role in ("admin", "plant_head", "quality_manager") else ["Plant A"],
+                            contractor_company=company,
+                            phone=phone,
+                            status="active",
+                        ))
+                # Ensure sample calibrations exist
+                if not db.scalar(select(func.count()).select_from(m.Calibration)):
+                    ast = db.scalar(select(m.Asset))
+                    if ast:
+                        db.add(m.Calibration(
+                            asset_id=ast.id,
+                            last_calibrated_date=date.today() - timedelta(days=120),
+                            next_due_date=date.today() + timedelta(days=14),
+                            calibrated_by="TÜV SÜD Calibration Services",
+                            certificate_number="CAL-2026-0091",
+                            standard_used="ISO 230-1 / VDI/DGQ 3441",
+                            result="pass",
+                            notes="Calibration compliant with ISO standards.",
+                        ))
+                db.commit()
+        elif not has_users:
+            admin_email = (os.getenv("CMMS_ADMIN_EMAIL", "") or "").strip()
+            admin_password = os.getenv("CMMS_ADMIN_PASSWORD", "") or ""
+            if not admin_email or not admin_password.strip():
+                raise RuntimeError(
+                    "CMMS_ENV=production requires CMMS_ADMIN_EMAIL and CMMS_ADMIN_PASSWORD "
+                    "to bootstrap the initial admin account when the database has no users."
+                )
+            try:
+                validated_pw = validate_new_password_strength(admin_password)
+            except HTTPException as exc:
+                raise RuntimeError(
+                    f"CMMS_ADMIN_PASSWORD does not meet password policy: {exc.detail}"
+                ) from None
+
+            from .seed import seed_production_baseline
+            org, site = seed_production_baseline(db)
+            now = utcnow()
+            db.add(m.User(
+                name="Administrator",
+                full_name="System Administrator",
+                username=(admin_email.split("@")[0] or "admin")[:60],
+                email=admin_email,
+                password_hash=hash_password(validated_pw),
+                role="admin",
+                organization_id=org.id,
+                site_id=site.id,
+                locations=[],
+                contractor_company="",
+                phone="",
+                status="active",
+                must_reset_password=True,
+                password_changed_at=now,
+                last_activity_at=now,
+            ))
             db.commit()
+            logger.info("Bootstrapped initial production administrator email=%s org_id=%s", admin_email, org.id)
 
     ping_task = asyncio.create_task(keep_alive_task())
     scheduler_disabled = (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() == "1"

@@ -10,6 +10,7 @@ os.environ.setdefault("CMMS_RATE_LIMIT_DISABLED", "1")
 os.environ.setdefault("CMMS_PBKDF2_ITERATIONS", "1000")
 os.environ.setdefault("CMMS_PM_SCHEDULER_DISABLED", "1")
 
+import logging
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,6 +18,32 @@ from sqlalchemy import text
 
 from app.db import Base, IS_SQLITE, engine
 from app.main import app
+
+_conftest_logger = logging.getLogger("cmms.tests.conftest")
+
+
+def cleanup_non_sqlite_test_db(target_engine, base_metadata) -> bool:
+    """Truncate/delete non-SQLite test rows only when database name contains 'test' or 'ci'."""
+    if target_engine.dialect.name == "sqlite":
+        return False
+    db_name = (target_engine.url.database or "").strip().lower()
+    if "test" not in db_name and "ci" not in db_name:
+        _conftest_logger.warning(
+            "Refusing post-test DB cleanup: database %r does not contain 'test' or 'ci'.",
+            target_engine.url.database,
+        )
+        return False
+    target_engine.dispose()
+    preparer = target_engine.dialect.identifier_preparer
+    table_names = ", ".join(preparer.quote(t.name) for t in reversed(base_metadata.sorted_tables))
+    if table_names:
+        with target_engine.begin() as conn:
+            if target_engine.dialect.name == "postgresql":
+                conn.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+            else:
+                for t in reversed(base_metadata.sorted_tables):
+                    conn.execute(t.delete())
+    return True
 
 
 @pytest.fixture(scope="session")
@@ -28,16 +55,7 @@ def client():
         # Clean test rows after a non-SQLite test session so consecutive runs
         # on the same Postgres/MySQL DB start from a clean slate while preserving schema.
         if os.getenv("CMMS_ENV") == "test" and not IS_SQLITE:
-            engine.dispose()
-            preparer = engine.dialect.identifier_preparer
-            table_names = ", ".join(preparer.quote(t.name) for t in reversed(Base.metadata.sorted_tables))
-            if table_names:
-                with engine.begin() as conn:
-                    if engine.dialect.name == "postgresql":
-                        conn.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
-                    else:
-                        for t in reversed(Base.metadata.sorted_tables):
-                            conn.execute(t.delete())
+            cleanup_non_sqlite_test_db(engine, Base.metadata)
 
 
 def login(client, email, password):

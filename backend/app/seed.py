@@ -58,11 +58,7 @@ PARTS = [
 ]
 
 
-def seed(db: Session):
-    now = utcnow()
-    year = now.year
-
-    # 0. Seed Built-in Roles into CustomRole
+def _ensure_builtin_roles(db: Session, now: datetime):
     from .security import DEFAULT_BUILTIN_ROLES
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.query(m.CustomRole).filter_by(name=r["name"]).first()
@@ -75,6 +71,80 @@ def seed(db: Session):
                 created_at=now,
             ))
     db.flush()
+
+
+def _ensure_security_settings(db: Session, now: datetime):
+    if not db.query(m.SecuritySettings).first():
+        db.add(m.SecuritySettings(
+            id=1,
+            password_expiry_days=90,
+            session_timeout_minutes=30,
+            max_login_attempts=5,
+            lockout_minutes=30,
+            require_part11_esig=True,
+            updated_by="System",
+            updated_at=now,
+        ))
+    db.flush()
+
+
+def _ensure_failure_codes(db: Session):
+    for code, cat, mode, cause, effect, detect in FAILURE_CODES:
+        if not db.query(m.FailureCode).filter_by(code=code).first():
+            db.add(m.FailureCode(
+                code=code,
+                asset_category=cat,
+                failure_mode=mode,
+                failure_cause=cause,
+                failure_effect=effect,
+                detection_method=detect,
+            ))
+    db.flush()
+
+
+def seed_production_baseline(db: Session) -> tuple[m.Organization, m.Site]:
+    """Seed only non-sample reference baseline (roles, default org/site, security policy, ISO 14224 failure codes)."""
+    now = utcnow()
+    _ensure_builtin_roles(db, now)
+
+    org = db.query(m.Organization).filter_by(code="ORG-001").first()
+    if not org:
+        org = m.Organization(
+            code="ORG-001",
+            name="Default Organization",
+            domain="",
+            tax_id="",
+            is_active=True,
+        )
+        db.add(org)
+        db.flush()
+
+    site = db.query(m.Site).filter_by(code="SITE-01").first()
+    if not site:
+        site = m.Site(
+            organization_id=org.id,
+            code="SITE-01",
+            name="Main Plant",
+            city="",
+            country="",
+            address="",
+            timezone="UTC",
+            is_active=True,
+        )
+        db.add(site)
+        db.flush()
+
+    _ensure_security_settings(db, now)
+    _ensure_failure_codes(db)
+    return org, site
+
+
+def seed(db: Session):
+    now = utcnow()
+    year = now.year
+
+    # 0. Seed Built-in Roles into CustomRole
+    _ensure_builtin_roles(db, now)
 
     # 0.1 Seed Multi-Tenant Organization & Manufacturing Sites (Domain A: URS-001, URS-002)
     org = db.query(m.Organization).filter_by(code="ORG-001").first()
@@ -184,16 +254,7 @@ def seed(db: Session):
     db.flush()
 
     # Seed Default Security Settings
-    if not db.query(m.SecuritySettings).first():
-        db.add(m.SecuritySettings(
-            id=1,
-            password_expiry_days=90,
-            session_timeout_minutes=30,
-            max_login_attempts=5,
-            updated_by="System",
-            updated_at=now,
-        ))
-    db.flush()
+    _ensure_security_settings(db, now)
 
     # 2. Seed Cost Centres
     ccs = {}
@@ -214,17 +275,7 @@ def seed(db: Session):
     db.flush()
 
     # 4. Seed ISO 14224 Failure Codes
-    for code, cat, mode, cause, effect, detect in FAILURE_CODES:
-        fc = m.FailureCode(
-            code=code,
-            asset_category=cat,
-            failure_mode=mode,
-            failure_cause=cause,
-            failure_effect=effect,
-            detection_method=detect,
-        )
-        db.add(fc)
-    db.flush()
+    _ensure_failure_codes(db)
 
     # 5. Seed Warehouses & Spare Parts (SCR-029 to SCR-032)
     wh_main = m.Warehouse(
