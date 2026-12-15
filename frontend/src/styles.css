@@ -335,7 +335,7 @@ a:hover {
 .top-header {
   background: var(--navy);
   color: white;
-  padding: 0 24px;
+  padding: 0 24px 0 12px;
   height: 60px;
   width: 100%;
   display: flex;
@@ -568,8 +568,9 @@ nav button.on {
   background: rgba(255, 255, 255, 0.1);
   border: 1px solid rgba(255, 255, 255, 0.18);
   color: #ffffff;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
@@ -1879,7 +1880,7 @@ textarea {
 
 @media (max-width: 768px) {
   .top-header {
-    padding: 0 12px;
+    padding: 0 12px 0 10px;
   }
   .brand-subtitle {
     display: none;
