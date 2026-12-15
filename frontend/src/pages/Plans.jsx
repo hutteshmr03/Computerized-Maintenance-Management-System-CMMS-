@@ -16,10 +16,10 @@ import {
 } from '../ui.jsx'
 
 const TRIGGER_META = {
-  calendar: { label: 'Calendar', icon: '📅', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
-  running_hours: { label: 'Running Hours', icon: '⏱️', bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' },
-  condition: { label: 'Condition', icon: '📡', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  event: { label: 'Event', icon: '⚡', bg: '#ecfeff', color: '#0e7490', border: '#a5f3fc' },
+  calendar: { label: 'Calendar', icon: '📅', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: 'var(--tint-blue-border)' },
+  running_hours: { label: 'Running Hours', icon: '⏱️', bg: 'var(--tint-violet-bg)', color: 'var(--tint-violet-text)', border: 'var(--tint-violet-border)' },
+  condition: { label: 'Condition', icon: '📡', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  event: { label: 'Event', icon: '⚡', bg: 'var(--tint-cyan-bg)', color: 'var(--tint-cyan-text)', border: 'var(--tint-cyan-border)' },
 }
 
 const FREQ_PRESETS = {
@@ -346,12 +346,12 @@ export default function Plans() {
                             <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '13px' }}>{p.code}</span>
                             <div style={{ marginTop: '4px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                               {!p.active && (
-                                <span className="b" style={{ background: '#f1f5f9', color: '#475569', fontSize: '10px' }}>
+                                <span className="b" style={{ background: 'var(--surface-soft)', color: 'var(--mu)', fontSize: '10px' }}>
                                   Paused
                                 </span>
                               )}
                               {p.loto_required && (
-                                <span className="b" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: '10px' }}>
+                                <span className="b" style={{ background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: '1px solid var(--tint-red-border)', fontSize: '10px' }}>
                                   LOTO Req
                                 </span>
                               )}
@@ -395,7 +395,7 @@ export default function Plans() {
                               {p.trigger_type === 'running_hours' && (
                                 <>
                                   <div>Every {p.interval_hours}h ({p.hours_since_last}h elapsed)</div>
-                                  <div style={{ width: '120px', height: '5px', background: '#e2e8f0', borderRadius: '3px', marginTop: '3px', overflow: 'hidden' }}>
+                                  <div style={{ width: '120px', height: '5px', background: 'var(--track-bg)', borderRadius: '3px', marginTop: '3px', overflow: 'hidden' }}>
                                     <div style={{ width: `${hrPct}%`, height: '100%', background: hrPct >= 100 ? '#dc2626' : '#7c3aed' }} />
                                   </div>
                                 </>
@@ -408,20 +408,20 @@ export default function Plans() {
 
                           <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
                             {p.trigger_type === 'calendar' ? (
-                              <div style={{ color: p.is_overdue ? '#b91c1c' : 'inherit', fontWeight: p.is_overdue ? 700 : 500, fontSize: '12.5px' }}>
+                              <div style={{ color: p.is_overdue ? 'var(--tint-red-text)' : 'inherit', fontWeight: p.is_overdue ? 700 : 500, fontSize: '12.5px' }}>
                                 {p.next_due_date ? fmtDate(p.next_due_date) : '—'}
                               </div>
                             ) : (
                               <div className="small muted">Auto-monitored</div>
                             )}
                             {p.is_overdue && (
-                              <span className="b" style={{ marginTop: '3px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: '10.5px' }}>
+                              <span className="b" style={{ marginTop: '3px', background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: '1px solid var(--tint-red-border)', fontSize: '10.5px' }}>
                                 ⚠ {p.days_overdue}d Overdue {p.escalation_count > 0 ? `(Esc ×${p.escalation_count})` : ''}
                               </span>
                             )}
                             {p.open_wo_id && (
                               <div style={{ marginTop: '3px' }}>
-                                <Link to={`/jobs/${p.open_wo_id}`} className="b" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontSize: '10.5px', textDecoration: 'none' }}>
+                                <Link to={`/jobs/${p.open_wo_id}`} className="b" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border)', fontSize: '10.5px', textDecoration: 'none' }}>
                                   Open: {p.open_wo_number}
                                 </Link>
                               </div>
@@ -515,7 +515,7 @@ export default function Plans() {
               <div className="row" style={{ gap: '12px', fontSize: '13px' }}>
                 <span>Runtime Counter: <strong>{assetHistory.running_hours}h</strong></span>
                 <span>Completed PMs: <strong>{assetHistory.completed_pm_wos}/{assetHistory.total_pm_wos}</strong></span>
-                <span className="b" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' }}>
+                <span className="b" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border)' }}>
                   Compliance: {assetHistory.compliance_pct}%
                 </span>
               </div>
@@ -558,7 +558,7 @@ export default function Plans() {
                         <td style={{ padding: '10px 14px' }}>
                           <StatusBadge status={h.status} />
                           {h.on_time === false && (
-                            <span className="b" style={{ marginLeft: '6px', background: '#fef2f2', color: '#b91c1c', fontSize: '10.5px' }}>
+                            <span className="b" style={{ marginLeft: '6px', background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', fontSize: '10.5px' }}>
                               Late
                             </span>
                           )}
@@ -669,13 +669,13 @@ function PMCalendarView({ monthStr, setMonthStr, calData, loading }) {
 
         {calData?.summary && (
           <div className="row" style={{ gap: '10px', fontSize: '12.5px' }}>
-            <span className="b" style={{ background: '#eff6ff', color: '#1d4ed8' }}>
+            <span className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)' }}>
               Upcoming: {calData.summary.upcoming_count}
             </span>
-            <span className="b" style={{ background: '#fef2f2', color: '#b91c1c' }}>
+            <span className="b" style={{ background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)' }}>
               Overdue: {calData.summary.overdue_count}
             </span>
-            <span className="b" style={{ background: '#ecfdf5', color: '#047857' }}>
+            <span className="b" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)' }}>
               Completed: {calData.summary.completed_count}
             </span>
           </div>
@@ -683,13 +683,13 @@ function PMCalendarView({ monthStr, setMonthStr, calData, loading }) {
       </div>
 
       {overdueEvents.length > 0 && (
-        <div className="card" style={{ background: '#fef2f2', borderColor: '#fecaca', padding: '10px 14px' }}>
-          <div style={{ fontWeight: 700, color: '#991b1b', fontSize: '13px', marginBottom: '4px' }}>
+        <div className="card" style={{ background: 'var(--tint-red-bg)', borderColor: 'var(--tint-red-border)', padding: '10px 14px' }}>
+          <div style={{ fontWeight: 700, color: 'var(--tint-red-text)', fontSize: '13px', marginBottom: '4px' }}>
             ⚠ Overdue Preventive Maintenance Alerts ({overdueEvents.length})
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', fontSize: '12px' }}>
             {overdueEvents.slice(0, 6).map((ev) => (
-              <span key={`${ev.kind}-${ev.id}`} className="b" style={{ background: '#fff', color: '#b91c1c', border: '1px solid #fca5a5' }}>
+              <span key={`${ev.kind}-${ev.id}`} className="b" style={{ background: 'var(--card)', color: 'var(--tint-red-text)', border: '1px solid var(--tint-red-border-strong)' }}>
                 {ev.date}: {ev.asset_code} — {ev.title}
               </span>
             ))}
@@ -709,7 +709,7 @@ function PMCalendarView({ monthStr, setMonthStr, calData, loading }) {
             ))}
             {calendarDays.map((cell, idx) => {
               if (!cell) {
-                return <div key={`blank-${idx}`} style={{ minHeight: '86px', background: '#f8fafc', borderRadius: '6px' }} />
+                return <div key={`blank-${idx}`} style={{ minHeight: '86px', background: 'var(--subtle)', borderRadius: '6px' }} />
               }
               const dayEvents = eventsByDate[cell.iso] || []
               const isToday = cell.iso === new Date().toISOString().slice(0, 10)
@@ -721,30 +721,30 @@ function PMCalendarView({ monthStr, setMonthStr, calData, loading }) {
                     border: isToday ? '2px solid #2563eb' : '1px solid var(--bd)',
                     borderRadius: '6px',
                     padding: '6px',
-                    background: '#fff',
+                    background: 'var(--card)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '4px',
                   }}
                 >
-                  <div style={{ fontSize: '11.5px', fontWeight: isToday ? 700 : 600, color: isToday ? '#1d4ed8' : 'var(--mu)' }}>
+                  <div style={{ fontSize: '11.5px', fontWeight: isToday ? 700 : 600, color: isToday ? 'var(--tint-blue-text)' : 'var(--mu)' }}>
                     {cell.day}
                   </div>
                   {dayEvents.map((ev) => {
                     const bg = ev.is_overdue
-                      ? '#fef2f2'
+                      ? 'var(--tint-red-bg)'
                       : ev.status === 'completed' || ev.status === 'closed'
-                      ? '#ecfdf5'
+                      ? 'var(--tint-green-bg)'
                       : ev.kind === 'work_order'
-                      ? '#eff6ff'
-                      : '#fffbeb'
+                      ? 'var(--tint-blue-bg)'
+                      : 'var(--tint-amber-bg)'
                     const fg = ev.is_overdue
-                      ? '#b91c1c'
+                      ? 'var(--tint-red-text)'
                       : ev.status === 'completed' || ev.status === 'closed'
-                      ? '#047857'
+                      ? 'var(--tint-green-text)'
                       : ev.kind === 'work_order'
-                      ? '#1d4ed8'
-                      : '#b45309'
+                      ? 'var(--tint-blue-text)'
+                      : 'var(--tint-amber-text)'
                     const inner = (
                       <div
                         style={{
@@ -1105,7 +1105,7 @@ function PlanDetailModal({ plan, canManage, onClose, onUpdated }) {
   return (
     <Modal title={`${plan.code} — Checklists & Execution History (SCR-025)`} onClose={onClose}>
       <div className="stack" style={{ gap: '14px' }}>
-        <div style={{ background: '#f8fafc', border: '1px solid var(--bd)', borderRadius: '8px', padding: '10px 12px', fontSize: '12.5px' }}>
+        <div style={{ background: 'var(--subtle)', border: '1px solid var(--bd)', borderRadius: '8px', padding: '10px 12px', fontSize: '12.5px' }}>
           <div style={{ fontWeight: 700, fontSize: '14px' }}>{plan.title}</div>
           <div className="muted" style={{ marginTop: '2px' }}>
             {plan.asset?.code} — {plan.asset?.name} &bull; Trigger: <strong>{plan.trigger_type}</strong>
@@ -1121,7 +1121,7 @@ function PlanDetailModal({ plan, canManage, onClose, onUpdated }) {
           ) : (
             <div className="stack" style={{ gap: '6px' }}>
               {steps.map((st, idx) => (
-                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', border: '1px solid var(--bd)', borderRadius: '6px', background: '#fff', fontSize: '12.5px' }}>
+                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', border: '1px solid var(--bd)', borderRadius: '6px', background: 'var(--card)', fontSize: '12.5px' }}>
                   <span><strong>{idx + 1}.</strong> {st}</span>
                   {canManage && (
                     <button

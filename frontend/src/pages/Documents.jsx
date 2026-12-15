@@ -15,17 +15,17 @@ import {
 } from '../ui.jsx'
 
 const DOC_TYPES = {
-  manual: { label: 'Manual', bg: '#eff6ff', color: '#1d4ed8' },
-  ce_certificate: { label: 'CE Certificate', bg: '#ecfdf5', color: '#047857' },
-  calibration: { label: 'Calibration', bg: '#f5f3ff', color: '#6d28d9' },
-  schematic: { label: 'Schematic', bg: '#fffbeb', color: '#b45309' },
-  report: { label: 'Report', bg: '#f1f5f9', color: '#475569' },
+  manual: { label: 'Manual', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)' },
+  ce_certificate: { label: 'CE Certificate', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)' },
+  calibration: { label: 'Calibration', bg: 'var(--tint-violet-bg)', color: 'var(--tint-violet-text)' },
+  schematic: { label: 'Schematic', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)' },
+  report: { label: 'Report', bg: 'var(--surface-soft)', color: 'var(--mu)' },
 }
 
 const SOP_STATUS = {
-  approved: { label: 'Approved', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
-  draft: { label: 'Draft / Review', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  archived: { label: 'Archived', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+  approved: { label: 'Approved', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
+  draft: { label: 'Draft / Review', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  archived: { label: 'Archived', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
 }
 
 function fmtSize(bytes) {
@@ -373,7 +373,7 @@ export default function Documents() {
       {viewSop && (
         <Modal title={`${viewSop.sop_code} (v${viewSop.version}) — ${viewSop.title}`} onClose={() => setViewSop(null)}>
           <div className="stack" style={{ gap: '12px' }}>
-            <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
+            <div style={{ background: 'var(--subtle)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
               <div><strong>Category:</strong> {viewSop.category} &bull; <strong>Scope:</strong> {viewSop.asset_name}</div>
               <div><strong>Author:</strong> {viewSop.author_name} {viewSop.approved_by ? `• Approved by ${viewSop.approved_by}` : ''}</div>
             </div>
@@ -384,8 +384,8 @@ export default function Documents() {
               </div>
             )}
             {viewSop.safety_precautions && (
-              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '8px 12px' }}>
-                <div style={{ fontWeight: 700, fontSize: '12px', color: '#b45309' }}>⚠️ Mandatory Safety / PPE Precautions</div>
+              <div style={{ background: 'var(--tint-amber-bg)', border: '1px solid var(--tint-amber-border)', borderRadius: '6px', padding: '8px 12px' }}>
+                <div style={{ fontWeight: 700, fontSize: '12px', color: 'var(--tint-amber-text)' }}>⚠️ Mandatory Safety / PPE Precautions</div>
                 <div style={{ fontSize: '12.5px', marginTop: '3px' }}>{viewSop.safety_precautions}</div>
               </div>
             )}
@@ -398,7 +398,7 @@ export default function Documents() {
               </ol>
             </div>
             {sopVersions.length > 0 && (
-              <div style={{ background: '#f8fafc', border: '1px solid var(--bd)', borderRadius: '6px', padding: '10px 12px' }}>
+              <div style={{ background: 'var(--subtle)', border: '1px solid var(--bd)', borderRadius: '6px', padding: '10px 12px' }}>
                 <div style={{ fontWeight: 700, fontSize: '12px', marginBottom: '6px' }}>Immutable Revision History</div>
                 <div className="stack" style={{ gap: '4px', fontSize: '12px' }}>
                   {sopVersions.map((ver) => (

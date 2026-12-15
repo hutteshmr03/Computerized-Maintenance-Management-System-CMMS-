@@ -56,7 +56,7 @@ export default function Login() {
           padding: 0;
           box-sizing: border-box;
           font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-          background: #F9FAFB;
+          background: var(--surface-faint);
           overflow: hidden;
         }
 
@@ -160,7 +160,7 @@ export default function Login() {
         /* ---------------- RIGHT PANEL ---------------- */
         .login-right-panel {
           width: 55%;
-          background: #F9FAFB;
+          background: var(--surface-faint);
           display: flex;
           align-items: center;
           justify-content: center;
@@ -184,7 +184,7 @@ export default function Login() {
           font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
           font-size: 15px;
           font-weight: 700;
-          color: #111827;
+          color: var(--login-heading);
           line-height: 1.4;
           display: block;
         }
@@ -193,7 +193,7 @@ export default function Login() {
           font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
           font-size: 28px;
           font-weight: 800;
-          color: #111827;
+          color: var(--login-heading);
           margin: 0 0 8px 0;
           line-height: 1.25;
           letter-spacing: -0.025em;
@@ -201,7 +201,7 @@ export default function Login() {
 
         .login-subtext {
           font-size: 14px;
-          color: #6B7280;
+          color: var(--login-muted);
           margin: 0 0 32px 0;
           line-height: 1.5;
         }
@@ -215,7 +215,7 @@ export default function Login() {
         .login-label {
           font-size: 13px;
           font-weight: 500;
-          color: #374151;
+          color: var(--login-label);
           margin-bottom: 6px;
           display: block;
         }
@@ -223,11 +223,11 @@ export default function Login() {
         .login-input {
           width: 100%;
           padding: 11px 14px;
-          border: 1.5px solid #E5E7EB;
+          border: 1.5px solid var(--login-input-border);
           border-radius: 8px;
           font-size: 14px;
-          color: #111827;
-          background: #FFFFFF;
+          color: var(--login-heading);
+          background: var(--card);
           outline: none;
           box-sizing: border-box;
           font-family: 'Inter', sans-serif;
@@ -235,8 +235,12 @@ export default function Login() {
         }
 
         .login-input:focus {
-          border-color: #111827;
+          border-color: var(--login-heading);
           box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
+        }
+        .login-input:focus-visible, .login-toggle-btn:focus-visible, .login-submit-btn:focus-visible {
+          outline: 2px solid var(--teal);
+          outline-offset: 2px;
         }
 
         .login-input::placeholder {
@@ -270,14 +274,14 @@ export default function Login() {
         }
 
         .login-toggle-btn:hover {
-          color: #111827;
+          color: var(--login-heading);
         }
 
         .login-submit-btn {
           margin-top: 10px;
           width: 100%;
           padding: 12px;
-          background: #111827;
+          background: var(--login-btn-bg);
           color: #FFFFFF;
           font-weight: 600;
           font-size: 14px;
@@ -290,7 +294,7 @@ export default function Login() {
         }
 
         .login-submit-btn:hover:not(:disabled) {
-          background: #1F2937;
+          background: var(--login-btn-hover);
         }
 
         .login-submit-btn:disabled {
@@ -303,12 +307,12 @@ export default function Login() {
           align-items: flex-start;
           gap: 10px;
           font-size: 13px;
-          color: #334155;
+          color: var(--tx);
           margin-top: 14px;
           text-align: left;
           line-height: 1.5;
-          background: #F8FAFC;
-          border: 1px solid #CBD5E1;
+          background: var(--subtle);
+          border: 1px solid var(--border-subtle);
           border-left: 4px solid #334155;
           border-radius: 8px;
           padding: 12px 14px;
@@ -320,12 +324,12 @@ export default function Login() {
           align-items: flex-start;
           gap: 10px;
           font-size: 13px;
-          color: #92400E;
+          color: var(--tint-amber-dark);
           margin-top: 14px;
           text-align: left;
           line-height: 1.5;
-          background: #FFFBEB;
-          border: 1px solid #FDE68A;
+          background: var(--tint-amber-bg);
+          border: 1px solid var(--tint-amber-border);
           border-left: 4px solid #D97706;
           border-radius: 8px;
           padding: 12px 14px;
@@ -464,7 +468,7 @@ export default function Login() {
                     <line x1="12" y1="16" x2="12.01" y2="16" />
                   </svg>
                   <div>
-                    <div style={{ fontWeight: 700, color: '#0F172A', marginBottom: '2px' }}>Incorrect Credentials</div>
+                    <div style={{ fontWeight: 700, color: 'var(--tx)', marginBottom: '2px' }}>Incorrect Credentials</div>
                     <div>{error}</div>
                   </div>
                 </div>

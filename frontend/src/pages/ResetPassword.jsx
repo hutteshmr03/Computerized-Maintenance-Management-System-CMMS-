@@ -64,7 +64,7 @@ export default function ResetPassword() {
           padding: 0;
           box-sizing: border-box;
           font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-          background: #F9FAFB;
+          background: var(--surface-faint);
           overflow: hidden;
         }
 
@@ -131,7 +131,7 @@ export default function ResetPassword() {
 
         .login-right-panel {
           width: 55%;
-          background: #F9FAFB;
+          background: var(--surface-faint);
           display: flex;
           align-items: center;
           justify-content: center;
@@ -148,13 +148,13 @@ export default function ResetPassword() {
           font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
           font-size: 26px;
           font-weight: 700;
-          color: #111827;
+          color: var(--login-heading);
           margin: 0 0 6px 0;
         }
 
         .login-subtext {
           font-size: 14px;
-          color: #6B7280;
+          color: var(--login-muted);
           margin: 0 0 24px 0;
           line-height: 1.5;
         }
@@ -167,7 +167,7 @@ export default function ResetPassword() {
           display: block;
           font-size: 13px;
           font-weight: 500;
-          color: #374151;
+          color: var(--login-label);
           margin-bottom: 6px;
         }
 
@@ -179,17 +179,21 @@ export default function ResetPassword() {
           width: 100%;
           padding: 11px 44px 11px 14px;
           font-size: 14.5px;
-          color: #111827;
-          background: #FFFFFF;
-          border: 1px solid #D1D5DB;
+          color: var(--login-heading);
+          background: var(--card);
+          border: 1px solid var(--border-input);
           border-radius: 8px;
           box-sizing: border-box;
           outline: none;
         }
 
         .login-input:focus {
-          border-color: #111827;
+          border-color: var(--login-heading);
           box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
+        }
+        .login-input:focus-visible, .login-toggle-btn:focus-visible, .login-submit-btn:focus-visible {
+          outline: 2px solid var(--teal);
+          outline-offset: 2px;
         }
 
         .login-toggle-btn {
@@ -200,7 +204,7 @@ export default function ResetPassword() {
           background: none;
           border: none;
           font-size: 13px;
-          color: #6B7280;
+          color: var(--login-muted);
           cursor: pointer;
           font-weight: 500;
           padding: 4px 6px;
@@ -210,7 +214,7 @@ export default function ResetPassword() {
           margin-top: 8px;
           width: 100%;
           padding: 12px;
-          background: #111827;
+          background: var(--login-btn-bg);
           color: #FFFFFF;
           font-weight: 600;
           font-size: 14px;
@@ -226,18 +230,18 @@ export default function ResetPassword() {
 
         .login-error {
           font-size: 13px;
-          color: #DC2626;
+          color: var(--tint-red-text);
           margin-top: 12px;
-          background: #FEF2F2;
-          border: 1px solid #FEE2E2;
+          background: var(--tint-red-bg);
+          border: 1px solid var(--tint-red-border);
           border-radius: 6px;
           padding: 10px 12px;
         }
 
         .reset-notice-banner {
-          background: #FEF3C7;
-          border: 1px solid #FDE68A;
-          color: #92400E;
+          background: var(--tint-amber-bg);
+          border: 1px solid var(--tint-amber-border);
+          color: var(--tint-amber-dark);
           border-radius: 8px;
           padding: 12px 14px;
           font-size: 13px;

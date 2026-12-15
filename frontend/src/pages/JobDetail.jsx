@@ -367,7 +367,7 @@ export default function JobDetail() {
               </div>
             )}
             {job.electronic_signatures?.length > 0 && (
-              <div style={{ marginTop: '1rem', padding: '10px', backgroundColor: '#f8fafc', border: '1px solid var(--line)', borderRadius: '6px' }}>
+              <div style={{ marginTop: '1rem', padding: '10px', backgroundColor: 'var(--subtle)', border: '1px solid var(--line)', borderRadius: '6px' }}>
                 <strong style={{ fontSize: '12.5px' }}>21 CFR Part 11 Electronic Signatures</strong>
                 <div className="stack" style={{ gap: '6px', marginTop: '6px' }}>
                   {job.electronic_signatures.map((es) => (
@@ -861,8 +861,8 @@ export default function JobDetail() {
             </div>
 
             {user?.require_part11_esig !== false && (
-              <div className="stack" style={{ gap: '8px', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '6px', padding: '10px 12px' }}>
-                <strong style={{ fontSize: '12.5px', color: '#1e3a8a' }}>21 CFR Part 11 Electronic Signature Required</strong>
+              <div className="stack" style={{ gap: '8px', background: 'var(--tint-blue-bg)', border: '1px solid var(--tint-blue-border)', borderRadius: '6px', padding: '10px 12px' }}>
+                <strong style={{ fontSize: '12.5px', color: 'var(--tint-blue-deep)' }}>21 CFR Part 11 Electronic Signature Required</strong>
                 <div>
                   <label>Signature Meaning *</label>
                   <input

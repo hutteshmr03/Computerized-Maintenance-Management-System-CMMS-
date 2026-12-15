@@ -5,10 +5,10 @@ import { useAuth } from '../auth.jsx'
 import { Empty, ErrorNote, Loading, Modal, StatusBadge, useLoad, useToast } from '../ui.jsx'
 
 const AVAIL_META = {
-  available: { label: 'Available', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
-  busy: { label: 'Busy on Job', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  off_shift: { label: 'Off-Shift', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
-  on_leave: { label: 'On Leave', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
+  available: { label: 'Available', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
+  busy: { label: 'Busy on Job', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  off_shift: { label: 'Off-Shift', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
+  on_leave: { label: 'On Leave', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
 }
 
 const TRADES = ['Mechanical', 'Electrical & PLC', 'Hydraulics', 'Instrumentation', 'Welding', 'HVAC', 'Multi-Skill']
@@ -194,7 +194,7 @@ export default function Workforce() {
                           <div style={{ fontWeight: 600, fontSize: '12.5px', marginBottom: '4px' }}>{t.primary_trade}</div>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                             {(t.skills || []).map((s) => (
-                              <span key={s} className="b" style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: '10.5px' }}>
+                              <span key={s} className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)', fontSize: '10.5px' }}>
                                 {s}
                               </span>
                             ))}
@@ -206,7 +206,7 @@ export default function Workforce() {
                               <span className="small muted">—</span>
                             ) : (
                               t.certifications.map((c) => (
-                                <span key={c} className="b" style={{ background: '#f0fdf4', color: '#047857', border: '1px solid #bbf7d0', fontSize: '10.5px' }}>
+                                <span key={c} className="b" style={{ background: 'var(--tint-green-soft)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border-soft)', fontSize: '10.5px' }}>
                                   ✓ {c}
                                 </span>
                               ))
@@ -272,7 +272,7 @@ export default function Workforce() {
                   <td>{s.supervisor_name || '—'}</td>
                   <td className="n"><strong>{s.technician_count}</strong></td>
                   <td>
-                    <span className="b" style={{ background: s.active ? '#ecfdf5' : '#f1f5f9', color: s.active ? '#047857' : '#475569' }}>
+                    <span className="b" style={{ background: s.active ? 'var(--tint-green-bg)' : 'var(--surface-soft)', color: s.active ? 'var(--tint-green-text)' : 'var(--mu)' }}>
                       {s.active ? 'Active' : 'Inactive'}
                     </span>
                   </td>

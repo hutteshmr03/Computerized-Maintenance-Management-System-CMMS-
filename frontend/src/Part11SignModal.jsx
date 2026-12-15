@@ -42,7 +42,7 @@ export default function Part11SignModal({
           </p>
         )}
 
-        <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '6px', padding: '8px 12px', fontSize: '12px', color: '#1e3a8a' }}>
+        <div style={{ background: 'var(--tint-blue-bg)', border: '1px solid var(--tint-blue-border)', borderRadius: '6px', padding: '8px 12px', fontSize: '12px', color: 'var(--tint-blue-deep)' }}>
           <strong>21 CFR Part 11 Compliance:</strong> Re-entering your password binds this electronic record to your verified identity, role, timestamp, and signature meaning.
         </div>
 

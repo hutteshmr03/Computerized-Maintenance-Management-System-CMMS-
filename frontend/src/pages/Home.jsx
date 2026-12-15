@@ -7,8 +7,8 @@ const MODULE_CONFIG = {
     label: 'Dashboard',
     icon: '📊',
     color: '#0b2447',
-    bg: '#e8f0fb',
-    border: '#c7d9f7',
+    bg: 'var(--home-dash-bg)',
+    border: 'var(--home-dash-bd)',
     description: 'KPIs, OEE score, MTBF, downtime & recent work orders',
   },
   assets: {
@@ -16,8 +16,8 @@ const MODULE_CONFIG = {
     label: 'Assets',
     icon: '🏭',
     color: '#065f46',
-    bg: '#ecfdf5',
-    border: '#a7f3d0',
+    bg: 'var(--tint-green-bg)',
+    border: 'var(--tint-green-border)',
     description: 'Equipment registry, hierarchy, BOM & asset lifecycle',
   },
   transfers: {
@@ -25,8 +25,8 @@ const MODULE_CONFIG = {
     label: 'Transfers',
     icon: '🔄',
     color: '#1e40af',
-    bg: '#eff6ff',
-    border: '#bfdbfe',
+    bg: 'var(--tint-blue-bg)',
+    border: 'var(--tint-blue-border)',
     description: 'Request & approve equipment relocation between plants',
   },
   jobs: {
@@ -34,8 +34,8 @@ const MODULE_CONFIG = {
     label: 'Work Orders',
     icon: '🔧',
     color: '#92400e',
-    bg: '#fffbeb',
-    border: '#fde68a',
+    bg: 'var(--tint-amber-bg)',
+    border: 'var(--tint-amber-border)',
     description: 'Maintenance jobs, repairs, checklists & technician assignments',
   },
   parts: {
@@ -43,8 +43,8 @@ const MODULE_CONFIG = {
     label: 'Spare Parts',
     icon: '📦',
     color: '#5b21b6',
-    bg: '#f5f3ff',
-    border: '#ddd6fe',
+    bg: 'var(--tint-violet-bg)',
+    border: 'var(--tint-violet-border)',
     description: 'Inventory stock, bin locations & replenishment',
   },
   procurement: {
@@ -52,8 +52,8 @@ const MODULE_CONFIG = {
     label: 'Procurement',
     icon: '🛒',
     color: '#be185d',
-    bg: '#fdf2f8',
-    border: '#fbcfe8',
+    bg: 'var(--home-proc-bg)',
+    border: 'var(--home-proc-bd)',
     description: 'Purchase requests, approvals & vendor orders',
   },
   reports: {
@@ -61,8 +61,8 @@ const MODULE_CONFIG = {
     label: 'Reports & KPIs',
     icon: '📈',
     color: '#0e7490',
-    bg: '#ecfeff',
-    border: '#a5f3fc',
+    bg: 'var(--tint-cyan-bg)',
+    border: 'var(--tint-cyan-border)',
     description: 'EN 13306 maintenance analytics, OEE & performance reports',
   },
   audit: {
@@ -70,8 +70,8 @@ const MODULE_CONFIG = {
     label: 'Audit Log',
     icon: '📋',
     color: '#374151',
-    bg: '#f9fafb',
-    border: '#d1d5db',
+    bg: 'var(--surface-faint)',
+    border: 'var(--border-input)',
     description: 'Immutable compliance & activity trail for all system events',
   },
   calibration: {
@@ -79,8 +79,8 @@ const MODULE_CONFIG = {
     label: 'Calibration',
     icon: '🔬',
     color: '#065f46',
-    bg: '#f0fdf4',
-    border: '#86efac',
+    bg: 'var(--tint-green-soft)',
+    border: 'var(--home-cal-bd)',
     description: 'ISO 9001 calibration certificates, standards & due dates',
   },
   users: {
@@ -88,8 +88,8 @@ const MODULE_CONFIG = {
     label: 'Users & Roles',
     icon: '👥',
     color: '#1e3a5f',
-    bg: '#f0f7ff',
-    border: '#bfdbfe',
+    bg: 'var(--tint-blue-soft)',
+    border: 'var(--tint-blue-border)',
     description: 'User accounts, role assignments & privilege management',
   },
   security: {
@@ -97,8 +97,8 @@ const MODULE_CONFIG = {
     label: 'Security',
     icon: '🔒',
     color: '#7f1d1d',
-    bg: '#fff5f5',
-    border: '#fecaca',
+    bg: 'var(--tint-red-soft)',
+    border: 'var(--tint-red-border)',
     description: 'Password policy, session timeout & account lockout settings',
   },
 }
@@ -189,10 +189,9 @@ export default function Home() {
 
       {/* Module Cards Grid */}
       <div
+        className="home-modules-grid"
         style={{
-          display: 'grid',
-          gridTemplateColumns: `repeat(${cols}, 1fr)`,
-          gap: '14px',
+          '--home-cols': cols,
         }}
       >
         {modules.map((mod) => (

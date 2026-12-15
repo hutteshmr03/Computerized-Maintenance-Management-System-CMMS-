@@ -5,13 +5,13 @@ import { useAuth } from '../auth.jsx'
 import { Empty, ErrorNote, Loading, Modal, Pill, fmtDateTime, money, useLoad, useToast } from '../ui.jsx'
 
 const TX_META = {
-  stock_in: { label: 'Stock In', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
-  reserve: { label: 'Reserved', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  unreserve: { label: 'Unreserved', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
-  issue: { label: 'Issued to WO', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
-  return: { label: 'Returned', bg: '#ecfeff', color: '#0e7490', border: '#a5f3fc' },
-  transfer: { label: 'Transfer', bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' },
-  adjustment: { label: 'Adjustment', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
+  stock_in: { label: 'Stock In', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
+  reserve: { label: 'Reserved', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  unreserve: { label: 'Unreserved', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
+  issue: { label: 'Issued to WO', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: 'var(--tint-blue-border)' },
+  return: { label: 'Returned', bg: 'var(--tint-cyan-bg)', color: 'var(--tint-cyan-text)', border: 'var(--tint-cyan-border)' },
+  transfer: { label: 'Transfer', bg: 'var(--tint-violet-bg)', color: 'var(--tint-violet-text)', border: 'var(--tint-violet-border)' },
+  adjustment: { label: 'Adjustment', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
 }
 
 function StockBar({ p }) {
@@ -28,7 +28,7 @@ function StockBar({ p }) {
           position: 'relative',
           height: '9px',
           width: '100%',
-          background: '#e2e8f0',
+          background: 'var(--track-bg)',
           borderRadius: '999px',
           overflow: 'visible',
         }}
@@ -50,7 +50,7 @@ function StockBar({ p }) {
               top: '-2px',
               bottom: '-2px',
               width: '2px',
-              background: '#0f172a',
+              background: 'var(--gauge-fill)',
               borderRadius: '1px',
             }}
           />
@@ -412,8 +412,8 @@ export default function Parts() {
                   display: 'flex',
                   alignItems: 'center',
                   gap: '8px',
-                  background: '#fef2f2',
-                  border: '1px solid #fecaca',
+                  background: 'var(--tint-red-bg)',
+                  border: '1px solid var(--tint-red-border)',
                   borderRadius: '6px',
                   padding: '5px 10px',
                   fontSize: '12px',
@@ -493,7 +493,7 @@ export default function Parts() {
                       <td>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                           {(p.warehouses || []).map((w) => (
-                            <span key={w.warehouse_id} className="b" style={{ background: '#f8fafc', fontSize: '10.5px' }}>
+                            <span key={w.warehouse_id} className="b" style={{ background: 'var(--subtle)', fontSize: '10.5px' }}>
                               {w.warehouse_code}: <strong>{w.on_hand}</strong> ({w.bin_code})
                             </span>
                           ))}

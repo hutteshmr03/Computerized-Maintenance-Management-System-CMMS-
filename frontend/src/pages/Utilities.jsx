@@ -15,15 +15,15 @@ import { useAuth } from '../auth.jsx'
 import { CriticalityBadge, Empty, ErrorNote, Loading, Modal, StatusBadge, fmtDateTime, useLoad, useToast } from '../ui.jsx'
 
 const STATUS_BADGE = {
-  normal: { label: 'Normal', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
-  warning: { label: 'Warning', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  critical: { label: 'Critical', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
+  normal: { label: 'Normal', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
+  warning: { label: 'Warning', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  critical: { label: 'Critical', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
 }
 
 const ALERT_STATUS = {
-  active: { label: 'Active', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
-  acknowledged: { label: 'Acknowledged', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  resolved: { label: 'Resolved', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
+  active: { label: 'Active', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
+  acknowledged: { label: 'Acknowledged', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  resolved: { label: 'Resolved', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
 }
 
 export default function Utilities() {
@@ -214,7 +214,7 @@ export default function Utilities() {
                 <div style={{ width: '100%', height: 260 }}>
                   <ResponsiveContainer>
                     <LineChart data={dashData.history} margin={{ top: 10, right: 20, left: 0, bottom: 5 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--grid-stroke-alt)" />
                       <XAxis dataKey="time" tick={{ fontSize: 11 }} />
                       <YAxis tick={{ fontSize: 11 }} />
                       <Tooltip />
@@ -311,7 +311,7 @@ export default function Utilities() {
                       <td>
                         {u.sensor_count} sensor(s)
                         {u.active_alerts > 0 && (
-                          <span className="b" style={{ marginLeft: '6px', background: '#fef2f2', color: '#b91c1c', fontSize: '10.5px' }}>
+                          <span className="b" style={{ marginLeft: '6px', background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', fontSize: '10.5px' }}>
                             {u.active_alerts} alert(s)
                           </span>
                         )}
@@ -461,7 +461,7 @@ export default function Utilities() {
                       <tr key={a.id}>
                         <td style={{ whiteSpace: 'nowrap', fontSize: '12px' }}>{fmtDateTime(a.created_at)}</td>
                         <td>
-                          <span className="b" style={{ background: a.severity === 'critical' ? '#fef2f2' : '#fffbeb', color: a.severity === 'critical' ? '#b91c1c' : '#b45309', textTransform: 'uppercase', fontSize: '10.5px' }}>
+                          <span className="b" style={{ background: a.severity === 'critical' ? 'var(--tint-red-bg)' : 'var(--tint-amber-bg)', color: a.severity === 'critical' ? 'var(--tint-red-text)' : 'var(--tint-amber-text)', textTransform: 'uppercase', fontSize: '10.5px' }}>
                             {a.severity}
                           </span>
                         </td>

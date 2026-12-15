@@ -311,7 +311,7 @@ export default function Contracts() {
                     <td><Link to={`/assets/${a.id}`} style={{ fontWeight: 600 }}>{a.name}</Link></td>
                     <td>{a.manufacturer || '—'}</td>
                     <td>
-                      <span className="b" style={{ background: a.under_warranty ? '#ecfdf5' : '#f1f5f9', color: a.under_warranty ? '#047857' : '#475569' }}>
+                      <span className="b" style={{ background: a.under_warranty ? 'var(--tint-green-bg)' : 'var(--surface-soft)', color: a.under_warranty ? 'var(--tint-green-text)' : 'var(--mu)' }}>
                         {a.under_warranty ? '✓ Under OEM Warranty' : 'Out of Warranty'}
                       </span>
                     </td>
@@ -354,7 +354,7 @@ export default function Contracts() {
                   <td className="n"><strong>⭐ {v.sla_rating}</strong></td>
                   <td className="n">{v.contract_count}</td>
                   <td>
-                    <span className="b" style={{ background: v.active ? '#ecfdf5' : '#f1f5f9', color: v.active ? '#047857' : '#475569' }}>
+                    <span className="b" style={{ background: v.active ? 'var(--tint-green-bg)' : 'var(--surface-soft)', color: v.active ? 'var(--tint-green-text)' : 'var(--mu)' }}>
                       {v.active ? 'Active' : 'Inactive'}
                     </span>
                   </td>
@@ -415,12 +415,12 @@ export default function Contracts() {
                     </td>
                     <td className="n">{money(cc.budget_annual)}</td>
                     <td className="n" style={{ fontWeight: 700 }}>{money(cc.budget_spent)}</td>
-                    <td className="n" style={{ color: cc.over_budget ? '#b91c1c' : '#047857', fontWeight: 600 }}>
+                    <td className="n" style={{ color: cc.over_budget ? 'var(--tint-red-text)' : 'var(--tint-green-text)', fontWeight: 600 }}>
                       {money(cc.variance)}
                     </td>
                     <td style={{ minWidth: '140px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <div style={{ flex: 1, height: '8px', background: '#e2e8f0', borderRadius: '999px', overflow: 'hidden' }}>
+                        <div style={{ flex: 1, height: '8px', background: 'var(--track-bg)', borderRadius: '999px', overflow: 'hidden' }}>
                           <div style={{ width: `${Math.min(100, cc.utilization_pct)}%`, height: '100%', background: cc.over_budget ? '#dc2626' : '#0f2942' }} />
                         </div>
                         <span style={{ fontSize: '11.5px', fontWeight: 700 }}>{cc.utilization_pct}%</span>

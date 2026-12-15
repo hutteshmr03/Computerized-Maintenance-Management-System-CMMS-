@@ -172,7 +172,18 @@ export default function Assets() {
             <thead><tr><th>Code</th><th>Asset</th><th>Category</th><th>Utility Type</th><th>Location</th><th>Status</th></tr></thead>
             <tbody>
               {data.map((a) => (
-                <tr key={a.id} className="click" onClick={() => navigate(`/assets/${a.id}`)}>
+                <tr
+                  key={a.id}
+                  className="click"
+                  tabIndex={0}
+                  onClick={() => navigate(`/assets/${a.id}`)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      navigate(`/assets/${a.id}`)
+                    }
+                  }}
+                >
                   <td className="num"><Link to={`/assets/${a.id}`}>{a.code}</Link></td>
                   <td>{a.name}</td>
                   <td>{a.category}</td>

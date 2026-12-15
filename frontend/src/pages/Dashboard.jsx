@@ -253,7 +253,7 @@ function EnterpriseDashboard({ d, user }) {
                 </span>
               </div>
               {/* Toggle Buttons: Week / Month / Year */}
-              <div style={{ display: 'flex', background: '#f3f4f6', borderRadius: '8px', padding: '2px' }}>
+              <div style={{ display: 'flex', background: 'var(--surface-muted)', borderRadius: '8px', padding: '2px' }}>
                 {['Week', 'Month', 'Year'].map((period) => (
                   <button
                     type="button"
@@ -261,8 +261,8 @@ function EnterpriseDashboard({ d, user }) {
                     onClick={() => setChartView(period)}
                     style={{
                       border: 'none',
-                      background: chartView === period ? '#1f2937' : 'transparent',
-                      color: chartView === period ? '#ffffff' : '#4b5563',
+                      background: chartView === period ? 'var(--pill-active-dark)' : 'transparent',
+                      color: chartView === period ? '#ffffff' : 'var(--chart-legend)',
                       fontWeight: 600,
                       fontSize: '0.75rem',
                       padding: '4px 10px',
@@ -281,11 +281,11 @@ function EnterpriseDashboard({ d, user }) {
             <div style={{ height: 260, width: '100%' }}>
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={chartData} margin={{ top: 10, right: 10, bottom: 0, left: -20 }}>
-                  <CartesianGrid stroke="#f3f4f6" vertical={false} />
+                  <CartesianGrid stroke="var(--grid-stroke)" vertical={false} />
                   <XAxis dataKey="month" tickLine={false} stroke="#9ca3af" fontSize={11} />
                   <YAxis tickLine={false} axisLine={false} stroke="#9ca3af" fontSize={11} />
                   <Tooltip
-                    contentStyle={{ borderRadius: '8px', border: '1px solid #e5e7eb', boxShadow: '0 2px 8px rgba(0,0,0,0.08)', fontSize: '0.8rem' }}
+                    contentStyle={{ background: 'var(--card)', color: 'var(--tx)', borderRadius: '8px', border: '1px solid var(--bd)', boxShadow: '0 2px 8px rgba(0,0,0,0.08)', fontSize: '0.8rem' }}
                   />
                   <Bar dataKey="pm_completed" name="PM Completed" fill="#2563eb" barSize={18} radius={[4, 4, 0, 0]} />
                   <Line type="monotone" dataKey="downtime_hours" name="Downtime (hrs)" stroke="#64748b" strokeWidth={2.5} dot={{ r: 3, fill: '#64748b' }} />
@@ -294,7 +294,7 @@ function EnterpriseDashboard({ d, user }) {
             </div>
 
             {/* Custom Legend at bottom-left */}
-            <div style={{ display: 'flex', gap: '1.25rem', marginTop: '0.75rem', fontSize: '0.8rem', color: '#4b5563' }}>
+            <div style={{ display: 'flex', gap: '1.25rem', marginTop: '0.75rem', fontSize: '0.8rem', color: 'var(--chart-legend)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <span style={{ width: 12, height: 12, background: '#2563eb', borderRadius: 2 }} />
                 <span>PM Completed per month</span>
@@ -634,8 +634,8 @@ function EnterpriseDashboard({ d, user }) {
                                   borderRadius: '99px',
                                   fontSize: '11px',
                                   fontWeight: 700,
-                                  background: isSevere ? '#fadcdc' : '#fdebc8',
-                                  color: isSevere ? '#9c2323' : '#8a5600',
+                                  background: isSevere ? 'var(--badge-bad-bg)' : 'var(--badge-warn-bg)',
+                                  color: isSevere ? 'var(--badge-bad-tx)' : 'var(--badge-warn-tx)',
                                   whiteSpace: 'nowrap',
                                 }}
                               >

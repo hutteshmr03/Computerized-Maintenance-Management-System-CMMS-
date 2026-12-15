@@ -219,7 +219,7 @@ export default function Hierarchy() {
 
       {loading && <Loading />}
 
-      <div style={{ display: 'grid', gridTemplateColumns: selectedNode ? '1fr 420px' : '1fr', gap: '1.5rem', alignItems: 'start' }}>
+      <div className={`hierarchy-split-grid${selectedNode ? ' has-selection' : ''}`}>
         {/* Left column: Hierarchy tree */}
         <div className="panel" style={{ padding: '1rem', minHeight: '500px', overflowX: 'auto' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', borderBottom: '1px solid var(--line)', paddingBottom: '8px' }}>

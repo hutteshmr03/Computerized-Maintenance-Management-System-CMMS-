@@ -22,16 +22,16 @@ const CATEGORIES = [
 ]
 
 const SEVERITIES = [
-  { id: 'low', label: 'Low', color: '#475569', bg: '#f1f5f9', border: '#cbd5e1' },
-  { id: 'medium', label: 'Medium', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
-  { id: 'high', label: 'High', color: '#b45309', bg: '#fffbeb', border: '#fde68a' },
-  { id: 'critical', label: 'Critical', color: '#b91c1c', bg: '#fef2f2', border: '#fecaca' },
+  { id: 'low', label: 'Low', color: 'var(--mu)', bg: 'var(--surface-soft)', border: 'var(--border-subtle)' },
+  { id: 'medium', label: 'Medium', color: 'var(--tint-blue-text)', bg: 'var(--tint-blue-bg)', border: 'var(--tint-blue-border)' },
+  { id: 'high', label: 'High', color: 'var(--tint-amber-text)', bg: 'var(--tint-amber-bg)', border: 'var(--tint-amber-border)' },
+  { id: 'critical', label: 'Critical', color: 'var(--tint-red-text)', bg: 'var(--tint-red-bg)', border: 'var(--tint-red-border)' },
 ]
 
 const STATUS_BADGES = {
-  submitted: { label: 'Pending Triage', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  converted: { label: 'Converted to WO', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
-  rejected: { label: 'Rejected / Closed', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+  submitted: { label: 'Pending Triage', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  converted: { label: 'Converted to WO', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
+  rejected: { label: 'Rejected / Closed', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
 }
 
 function SeverityPill({ severity }) {
@@ -283,11 +283,11 @@ export default function Requests() {
                           {r.machine_stopped && (
                             <span
                               className="b"
-                              style={{
+                                style={{
                                 fontSize: '11px',
-                                background: '#fef2f2',
-                                color: '#b91c1c',
-                                border: '1px solid #fecaca',
+                                background: 'var(--tint-red-bg)',
+                                color: 'var(--tint-red-text)',
+                                border: '1px solid var(--tint-red-border)',
                               }}
                             >
                               🛑 Machine Stopped
@@ -709,7 +709,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
               </span>
               <SeverityPill severity={request.severity} />
               {request.machine_stopped && (
-                <span className="b" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: '11px' }}>
+                <span className="b" style={{ background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: '1px solid var(--tint-red-border)', fontSize: '11px' }}>
                   🛑 Machine Stopped
                 </span>
               )}
@@ -731,7 +731,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
         <ErrorNote error={err} />
 
         {/* Asset & Symptom Summary Box */}
-        <div style={{ background: 'var(--subtle, #f8fafc)', border: '1px solid var(--bd)', borderRadius: '8px', padding: '12px', marginBottom: '14px' }}>
+        <div style={{ background: 'var(--subtle)', border: '1px solid var(--bd)', borderRadius: '8px', padding: '12px', marginBottom: '14px' }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
             <div>
               <div className="muted" style={{ fontSize: '11px' }}>Equipment</div>
@@ -766,7 +766,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
 
         {/* Already Converted or Rejected Info */}
         {request.status === 'converted' && (
-          <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', padding: '12px', fontSize: '13px', color: '#065f46', marginBottom: '12px' }}>
+          <div style={{ background: 'var(--tint-green-bg)', border: '1px solid var(--tint-green-border)', borderRadius: '8px', padding: '12px', fontSize: '13px', color: 'var(--tint-green-deep)', marginBottom: '12px' }}>
             <strong>Approved &amp; Converted:</strong> Reviewed by {request.reviewer_name || 'Manager'}.
             {request.converted_job_id && (
               <div style={{ marginTop: '6px' }}>
@@ -779,7 +779,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
         )}
 
         {request.status === 'rejected' && (
-          <div style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '12px', fontSize: '13px', color: '#334155', marginBottom: '12px' }}>
+          <div style={{ background: 'var(--surface-soft)', border: '1px solid var(--border-subtle)', borderRadius: '8px', padding: '12px', fontSize: '13px', color: 'var(--tx)', marginBottom: '12px' }}>
             <strong>Closed / Rejected</strong> by {request.reviewer_name || 'Manager'}: {request.rejection_reason}
           </div>
         )}
@@ -867,8 +867,8 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
             </div>
 
             {showRejectBox && (
-              <div style={{ background: '#fef2f2', border: '1px solid #fecaca', padding: '10px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <label htmlFor="reject-reason" style={{ fontSize: '12px', fontWeight: 600, color: '#991b1b' }}>
+              <div style={{ background: 'var(--tint-red-bg)', border: '1px solid var(--tint-red-border)', padding: '10px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <label htmlFor="reject-reason" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--tint-red-text)' }}>
                   Rejection / Duplicate Reason *
                 </label>
                 <div className="row" style={{ gap: '8px' }}>

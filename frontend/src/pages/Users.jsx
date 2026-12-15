@@ -662,8 +662,8 @@ export default function Users() {
                                 cursor: u.id === user?.id ? 'not-allowed' : 'pointer',
                                 opacity: u.id === user?.id ? 0.7 : 1,
                                 border: isInactive ? '1px solid var(--bd)' : '1px solid #86efac',
-                                background: isInactive ? '#f1f5f9' : '#ecfdf5',
-                                color: isInactive ? '#64748b' : '#047857',
+                                background: isInactive ? 'var(--surface-soft)' : 'var(--tint-green-bg)',
+                                color: isInactive ? 'var(--mu)' : 'var(--tint-green-text)',
                                 transition: 'all 0.2s ease',
                               }}
                             >
@@ -673,7 +673,7 @@ export default function Users() {
                                   display: 'inline-block',
                                   width: '26px',
                                   height: '14px',
-                                  background: isInactive ? '#cbd5e1' : '#10b981',
+                                  background: isInactive ? 'var(--switch-track-off)' : '#10b981',
                                   borderRadius: '14px',
                                   transition: 'background 0.2s ease',
                                   flexShrink: 0,
@@ -768,7 +768,7 @@ export default function Users() {
                                 onMouseEnter={(e) => {
                                   e.currentTarget.style.color = 'var(--accent, #2563eb)'
                                   e.currentTarget.style.borderColor = 'var(--accent, #93c5fd)'
-                                  e.currentTarget.style.background = '#eff6ff'
+                                  e.currentTarget.style.background = 'var(--surface-hover-soft)'
                                 }}
                                 onMouseLeave={(e) => {
                                   e.currentTarget.style.color = 'var(--mu)'
@@ -804,7 +804,7 @@ export default function Users() {
                                 onMouseEnter={(e) => {
                                   e.currentTarget.style.color = '#dc2626'
                                   e.currentTarget.style.borderColor = '#fca5a5'
-                                  e.currentTarget.style.background = '#fef2f2'
+                                  e.currentTarget.style.background = 'var(--surface-hover-danger)'
                                 }}
                                 onMouseLeave={(e) => {
                                   e.currentTarget.style.color = 'var(--mu)'
@@ -993,7 +993,7 @@ export default function Users() {
                         {st.city ? `${st.city}, ${st.country || 'Germany'}` : st.country || '—'}
                       </td>
                       <td>
-                        <span className="badge" style={{ background: '#f3f4f6', color: '#1f2937', fontSize: '11px' }}>
+                        <span className="badge" style={{ background: 'var(--badge-neutral-bg)', color: 'var(--pill-text-dark)', fontSize: '11px' }}>
                           {st.organization_name || 'Sumant Industrial Manufacturing AG'}
                         </span>
                       </td>
@@ -1004,8 +1004,8 @@ export default function Users() {
                         <span
                           className="badge"
                           style={{
-                            background: st.is_active ? '#dcfce7' : '#fee2e2',
-                            color: st.is_active ? '#15803d' : '#991b1b',
+                            background: st.is_active ? 'var(--badge-ok-pill-bg)' : 'var(--badge-bad-pill-bg)',
+                            color: st.is_active ? 'var(--tint-green-alt)' : 'var(--tint-red-text)',
                             fontSize: '11px',
                           }}
                         >
@@ -1627,13 +1627,13 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
           {(user.is_locked || user._focusPasswordReset) && (
             <div
               style={{
-                background: '#FFFBEB',
-                border: '1px solid #FDE68A',
+                background: 'var(--tint-amber-bg)',
+                border: '1px solid var(--tint-amber-border)',
                 borderLeft: '4px solid #D97706',
                 borderRadius: '6px',
                 padding: '10px 12px',
                 fontSize: '12px',
-                color: '#92400E',
+                color: 'var(--tint-amber-dark)',
                 lineHeight: 1.45,
               }}
             >
@@ -1990,7 +1990,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
           </div>
 
           {name === 'admin' && (
-            <div style={{ padding: '8px 12px', background: '#f0faff', border: '1px solid #b9e5ec', borderRadius: '6px', fontSize: '12px', color: '#0b5561' }}>
+            <div style={{ padding: '8px 12px', background: 'var(--tint-info-soft)', border: '1px solid var(--tint-info-border)', borderRadius: '6px', fontSize: '12px', color: 'var(--tint-info-text)' }}>
               ℹ️ <strong>Administrator Role:</strong> Automatically retains full enterprise wildcard access (<code>*</code>). Module privileges below are displayed for capability reference.
             </div>
           )}

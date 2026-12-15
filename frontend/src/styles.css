@@ -39,6 +39,91 @@
   --graphite: var(--navy);
   --graphite-2: #142e54;
   --yellow: var(--gold);
+
+  /* Surface, border, gauge & tint tokens (light defaults match exact existing colors) */
+  --subtle: #f8fafc;
+  --surface-soft: #f1f5f9;
+  --surface-muted: #f3f4f6;
+  --surface-faint: #f9fafb;
+  --surface-hover: #f0f7ff;
+  --track-bg: #e2e8f0;
+  --border-subtle: #cbd5e1;
+  --border-input: #d1d5db;
+  --gauge-fill: #0f172a;
+  --grid-stroke: #f3f4f6;
+  --grid-stroke-alt: #e2e8f0;
+  --tint-green-bg: #ecfdf5;
+  --tint-green-soft: #f0fdf4;
+  --tint-green-border: #a7f3d0;
+  --tint-green-border-soft: #bbf7d0;
+  --tint-green-text: #047857;
+  --tint-green-deep: #065f46;
+  --tint-green-alt: #15803d;
+  --tint-blue-bg: #eff6ff;
+  --tint-blue-soft: #f0f7ff;
+  --tint-info-soft: #f0faff;
+  --tint-blue-border: #bfdbfe;
+  --tint-info-border: #b9e5ec;
+  --tint-blue-text: #1d4ed8;
+  --tint-blue-deep: #1e3a8a;
+  --tint-info-text: #0b5561;
+  --tint-amber-bg: #fffbeb;
+  --tint-amber-soft: #fffaf0;
+  --tint-amber-border: #fde68a;
+  --tint-amber-border-soft: #f6d89b;
+  --tint-amber-text: #b45309;
+  --tint-amber-deep: #805100;
+  --tint-amber-dark: #92400e;
+  --tint-red-bg: #fef2f2;
+  --tint-red-soft: #fff5f5;
+  --tint-red-border: #fecaca;
+  --tint-red-border-soft: #f7c3c3;
+  --tint-red-border-strong: #fca5a5;
+  --tint-red-text: #b91c1c;
+  --tint-red-deep: #931b1b;
+  --badge-bg: #e6edf7;
+  --badge-tx: #27406b;
+  --badge-ok-bg: #d9f2e6;
+  --badge-ok-tx: #17704a;
+  --badge-bad-bg: #fadcdc;
+  --badge-bad-tx: #9c2323;
+  --badge-warn-bg: #fdebc8;
+  --badge-warn-tx: #8a5600;
+  --badge-info-bg: #d4f0f2;
+  --badge-info-tx: #0a6870;
+  --badge-grey-bg: #e5edf5;
+  --badge-grey-tx: #4b5d78;
+  --badge-purple-bg: #f3e8ff;
+  --badge-purple-tx: #6b21a8;
+  --badge-open-bg: #dde8f7;
+  --badge-open-tx: #27406b;
+  --login-heading: #111827;
+  --login-label: #374151;
+  --login-muted: #6b7280;
+  --login-btn-bg: #111827;
+  --login-btn-hover: #1f2937;
+  --login-input-border: #e5e7eb;
+  --chart-legend: #4b5563;
+  --pill-active-dark: #1f2937;
+  --pill-text-dark: #1f2937;
+  --switch-track-off: #cbd5e1;
+  --badge-neutral-bg: #f3f4f6;
+  --badge-ok-pill-bg: #dcfce7;
+  --badge-bad-pill-bg: #fee2e2;
+  --tint-cyan-bg: #ecfeff;
+  --tint-cyan-text: #0e7490;
+  --tint-cyan-border: #a5f3fc;
+  --tint-violet-bg: #f5f3ff;
+  --tint-violet-text: #6d28d9;
+  --tint-violet-border: #ddd6fe;
+  --surface-checked-alpha: rgba(14, 154, 167, 0.05);
+  --surface-hover-soft: #eff6ff;
+  --surface-hover-danger: #fef2f2;
+  --home-dash-bg: #e8f0fb;
+  --home-dash-bd: #c7d9f7;
+  --home-proc-bg: #fdf2f8;
+  --home-proc-bd: #fbcfe8;
+  --home-cal-bd: #86efac;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -62,6 +147,90 @@
     --warn-bg: #3d2a00;
     --bad-bg: #3d1410;
     --info-bg: #0f3047;
+
+    --subtle: #182946;
+    --surface-soft: #1c2c4c;
+    --surface-muted: #1e293b;
+    --surface-faint: #0b1424;
+    --surface-hover: #1b3152;
+    --track-bg: #24365a;
+    --border-subtle: #334a73;
+    --border-input: #334a73;
+    --gauge-fill: #e2e8f0;
+    --grid-stroke: #24365a;
+    --grid-stroke-alt: #24365a;
+    --tint-green-bg: #0f2f23;
+    --tint-green-soft: #0f2f23;
+    --tint-green-border: #1d5c43;
+    --tint-green-border-soft: #1d5c43;
+    --tint-green-text: #6ee7b7;
+    --tint-green-deep: #a7f3d0;
+    --tint-green-alt: #6ee7b7;
+    --tint-blue-bg: #132847;
+    --tint-blue-soft: #132847;
+    --tint-info-soft: #0f2c3f;
+    --tint-blue-border: #254b80;
+    --tint-info-border: #1a4d66;
+    --tint-blue-text: #93c5fd;
+    --tint-blue-deep: #bfdbfe;
+    --tint-info-text: #67e8f9;
+    --tint-amber-bg: #332200;
+    --tint-amber-soft: #332200;
+    --tint-amber-border: #784f00;
+    --tint-amber-border-soft: #784f00;
+    --tint-amber-text: #fcd34d;
+    --tint-amber-deep: #fcd34d;
+    --tint-amber-dark: #fcd34d;
+    --tint-red-bg: #381418;
+    --tint-red-soft: #381418;
+    --tint-red-border: #7f232b;
+    --tint-red-border-soft: #7f232b;
+    --tint-red-border-strong: #991b1b;
+    --tint-red-text: #fca5a5;
+    --tint-red-deep: #fecaca;
+    --badge-bg: #1c2c4c;
+    --badge-tx: #cbd5e1;
+    --badge-ok-bg: #113827;
+    --badge-ok-tx: #6ee7b7;
+    --badge-bad-bg: #3d1410;
+    --badge-bad-tx: #fca5a5;
+    --badge-warn-bg: #3d2a00;
+    --badge-warn-tx: #fcd34d;
+    --badge-info-bg: #0f3047;
+    --badge-info-tx: #67e8f9;
+    --badge-grey-bg: #1e293b;
+    --badge-grey-tx: #cbd5e1;
+    --badge-purple-bg: #2e1d4a;
+    --badge-purple-tx: #d8b4fe;
+    --badge-open-bg: #172b4d;
+    --badge-open-tx: #93c5fd;
+    --login-heading: #e6edf7;
+    --login-label: #cbd5e1;
+    --login-muted: #93a3bb;
+    --login-btn-bg: #0e9aa7;
+    --login-btn-hover: #0c8793;
+    --login-input-border: #24365a;
+    --chart-legend: #cbd5e1;
+    --pill-active-dark: #0e9aa7;
+    --pill-text-dark: #e6edf7;
+    --switch-track-off: #475569;
+    --badge-neutral-bg: #1e293b;
+    --badge-ok-pill-bg: #113827;
+    --badge-bad-pill-bg: #3d1410;
+    --tint-cyan-bg: #0f3047;
+    --tint-cyan-text: #67e8f9;
+    --tint-cyan-border: #1a4d66;
+    --tint-violet-bg: #2e1d4a;
+    --tint-violet-text: #d8b4fe;
+    --tint-violet-border: #5b21b6;
+    --surface-checked-alpha: rgba(14, 154, 167, 0.16);
+    --surface-hover-soft: #1a3254;
+    --surface-hover-danger: #3d1410;
+    --home-dash-bg: #132847;
+    --home-dash-bd: #254b80;
+    --home-proc-bg: #36172c;
+    --home-proc-bd: #6b2956;
+    --home-cal-bd: #1d5c43;
   }
 }
 
@@ -318,7 +487,7 @@ a:hover {
   text-decoration: none;
 }
 .bell-popover-item.unread {
-  background: #f0f7ff;
+  background: var(--tint-blue-soft);
 }
 
 .header-logout-btn {
@@ -816,24 +985,24 @@ main, .main-content {
 }
 
 .note.warn, .al.w {
-  background: #fffaf0;
+  background: var(--tint-amber-soft);
   border-left: 4px solid var(--amb);
-  border-color: #f6d89b;
-  color: #805100;
+  border-color: var(--tint-amber-border-soft);
+  color: var(--tint-amber-deep);
 }
 
 .note.bad, .al.r {
-  background: #fff5f5;
+  background: var(--tint-red-soft);
   border-left: 4px solid var(--red);
-  border-color: #f7c3c3;
-  color: #931b1b;
+  border-color: var(--tint-red-border-soft);
+  color: var(--tint-red-deep);
 }
 
 .note.info, .al.i {
-  background: #f0faff;
+  background: var(--tint-info-soft);
   border-left: 4px solid var(--teal);
-  border-color: #b9e5ec;
-  color: #0b5561;
+  border-color: var(--tint-info-border);
+  color: var(--tint-info-text);
 }
 
 .note a {
@@ -1216,23 +1385,23 @@ tr.row-due-soon:hover td {
   display: inline-block;
   line-height: 1.4;
   white-space: nowrap;
-  background: #e6edf7;
-  color: #27406b;
+  background: var(--badge-bg);
+  color: var(--badge-tx);
 }
 
-.b.g1, .b.success, .badge.green, .badge-green   { background: #d9f2e6; color: #17704a; }
-.b.r, .b.danger, .badge.red, .badge-red       { background: #fadcdc; color: #9c2323; }
-.b.a, .b.warning, .badge.amber, .badge-amber   { background: #fdebc8; color: #8a5600; }
-.b.t, .b.info, .badge.teal, .badge-teal, .badge.blue, .badge-blue     { background: #d4f0f2; color: #0a6870; }
-.badge.grey, .badge-grey     { background: #e5edf5; color: #4b5d78; }
-.badge.purple, .badge-purple { background: #f3e8ff; color: #6b21a8; }
+.b.g1, .b.success, .badge.green, .badge-green   { background: var(--badge-ok-bg); color: var(--badge-ok-tx); }
+.b.r, .b.danger, .badge.red, .badge-red       { background: var(--badge-bad-bg); color: var(--badge-bad-tx); }
+.b.a, .b.warning, .badge.amber, .badge-amber   { background: var(--badge-warn-bg); color: var(--badge-warn-tx); }
+.b.t, .b.info, .badge.teal, .badge-teal, .badge.blue, .badge-blue     { background: var(--badge-info-bg); color: var(--badge-info-tx); }
+.badge.grey, .badge-grey     { background: var(--badge-grey-bg); color: var(--badge-grey-tx); }
+.badge.purple, .badge-purple { background: var(--badge-purple-bg); color: var(--badge-purple-tx); }
 
 /* Status mappings */
-.badge.status-operational, .badge.status-closed, .badge.status-ok { background: #d9f2e6; color: #17704a; }
-.badge.status-breakdown, .badge.status-critical, .badge.status-overdue, .badge.status-low { background: #fadcdc; color: #9c2323; }
-.badge.status-high, .badge.status-warning, .badge.status-assigned { background: #fdebc8; color: #8a5600; }
-.badge.status-in_progress, .badge.status-completed { background: #d4f0f2; color: #0a6870; }
-.badge.status-open, .badge.status-normal { background: #dde8f7; color: #27406b; }
+.badge.status-operational, .badge.status-closed, .badge.status-ok { background: var(--badge-ok-bg); color: var(--badge-ok-tx); }
+.badge.status-breakdown, .badge.status-critical, .badge.status-overdue, .badge.status-low { background: var(--badge-bad-bg); color: var(--badge-bad-tx); }
+.badge.status-high, .badge.status-warning, .badge.status-assigned { background: var(--badge-warn-bg); color: var(--badge-warn-tx); }
+.badge.status-in_progress, .badge.status-completed { background: var(--badge-info-bg); color: var(--badge-info-tx); }
+.badge.status-open, .badge.status-normal { background: var(--badge-open-bg); color: var(--badge-open-tx); }
 
 /* ==========================================================================
    BAR COMPONENT (HR Template .bar)
@@ -1768,4 +1937,55 @@ textarea {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* ==========================================================================
+   RESPONSIVE MODULE & HIERARCHY GRIDS (Tablet <= 1024px)
+   ========================================================================== */
+
+.home-modules-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--home-cols, 4), 1fr);
+  gap: 14px;
+}
+
+.hierarchy-split-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+.hierarchy-split-grid.has-selection {
+  grid-template-columns: 1fr 420px;
+}
+
+@media (max-width: 1024px) {
+  .home-modules-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .hierarchy-split-grid.has-selection {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   ACCESSIBLE KEYBOARD FOCUS OUTLINES (:focus-visible only, zero layout shift)
+   ========================================================================== */
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible,
+tr.click:focus-visible,
+.tree-row:focus-visible,
+.kanban-card:focus-visible,
+.modal input:focus-visible,
+.modal select:focus-visible,
+.modal textarea:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
 }

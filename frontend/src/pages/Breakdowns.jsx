@@ -13,10 +13,10 @@ import {
 } from '../ui.jsx'
 
 const DOWNTIME_TYPES = {
-  unplanned: { label: 'Unplanned Breakdown', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
-  planned: { label: 'Planned Stop', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
-  minor_stop: { label: 'Minor Stop (<15m)', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  none: { label: 'No Production Stop', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+  unplanned: { label: 'Unplanned Breakdown', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
+  planned: { label: 'Planned Stop', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: 'var(--tint-blue-border)' },
+  minor_stop: { label: 'Minor Stop (<15m)', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  none: { label: 'No Production Stop', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
 }
 
 function fmtMinutes(mins) {
@@ -265,16 +265,16 @@ export default function Breakdowns() {
                         <StatusBadge status={b.status} />
                         <div style={{ marginTop: '4px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                           {b.rca_completed ? (
-                            <span className="b" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontSize: '10.5px' }}>
+                            <span className="b" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border)', fontSize: '10.5px' }}>
                               ✓ RCA Complete
                             </span>
                           ) : (
-                            <span className="b" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', fontSize: '10.5px' }}>
+                            <span className="b" style={{ background: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: '1px solid var(--tint-amber-border)', fontSize: '10.5px' }}>
                               ⚠ RCA Pending
                             </span>
                           )}
                           {b.production_confirmed_by && (
-                            <span className="b" style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: '10.5px' }}>
+                            <span className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)', fontSize: '10.5px' }}>
                               ✓ Restart Verified
                             </span>
                           )}
@@ -431,9 +431,9 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(3, 1fr)',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
             gap: '8px',
-            background: 'var(--subtle, #f8fafc)',
+            background: 'var(--subtle)',
             border: '1px solid var(--bd)',
             borderRadius: '8px',
             padding: '10px 12px',
@@ -453,7 +453,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
           </div>
           <div>
             <div className="muted" style={{ fontSize: '10.5px', textTransform: 'uppercase', fontWeight: 600 }}>3. Total Downtime</div>
-            <div style={{ fontWeight: 700, fontSize: '14px', color: '#b91c1c', marginTop: '2px' }}>{fmtMinutes(liveDurationMins)}</div>
+            <div style={{ fontWeight: 700, fontSize: '14px', color: 'var(--tint-red-text)', marginTop: '2px' }}>{fmtMinutes(liveDurationMins)}</div>
             <div className="muted" style={{ fontSize: '11px', marginTop: '2px' }}>
               {breakdown.production_confirmed_by ? `Restarted (${breakdown.production_confirmed_by})` : 'Awaiting restart check'}
             </div>
@@ -604,7 +604,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
           </div>
 
           {/* Trial Run Production Confirmation */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '8px 12px', borderRadius: '6px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--tint-green-soft)', border: '1px solid var(--tint-green-border-soft)', padding: '8px 12px', borderRadius: '6px' }}>
             <input
               id="rca-confirm"
               type="checkbox"
@@ -613,7 +613,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
               onChange={(e) => setConfirmRestart(e.target.checked)}
               style={{ width: 'auto' }}
             />
-            <label htmlFor="rca-confirm" style={{ fontSize: '12px', fontWeight: 600, color: '#065f46', margin: 0, cursor: 'pointer' }}>
+            <label htmlFor="rca-confirm" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--tint-green-deep)', margin: 0, cursor: 'pointer' }}>
               {breakdown.production_confirmed_by
                 ? `Trial Run & Production Restart Confirmed by ${breakdown.production_confirmed_by} (${fmtDateTime(breakdown.production_confirmed_at)})`
                 : 'Confirm Trial Run & Machine Restarted for Production'}

@@ -59,9 +59,11 @@ export default function Reports() {
         const hm = await api.get('/api/reports/failure-heatmap')
         setHeatmapData(hm)
       } else if (tab === 'downtime') {
+        if (!assetId) return
         const dt = await api.get(`/api/reports/downtime?asset_id=${assetId}&year=${year}`)
         setReport(dt)
       } else if (tab === 'mtbf') {
+        if (!assetId) return
         const mt = await api.get(`/api/reports/mtbf?asset_id=${assetId}&year=${year}`)
         setReport(mt)
       }
@@ -405,7 +407,7 @@ export default function Reports() {
       {/* TAB 5: MTBF DRILLDOWN */}
       {tab === 'mtbf' && report && (
         <div className="stack" style={{ gap: '1rem' }}>
-          <div className="figures" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
+          <div className="figures" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
             <div className="figure">
               <div className="v">{num(report.uptime_hours, 0)} h</div>
               <div className="l">Total Running Hours</div>

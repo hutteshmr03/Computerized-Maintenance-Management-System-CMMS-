@@ -230,7 +230,7 @@ export default function Security() {
           {/* Section 1 — Password Policy */}
           <div className="card">
             <div className="row" style={{ alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
-              <div style={{ ...ICON_STYLE, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe' }}>
+              <div style={{ ...ICON_STYLE, background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)' }}>
                 <IconPassword />
               </div>
               <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Password Policy</h2>
@@ -259,7 +259,7 @@ export default function Security() {
           {/* Section 2 — Session Policy */}
           <div className="card">
             <div className="row" style={{ alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
-              <div style={{ ...ICON_STYLE, background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0' }}>
+              <div style={{ ...ICON_STYLE, background: 'var(--tint-green-soft)', color: 'var(--tint-green-alt)', border: '1px solid var(--tint-green-border-soft)' }}>
                 <IconSession />
               </div>
               <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Session Policy</h2>
