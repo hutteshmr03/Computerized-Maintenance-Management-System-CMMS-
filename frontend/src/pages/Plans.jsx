@@ -869,12 +869,12 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
   }
 
   return (
-    <Modal title={isEdit ? `Edit PM Plan (${plan.code})` : 'Create 4-Trigger PM Plan (SCR-023)'} onClose={onClose}>
+    <Modal title={isEdit ? `Edit PM Plan (${plan.code})` : 'Create 4-Trigger PM Plan (SCR-023)'} onClose={onClose} maxWidth="680px">
       <form onSubmit={handleSubmit} className="stack">
         <ErrorNote error={err} />
 
-        <div className="row">
-          <div style={{ flex: 1 }}>
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 260px', minWidth: 0 }}>
             <label>Machine / Equipment *</label>
             <select required disabled={isEdit} value={assetId} onChange={(e) => setAssetId(e.target.value)}>
               <option value="">Select equipment...</option>
@@ -886,7 +886,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
             </select>
           </div>
 
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: '1 1 240px', minWidth: 0 }}>
             <label>DIN 31051 Activity *</label>
             <select value={dinType} onChange={(e) => setDinType(e.target.value)}>
               <option value="inspection">Inspection (Inspektion)</option>
@@ -908,8 +908,8 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           />
         </div>
 
-        <div className="row">
-          <div style={{ flex: 1 }}>
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1.4 1 220px', minWidth: 0 }}>
             <label>Trigger Type *</label>
             <select value={triggerType} onChange={(e) => setTriggerType(e.target.value)}>
               <option value="calendar">1. Calendar Interval (Daily/Weekly/Monthly)</option>
@@ -921,7 +921,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
 
           {triggerType === 'calendar' && (
             <>
-              <div style={{ flex: 1 }}>
+              <div style={{ flex: '1.2 1 190px', minWidth: 0 }}>
                 <label>Frequency Preset (URS-016)</label>
                 <select value={frequencyPreset} onChange={(e) => handlePresetChange(e.target.value)}>
                   {Object.entries(FREQ_PRESETS).map(([k, v]) => (
@@ -929,7 +929,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
                   ))}
                 </select>
               </div>
-              <div style={{ width: '110px' }}>
+              <div style={{ flex: '0 0 96px', minWidth: 0 }}>
                 <label>Days *</label>
                 <input
                   type="number"
@@ -946,7 +946,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           )}
 
           {triggerType === 'running_hours' && (
-            <div style={{ flex: 1 }}>
+            <div style={{ flex: '1 1 200px', minWidth: 0 }}>
               <label>Interval (Running Hours) *</label>
               <input
                 type="number"
@@ -960,7 +960,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           )}
 
           {triggerType === 'event' && (
-            <div style={{ flex: 1 }}>
+            <div style={{ flex: '1 1 220px', minWidth: 0 }}>
               <label>Trigger Event Rule *</label>
               <select value={eventTrigger} onChange={(e) => setEventTrigger(e.target.value)}>
                 {EVENT_PRESETS.map((ev) => (
@@ -979,8 +979,8 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
         )}
 
         {triggerType === 'condition' && (
-          <div className="row">
-            <div style={{ flex: 1 }}>
+          <div className="row" style={{ alignItems: 'flex-end' }}>
+            <div style={{ flex: '1.3 1 170px', minWidth: 0 }}>
               <label>Condition Metric</label>
               <select value={conditionMetric} onChange={(e) => setConditionMetric(e.target.value)}>
                 <option value="vibration">Vibration (mm/s)</option>
@@ -988,14 +988,14 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
                 <option value="oil_pressure">Oil Pressure (bar)</option>
               </select>
             </div>
-            <div style={{ width: '110px' }}>
+            <div style={{ flex: '0 0 115px', minWidth: 0 }}>
               <label>Rule</label>
               <select value={conditionOperator} onChange={(e) => setConditionOperator(e.target.value)}>
                 <option value=">=">&gt;= (Above)</option>
                 <option value="<=">&lt;= (Below)</option>
               </select>
             </div>
-            <div style={{ flex: 1 }}>
+            <div style={{ flex: '1 1 130px', minWidth: 0 }}>
               <label>Threshold Value *</label>
               <input
                 type="number"
@@ -1005,7 +1005,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
                 onChange={(e) => setConditionThreshold(e.target.value)}
               />
             </div>
-            <div style={{ width: '130px' }}>
+            <div style={{ flex: '0 0 125px', minWidth: 0 }}>
               <label>Cooldown (Hours)</label>
               <input
                 type="number"
@@ -1018,8 +1018,8 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           </div>
         )}
 
-        <div className="row">
-          <div style={{ flex: 1 }}>
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 140px', minWidth: 0 }}>
             <label>Priority</label>
             <select value={priority} onChange={(e) => setPriority(e.target.value)}>
               <option value="critical">Critical</option>
@@ -1028,11 +1028,11 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
               <option value="low">Low</option>
             </select>
           </div>
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: '0 0 115px', minWidth: 0 }}>
             <label>Est. Hours</label>
             <input type="number" step="0.5" value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} />
           </div>
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: '1.4 1 220px', minWidth: 0 }}>
             <label>Default Assignee</label>
             <select value={assignedTo} onChange={(e) => setAssignedTo(e.target.value)}>
               <option value="">(Unassigned)</option>
@@ -1045,18 +1045,29 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           </div>
         </div>
 
-        <div className="row" style={{ gap: '16px', flexWrap: 'wrap' }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
-            <input type="checkbox" checked={lotoRequired} onChange={(e) => setLotoRequired(e.target.checked)} style={{ width: 'auto' }} />
+        <div
+          className="row"
+          style={{
+            gap: '12px 24px',
+            flexWrap: 'wrap',
+            padding: '10px 12px',
+            background: 'var(--bg)',
+            border: '1px solid var(--bd)',
+            borderRadius: '8px',
+            marginTop: '4px',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0, color: 'var(--tx)' }}>
+            <input type="checkbox" checked={lotoRequired} onChange={(e) => setLotoRequired(e.target.checked)} style={{ width: 'auto', margin: 0 }} />
             <strong>Require LOTO Safety Permit</strong>
           </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
-            <input type="checkbox" checked={requiresApproval} onChange={(e) => setRequiresApproval(e.target.checked)} style={{ width: 'auto' }} />
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0, color: 'var(--tx)' }}>
+            <input type="checkbox" checked={requiresApproval} onChange={(e) => setRequiresApproval(e.target.checked)} style={{ width: 'auto', margin: 0 }} />
             <strong>Require Manager Approval Before Execution</strong>
           </label>
           {isEdit && (
-            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
-              <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} style={{ width: 'auto' }} />
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0, color: 'var(--tx)' }}>
+              <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} style={{ width: 'auto', margin: 0 }} />
               <strong>Schedule Active</strong>
             </label>
           )}

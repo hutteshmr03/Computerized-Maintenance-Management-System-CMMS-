@@ -258,7 +258,7 @@ export function ToastProvider({ children }) {
 }
 
 /* ---------- modal ---------- */
-export function Modal({ title, onClose, children }) {
+export function Modal({ title, onClose, children, maxWidth }) {
   useEffect(() => {
     const onKey = (e) => e.key === 'Escape' && onClose()
     window.addEventListener('keydown', onKey)
@@ -266,7 +266,14 @@ export function Modal({ title, onClose, children }) {
   }, [onClose])
   return (
     <div id="modal-overlay" className="modal-overlay scrim" onClick={onClose}>
-      <div className="modal modal-box" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        style={maxWidth ? { maxWidth } : undefined}
+        onClick={(e) => e.stopPropagation()}
+      >
         <h3 className="modal-title">{title}</h3>
         {children}
       </div>
