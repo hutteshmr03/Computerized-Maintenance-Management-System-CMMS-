@@ -174,7 +174,7 @@ export default function Calibration() {
   const [filterDueSoon, setFilterDueSoon] = useState(false)
 
   const { data: calibrations, error, loading, reload } = useLoad(() => api.get('/api/calibrations'), [])
-  const { data: assets } = useLoad(() => api.get('/api/assets'), [])
+  const { data: assets } = useLoad(() => api.get('/api/assets?requires_calibration=true'), [])
 
   const canManage = can('asset.create') || can('asset.edit') || can('calibration.manage') || ['super_admin', 'maintenance_manager', 'plant_head'].includes(user?.role)
 

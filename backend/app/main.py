@@ -1581,6 +1581,7 @@ def asset_dict(db: Session, a: m.Asset) -> dict:
         "purchase_date": a.purchase_date.isoformat() if getattr(a, "purchase_date", None) else None,
         "purchased_from": getattr(a, "purchased_from", "") or "",
         "purchase_cost": getattr(a, "purchase_cost", 0.0) or 0.0,
+        "requires_calibration": bool(getattr(a, "requires_calibration", True)),
         "install_date": a.install_date.isoformat() if a.install_date else None,
         "expected_life_years": a.expected_life_years,
         "serial_number": a.serial_number,
@@ -2167,6 +2168,7 @@ def list_assets(
     q: str = "",
     tier: str = "",
     utility_type: str = "",
+    requires_calibration: bool | None = None,
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
@@ -2179,6 +2181,10 @@ def list_assets(
     ).order_by(m.Asset.code)
     if tier:
         stmt = stmt.where(m.Asset.tier == tier)
+    if requires_calibration is True:
+        stmt = stmt.where(m.Asset.requires_calibration.is_(True))
+    elif requires_calibration is False:
+        stmt = stmt.where(m.Asset.requires_calibration.is_(False))
     if utility_type:
         if utility_type == "other":
             stmt = stmt.where(
@@ -2203,11 +2209,24 @@ def list_assets(
     return [asset_dict(db, a) for a in rows]
 
 
+def _next_unused_asset_code(db: Session) -> str:
+    """Return the lowest sequential AST-XXXX code >= max(id, existing AST-N) + 1 that does not exist."""
+    max_id = db.scalar(select(func.max(m.Asset.id))) or 0
+    max_num = int(max_id)
+    for existing_code in db.scalars(select(m.Asset.code)).all():
+        m_code = re.match(r"^AST-(\d+)$", (existing_code or "").strip().upper())
+        if m_code:
+            max_num = max(max_num, int(m_code.group(1)))
+    n = max_num + 1
+    while db.scalar(select(m.Asset.id).where(m.Asset.code == f"AST-{n:04d}")) is not None:
+        n += 1
+    return f"AST-{n:04d}"
+
+
 @app.get("/api/assets/next-code")
 def get_next_asset_code(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     require_tenant_org_id(user)
-    n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
-    return {"code": f"AST-{n:04d}"}
+    return {"code": _next_unused_asset_code(db)}
 
 
 class AssetIn(BaseModel):
@@ -2219,6 +2238,7 @@ class AssetIn(BaseModel):
     purchase_date: date | None = None
     purchased_from: str = ""
     purchase_cost: float = 0.0
+    requires_calibration: bool = True
     location_id: int
     tier: str = "asset"
     criticality: str = "B"
@@ -2234,11 +2254,10 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
     parent = load_in_tenant(db, m.Asset, body.parent_id, user) if body.parent_id else None
     org_id = resolve_create_org(user, parent_org_id=(parent.organization_id if parent else loc.organization_id))
     site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
-    n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
     clean_vendor = body.purchased_from.strip()
     clean_utility = body.utility_type.strip() if body.utility_type else None
     asset = m.Asset(
-        code=f"AST-{n:04d}",
+        code=_next_unused_asset_code(db),
         name=body.name.strip(),
         category=body.category,
         is_movable=body.is_movable,
@@ -2247,6 +2266,7 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
         purchase_date=body.purchase_date,
         purchased_from=clean_vendor,
         purchase_cost=max(0.0, float(body.purchase_cost or 0.0)),
+        requires_calibration=bool(body.requires_calibration),
         install_date=body.purchase_date,
         manufacturer=clean_vendor,
         location_id=loc.id,
@@ -8020,6 +8040,8 @@ def create_calibration(
         raise HTTPException(403, "Your role is not allowed to perform action: asset.manage.")
 
     asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+    if getattr(asset, "requires_calibration", True) is False:
+        raise HTTPException(422, "Calibration is marked as Not Required for this asset.")
 
     cal = m.Calibration(
         organization_id=asset.organization_id,

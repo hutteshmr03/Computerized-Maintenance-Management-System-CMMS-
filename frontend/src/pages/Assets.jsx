@@ -4,13 +4,23 @@ import { api } from '../api'
 import { useAuth } from '../auth.jsx'
 import { Empty, ErrorNote, Loading, Modal, Pill, fmtDate, money, useLoad, useToast } from '../ui.jsx'
 
-function AddAsset({ locations, onClose, onSaved }) {
+function computeNextAstCode(assets) {
+  let maxNum = 0
+  for (const a of assets || []) {
+    const m = String(a?.code || '').trim().toUpperCase().match(/^AST-(\d+)$/)
+    if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10))
+  }
+  return `AST-${String(maxNum + 1).padStart(4, '0')}`
+}
+
+function AddAsset({ locations, assets, onClose, onSaved }) {
   const toast = useToast()
-  const [nextCode, setNextCode] = useState('Auto-generated')
+  const [nextCode, setNextCode] = useState(() => computeNextAstCode(assets))
   const [f, setF] = useState({
     name: '',
     utility_type: '',
     custom_utility_type: '',
+    calibration_required: '',
     purchase_date: '',
     purchased_from: '',
     purchase_cost: '',
@@ -26,7 +36,9 @@ function AddAsset({ locations, onClose, onSaved }) {
     let active = true
     api.get('/api/assets/next-code')
       .then((res) => {
-        if (active && res?.code) setNextCode(res.code)
+        if (active && res?.code) {
+          setNextCode(res.code)
+        }
       })
       .catch(() => {})
     return () => { active = false }
@@ -41,12 +53,17 @@ function AddAsset({ locations, onClose, onSaved }) {
       setError('Please enter the custom utility type.')
       return
     }
+    if (!f.calibration_required) {
+      setError('Please select whether Calibration is required (Yes or No).')
+      return
+    }
     setSaving(true)
     try {
       const a = await api.post('/api/assets', {
         name: f.name.trim(),
         location_id: Number(f.location_id),
         utility_type: resolvedUtility || null,
+        requires_calibration: f.calibration_required === 'yes',
         purchase_date: f.purchase_date || null,
         purchased_from: f.purchased_from.trim(),
         purchase_cost: Number(f.purchase_cost) || 0,
@@ -69,7 +86,7 @@ function AddAsset({ locations, onClose, onSaved }) {
 
         <div className="row" style={{ alignItems: 'flex-end' }}>
           <div style={{ flex: '0 0 180px', minWidth: 0 }}>
-            <label htmlFor="acode">Asset Tag / Code (Auto)</label>
+            <label htmlFor="acode">Asset Code (Auto)</label>
             <input
               id="acode"
               type="text"
@@ -85,7 +102,7 @@ function AddAsset({ locations, onClose, onSaved }) {
             />
           </div>
           <div style={{ flex: '1 1 280px', minWidth: 0 }}>
-            <label htmlFor="an">Equipment / Asset Name *</label>
+            <label htmlFor="an">Asset Name *</label>
             <input
               id="an"
               value={f.name}
@@ -98,13 +115,13 @@ function AddAsset({ locations, onClose, onSaved }) {
         </div>
 
         <div className="row" style={{ alignItems: 'flex-end' }}>
-          <div style={{ flex: '1 1 220px', minWidth: 0 }}>
-            <label htmlFor="al">Plant Location / Bay *</label>
+          <div style={{ flex: '1 1 180px', minWidth: 0 }}>
+            <label htmlFor="al">Location *</label>
             <select id="al" value={f.location_id} onChange={(e) => set('location_id', e.target.value)}>
               {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
             </select>
           </div>
-          <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+          <div style={{ flex: '1 1 210px', minWidth: 0 }}>
             <label htmlFor="aut">Utility Classification (Optional)</label>
             <select
               id="aut"
@@ -117,6 +134,19 @@ function AddAsset({ locations, onClose, onSaved }) {
               <option value="chiller">Chiller</option>
               <option value="generator">Generator</option>
               <option value="other">Other (Specify)</option>
+            </select>
+          </div>
+          <div style={{ flex: '0 0 165px', minWidth: 0 }}>
+            <label htmlFor="acal">Calibration *</label>
+            <select
+              id="acal"
+              required
+              value={f.calibration_required}
+              onChange={(e) => set('calibration_required', e.target.value)}
+            >
+              <option value="">Yes / No...</option>
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
             </select>
           </div>
         </div>
@@ -138,7 +168,7 @@ function AddAsset({ locations, onClose, onSaved }) {
 
         <div className="row" style={{ alignItems: 'flex-end' }}>
           <div style={{ flex: '1 1 170px', minWidth: 0 }}>
-            <label htmlFor="apd">Procurement / Purchase Date</label>
+            <label htmlFor="apd">Purchase Date</label>
             <input
               id="apd"
               type="date"
@@ -147,7 +177,7 @@ function AddAsset({ locations, onClose, onSaved }) {
             />
           </div>
           <div style={{ flex: '1.3 1 200px', minWidth: 0 }}>
-            <label htmlFor="apf">OEM / Supplier / Vendor</label>
+            <label htmlFor="apf">Vendor Name</label>
             <input
               id="apf"
               type="text"
@@ -157,7 +187,7 @@ function AddAsset({ locations, onClose, onSaved }) {
             />
           </div>
           <div style={{ flex: '1 1 150px', minWidth: 0 }}>
-            <label htmlFor="apc">Capital / Purchase Cost (₹)</label>
+            <label htmlFor="apc">Total Cost (₹)</label>
             <input
               id="apc"
               type="number"
@@ -316,7 +346,7 @@ export default function Assets() {
       {data && data.length > 0 && (
         <div className="card table-wrap" style={{ padding: 0 }}>
           <table>
-            <thead><tr><th>Code</th><th>Equipment / Asset</th><th>Utility Type</th><th>OEM / Supplier</th><th>Purchased / Cost</th><th>Location</th><th>Status</th></tr></thead>
+            <thead><tr><th>Code</th><th>Asset Name</th><th>Utility Type</th><th>Vendor Name</th><th>Purchase Date / Cost</th><th>Calibration</th><th>Location</th><th>Status</th></tr></thead>
             <tbody>
               {data.map((a) => (
                 <tr
@@ -347,6 +377,11 @@ export default function Assets() {
                     <div>{a.purchase_cost > 0 ? money(a.purchase_cost) : <span className="muted">—</span>}</div>
                     {a.purchase_date && <div className="small muted">{fmtDate(a.purchase_date)}</div>}
                   </td>
+                  <td>
+                    <span className={`badge ${a.requires_calibration !== false ? 'green' : 'grey'} small`}>
+                      {a.requires_calibration !== false ? 'Yes' : 'No'}
+                    </span>
+                  </td>
                   <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
                   <td>
                     {a.open_job_id ? <Pill tone="amber">Open job #{a.open_job_id}</Pill> : <Pill tone="green">No open job</Pill>}{' '}
@@ -358,7 +393,7 @@ export default function Assets() {
           </table>
         </div>
       )}
-      {adding && locs.data && <AddAsset locations={locs.data} onClose={() => setAdding(false)} onSaved={(a) => { setAdding(false); reload(); navigate(`/assets/${a.id}`) }} />}
+      {adding && locs.data && <AddAsset locations={locs.data} assets={data || []} onClose={() => setAdding(false)} onSaved={(a) => { setAdding(false); reload(); navigate(`/assets/${a.id}`) }} />}
     </div>
   )
 }

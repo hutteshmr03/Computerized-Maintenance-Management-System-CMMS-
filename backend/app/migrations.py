@@ -52,6 +52,7 @@ def _run_schema_self_heal_with_engine(target_engine):
         json_type = "JSON" if dialect in ("sqlite", "postgresql", "mysql") else "TEXT"
         ts_type = "DATETIME" if dialect == "mysql" else "TIMESTAMP"
         bool_false_def = "BOOLEAN DEFAULT FALSE" if dialect == "postgresql" else "BOOLEAN DEFAULT 0"
+        bool_true_def = "BOOLEAN DEFAULT TRUE" if dialect == "postgresql" else "BOOLEAN DEFAULT 1"
 
         def add_missing_columns(table_name: str, cols_spec: list[tuple[str, str]]):
             if table_name not in existing_tables:
@@ -126,6 +127,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("purchase_date", "DATE"),
             ("purchased_from", "VARCHAR(140) DEFAULT ''"),
             ("purchase_cost", "FLOAT DEFAULT 0"),
+            ("requires_calibration", bool_true_def),
         ])
 
         add_missing_columns("locations", [

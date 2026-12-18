@@ -251,6 +251,27 @@ def test_asset_utility_type(client, admin):
     other_filtered = client.get("/api/assets?utility_type=other", headers=admin).json()
     assert any(a["id"] == created["id"] for a in other_filtered)
 
+    # Asset with requires_calibration=False is excluded from ?requires_calibration=true and calibration logging
+    no_cal_r = client.post("/api/assets", headers=admin, json={
+        "name": "Warehouse Packaging Conveyor",
+        "location_id": loc,
+        "requires_calibration": False,
+    })
+    assert no_cal_r.status_code == 201
+    no_cal_asset = no_cal_r.json()
+    assert no_cal_asset["requires_calibration"] is False
+    cal_assets = client.get("/api/assets?requires_calibration=true", headers=admin).json()
+    assert not any(a["id"] == no_cal_asset["id"] for a in cal_assets)
+    assert any(a["id"] == created["id"] for a in cal_assets)
+    blocked_cal = client.post("/api/calibrations", headers=admin, json={
+        "asset_id": no_cal_asset["id"],
+        "last_calibrated_date": "2026-06-01",
+        "next_due_date": "2027-06-01",
+        "calibrated_by": "Internal Metrology",
+        "certificate_number": "CAL-SKIP-001",
+    })
+    assert blocked_cal.status_code == 422
+
 
 def test_user_management_edit_and_quality_manager_role(client, superadmin):
     # 1. Create a quality manager user

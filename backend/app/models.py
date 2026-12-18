@@ -133,6 +133,7 @@ class Asset(Base):
     purchase_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     purchased_from: Mapped[str] = mapped_column(String(140), default="")
     purchase_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    requires_calibration: Mapped[bool] = mapped_column(Boolean, default=True)
     install_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     expected_life_years: Mapped[int] = mapped_column(Integer, default=10)
     serial_number: Mapped[str] = mapped_column(String(80), default="")
