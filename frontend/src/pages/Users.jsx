@@ -84,10 +84,53 @@ export const PRIVILEGE_GROUPS_FALLBACK = {
   ],
 }
 
+export const PRIVILEGE_LABELS = {
+  "asset.view": "View Assets",
+  "asset.create": "Create Assets & Upload Docs",
+  "asset.edit": "Edit Assets",
+  "asset.delete": "Delete / Decommission Assets",
+  "asset.transfer": "Request Asset Transfer",
+  "transfer.decide": "Approve / Reject Transfers",
+  "bom.manage": "Manage Spare Parts List (BOM)",
+  "job.view": "View Work Orders",
+  "job.create": "Create Work Orders & Requests",
+  "job.plan": "Schedule & Assign Work Orders",
+  "job.send": "Submit Work Orders for Approval",
+  "job.approve": "Approve Work Orders & Requests",
+  "job.start": "Start Work Orders",
+  "job.work": "Execute Repairs & Checklists",
+  "job.loto_sign": "Sign Safety (LOTO) Permits",
+  "job.review": "Review Completed Work",
+  "job.close": "Close & Sign Off Work Orders",
+  "plan.view": "View PM Plans",
+  "plan.manage": "Create & Edit PM Plans",
+  "part.view": "View Spare Parts & Stock",
+  "part.manage": "Manage Spare Parts & Stock",
+  "procurement.view": "View Purchase Requests",
+  "procurement.manage": "Create Purchase Requests",
+  "procurement.approve": "Approve Purchase Requests",
+  "procurement.order": "Place Vendor Purchase Orders",
+  "reading.view": "View Sensor Readings",
+  "reading.log": "Log Meter & Sensor Readings",
+  "calibration.view": "View Calibration Records",
+  "calibration.manage": "Log & Update Calibrations",
+  "contract.view": "View Contracts & Warranties",
+  "contract.manage": "Manage Contracts & Vendors",
+  "report.view": "View Reports & Dashboards",
+  "report.export": "Export Reports",
+  "kpi.view": "View Executive KPIs",
+  "oee.view": "View OEE Metrics",
+  "downtime.view": "View Downtime & RCA",
+  "downtime.manage": "Manage Downtime & RCA",
+  "audit.view": "View Audit Log",
+  "user.view": "View Users Directory",
+  "user.manage": "Manage Users & Roles",
+}
+
 export const PRIVILEGE_DESCRIPTIONS = {
   "asset.view": "View equipment specs & hierarchy tree",
   "asset.create": "Add new assets & upload manuals/documents",
-  "asset.edit": "Edit equipment specs & replacement value",
+  "asset.edit": "Edit equipment specs & asset details",
   "asset.delete": "Decommission / delete assets",
   "asset.transfer": "Request equipment relocation transfer",
   "transfer.decide": "Approve / reject transfer requests",
@@ -2062,11 +2105,14 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                     >
                       {privs.map((priv) => {
                         const isChecked = selectedPrivileges.includes(priv)
+                        const label =
+                          PRIVILEGE_LABELS[priv] ||
+                          priv.replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
                         const desc = PRIVILEGE_DESCRIPTIONS[priv]
                         return (
                           <label
                             key={priv}
-                            title={desc || priv}
+                            title={desc || label}
                             style={{
                               display: 'flex',
                               alignItems: 'flex-start',
@@ -2112,7 +2158,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                                   fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
                                 }}
                               >
-                                {priv}
+                                {label}
                               </span>
                               {desc && (
                                 <span
