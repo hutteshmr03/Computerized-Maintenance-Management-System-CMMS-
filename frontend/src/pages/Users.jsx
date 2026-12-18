@@ -2126,7 +2126,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                             title={desc || label}
                             style={{
                               display: 'flex',
-                              alignItems: 'flex-start',
+                              alignItems: 'center',
                               gap: '8px',
                               padding: '5px 8px',
                               borderRadius: '6px',
@@ -2154,7 +2154,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                                 cursor: 'pointer',
                                 width: '14px',
                                 height: '14px',
-                                marginTop: '2px',
+                                margin: 0,
                                 flexShrink: 0,
                               }}
                             />
@@ -2162,8 +2162,8 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                               <span
                                 style={{
                                   display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: 600,
+                                  fontSize: '12.5px',
+                                  fontWeight: 500,
                                   color: isChecked ? 'var(--navy)' : 'var(--tx)',
                                   letterSpacing: '-0.01em',
                                   fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
@@ -2171,20 +2171,6 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
                               >
                                 {label}
                               </span>
-                              {desc && (
-                                <span
-                                  style={{
-                                    display: 'block',
-                                    fontSize: '11px',
-                                    color: 'var(--mu)',
-                                    marginTop: '2px',
-                                    lineHeight: 1.3,
-                                    fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-                                  }}
-                                >
-                                  {desc}
-                                </span>
-                              )}
                             </div>
                           </label>
                         )
