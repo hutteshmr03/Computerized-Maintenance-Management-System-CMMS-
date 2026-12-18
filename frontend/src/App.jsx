@@ -583,16 +583,15 @@ function Shell() {
               onClick={() => setUserMenuOpen((v) => !v)}
               aria-expanded={userMenuOpen}
               style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px 6px', borderRadius: '6px' }}
-              title="Account & password settings"
+              title={`${user.full_name || user.name} (${roleDisplay}) — Account & password settings`}
             >
-              <span className="role-label">Role: </span>
-              <span className="role-name">{roleDisplay} ▾</span>
+              <span className="role-name" style={{ marginLeft: 0 }}>{user.full_name || user.name || roleDisplay} ▾</span>
             </button>
             {userMenuOpen && (
               <div className="bell-popover" style={{ width: '240px' }}>
                 <div className="bell-popover-head" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '2px' }}>
                   <span style={{ fontWeight: 600, fontSize: '13px', color: 'var(--tx)' }}>{user.full_name || user.name}</span>
-                  <span className="small muted" style={{ fontSize: '11px' }}>{user.email}</span>
+                  <span className="small muted" style={{ fontSize: '11px' }}>{roleDisplay} · {user.email}</span>
                 </div>
                 <button
                   type="button"
