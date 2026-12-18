@@ -63,6 +63,7 @@ TENANT_SCOPED_ROUTES = {
     ("PUT", "/api/sites/{site_id}"),
     ("GET", "/api/locations"),
     ("GET", "/api/assets"),
+    ("GET", "/api/assets/next-code"),
     ("POST", "/api/assets"),
     ("GET", "/api/assets/by-code/{code}"),
     ("GET", "/api/assets/{asset_id}"),

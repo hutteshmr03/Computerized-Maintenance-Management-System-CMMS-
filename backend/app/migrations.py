@@ -122,7 +122,10 @@ def _run_schema_self_heal_with_engine(target_engine):
         add_missing_columns("assets", [
             ("organization_id", "INTEGER"),
             ("site_id", "INTEGER"),
-            ("utility_type", "VARCHAR(30)"),
+            ("utility_type", "VARCHAR(60)"),
+            ("purchase_date", "DATE"),
+            ("purchased_from", "VARCHAR(140) DEFAULT ''"),
+            ("purchase_cost", "FLOAT DEFAULT 0"),
         ])
 
         add_missing_columns("locations", [

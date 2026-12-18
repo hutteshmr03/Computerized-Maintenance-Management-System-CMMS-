@@ -66,7 +66,7 @@ export default function AssetDetail() {
           </div>
           <h1 style={{ margin: 0 }}>{a.name}</h1>
           <p className="lead" style={{ margin: '4px 0 0' }}>
-            {a.category || 'Equipment'} • {a.manufacturer ? `Mfg: ${a.manufacturer}` : ''} {a.serial_number ? `(S/N: ${a.serial_number})` : ''}
+            {a.utility_type || 'Industrial Equipment'} {(a.purchased_from || a.manufacturer) ? `• Supplier: ${a.purchased_from || a.manufacturer}` : ''} {a.serial_number ? `(S/N: ${a.serial_number})` : ''}
           </p>
         </div>
 
@@ -111,12 +111,16 @@ export default function AssetDetail() {
                 <dd>{a.running_hours != null ? `${a.running_hours} h` : '—'}</dd>
               </div>
               <div>
-                <dt>Replacement Value</dt>
-                <dd>{money(a.replacement_value)}</dd>
+                <dt>OEM / Supplier</dt>
+                <dd>{a.purchased_from || a.manufacturer || '—'}</dd>
               </div>
               <div>
-                <dt>Installation Date</dt>
-                <dd>{a.install_date ? fmtDate(a.install_date) : '—'}</dd>
+                <dt>Capital / Purchase Cost</dt>
+                <dd>{money(a.purchase_cost || a.replacement_value)}</dd>
+              </div>
+              <div>
+                <dt>Acquisition / Purchase Date</dt>
+                <dd>{a.purchase_date ? fmtDate(a.purchase_date) : a.install_date ? fmtDate(a.install_date) : '—'}</dd>
               </div>
               <div>
                 <dt>Expected Life</dt>

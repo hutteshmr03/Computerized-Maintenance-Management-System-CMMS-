@@ -1578,6 +1578,9 @@ def asset_dict(db: Session, a: m.Asset) -> dict:
         "is_movable": a.is_movable,
         "under_warranty": a.under_warranty,
         "replacement_value": a.replacement_value,
+        "purchase_date": a.purchase_date.isoformat() if getattr(a, "purchase_date", None) else None,
+        "purchased_from": getattr(a, "purchased_from", "") or "",
+        "purchase_cost": getattr(a, "purchase_cost", 0.0) or 0.0,
         "install_date": a.install_date.isoformat() if a.install_date else None,
         "expected_life_years": a.expected_life_years,
         "serial_number": a.serial_number,
@@ -2177,7 +2180,14 @@ def list_assets(
     if tier:
         stmt = stmt.where(m.Asset.tier == tier)
     if utility_type:
-        stmt = stmt.where(m.Asset.utility_type == utility_type)
+        if utility_type == "other":
+            stmt = stmt.where(
+                m.Asset.utility_type.isnot(None),
+                m.Asset.utility_type != "",
+                m.Asset.utility_type.notin_(("compressor", "boiler", "chiller", "generator")),
+            )
+        else:
+            stmt = stmt.where(m.Asset.utility_type == utility_type)
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(
@@ -2185,10 +2195,19 @@ def list_assets(
                 func.lower(m.Asset.name).like(like),
                 func.lower(m.Asset.code).like(like),
                 func.lower(m.Asset.category).like(like),
+                func.lower(m.Asset.purchased_from).like(like),
+                func.lower(m.Asset.utility_type).like(like),
             )
         )
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/assets", unique_results=True)
     return [asset_dict(db, a) for a in rows]
+
+
+@app.get("/api/assets/next-code")
+def get_next_asset_code(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    require_tenant_org_id(user)
+    n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
+    return {"code": f"AST-{n:04d}"}
 
 
 class AssetIn(BaseModel):
@@ -2197,6 +2216,9 @@ class AssetIn(BaseModel):
     is_movable: bool = False
     under_warranty: bool = False
     replacement_value: float = 0
+    purchase_date: date | None = None
+    purchased_from: str = ""
+    purchase_cost: float = 0.0
     location_id: int
     tier: str = "asset"
     criticality: str = "B"
@@ -2213,6 +2235,8 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
     org_id = resolve_create_org(user, parent_org_id=(parent.organization_id if parent else loc.organization_id))
     site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
     n = (db.scalar(select(func.max(m.Asset.id))) or 0) + 1
+    clean_vendor = body.purchased_from.strip()
+    clean_utility = body.utility_type.strip() if body.utility_type else None
     asset = m.Asset(
         code=f"AST-{n:04d}",
         name=body.name.strip(),
@@ -2220,13 +2244,18 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
         is_movable=body.is_movable,
         under_warranty=body.under_warranty,
         replacement_value=body.replacement_value,
+        purchase_date=body.purchase_date,
+        purchased_from=clean_vendor,
+        purchase_cost=max(0.0, float(body.purchase_cost or 0.0)),
+        install_date=body.purchase_date,
+        manufacturer=clean_vendor,
         location_id=loc.id,
         site_id=site_id,
         organization_id=org_id,
         tier=body.tier,
         criticality=body.criticality,
         parent_id=parent.id if parent else None,
-        utility_type=body.utility_type,
+        utility_type=clean_utility or None,
     )
     db.add(asset)
     db.flush()

@@ -130,6 +130,9 @@ class Asset(Base):
     is_movable: Mapped[bool] = mapped_column(Boolean, default=False)
     under_warranty: Mapped[bool] = mapped_column(Boolean, default=False)
     replacement_value: Mapped[float] = mapped_column(Float, default=0.0)
+    purchase_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    purchased_from: Mapped[str] = mapped_column(String(140), default="")
+    purchase_cost: Mapped[float] = mapped_column(Float, default=0.0)
     install_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     expected_life_years: Mapped[int] = mapped_column(Integer, default=10)
     serial_number: Mapped[str] = mapped_column(String(80), default="")
@@ -141,8 +144,8 @@ class Asset(Base):
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
     cost_centre_id: Mapped[int | None] = mapped_column(ForeignKey("cost_centres.id"), nullable=True)
     cost_centre: Mapped[CostCentre | None] = relationship()
-    # Utility type enum: compressor | boiler | chiller | generator | other | None
-    utility_type: Mapped[str | None] = mapped_column(String(30), nullable=True, default=None)
+    # Utility type enum or custom label: compressor | boiler | chiller | generator | <custom> | None
+    utility_type: Mapped[str | None] = mapped_column(String(60), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     parent: Mapped["Asset | None"] = relationship("Asset", remote_side=[id], back_populates="children")

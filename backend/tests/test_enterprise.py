@@ -224,6 +224,33 @@ def test_asset_utility_type(client, admin):
     filtered = client.get("/api/assets?utility_type=chiller", headers=admin).json()
     assert any(a["id"] == asset["id"] for a in filtered)
 
+    # Next auto-generated asset code preview + procurement fields + custom "Other" utility type
+    next_code_res = client.get("/api/assets/next-code", headers=admin)
+    assert next_code_res.status_code == 200
+    expected_code = next_code_res.json()["code"]
+    assert expected_code.startswith("AST-")
+
+    custom_r = client.post("/api/assets", headers=admin, json={
+        "name": "Closed-Circuit Cooling Tower",
+        "location_id": loc,
+        "utility_type": "Cooling Tower",
+        "purchase_date": "2026-06-15",
+        "purchased_from": "SPX Cooling Technologies",
+        "purchase_cost": 875000,
+        "under_warranty": True,
+    })
+    assert custom_r.status_code == 201
+    created = custom_r.json()
+    assert created["code"] == expected_code
+    assert created["utility_type"] == "Cooling Tower"
+    assert created["purchase_date"] == "2026-06-15"
+    assert created["purchased_from"] == "SPX Cooling Technologies"
+    assert created["purchase_cost"] == 875000.0
+    assert created["under_warranty"] is True
+
+    other_filtered = client.get("/api/assets?utility_type=other", headers=admin).json()
+    assert any(a["id"] == created["id"] for a in other_filtered)
+
 
 def test_user_management_edit_and_quality_manager_role(client, superadmin):
     # 1. Create a quality manager user

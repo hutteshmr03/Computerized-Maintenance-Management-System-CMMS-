@@ -1,66 +1,213 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, Pill, useLoad, useToast } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, Pill, fmtDate, money, useLoad, useToast } from '../ui.jsx'
 
 function AddAsset({ locations, onClose, onSaved }) {
   const toast = useToast()
+  const [nextCode, setNextCode] = useState('Auto-generated')
   const [f, setF] = useState({
     name: '',
-    category: '',
     utility_type: '',
+    custom_utility_type: '',
+    purchase_date: '',
+    purchased_from: '',
+    purchase_cost: '',
     is_movable: false,
     under_warranty: false,
-    replacement_value: '',
-    location_id: locations[0]?.id
+    location_id: locations[0]?.id,
   })
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }))
+
+  useEffect(() => {
+    let active = true
+    api.get('/api/assets/next-code')
+      .then((res) => {
+        if (active && res?.code) setNextCode(res.code)
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [])
+
   const save = async (e) => {
     e.preventDefault()
     setError('')
+    const resolvedUtility =
+      f.utility_type === 'other' ? f.custom_utility_type.trim() : f.utility_type
+    if (f.utility_type === 'other' && !resolvedUtility) {
+      setError('Please enter the custom utility type.')
+      return
+    }
+    setSaving(true)
     try {
       const a = await api.post('/api/assets', {
-        ...f,
-        replacement_value: Number(f.replacement_value) || 0,
+        name: f.name.trim(),
         location_id: Number(f.location_id),
-        utility_type: f.utility_type || null,
+        utility_type: resolvedUtility || null,
+        purchase_date: f.purchase_date || null,
+        purchased_from: f.purchased_from.trim(),
+        purchase_cost: Number(f.purchase_cost) || 0,
+        is_movable: f.is_movable,
+        under_warranty: f.under_warranty,
       })
       toast(`Saved ${a.name} as ${a.code}`)
       onSaved(a)
-    } catch (err) { setError(err.message) }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSaving(false)
+    }
   }
+
   return (
-    <Modal title="Add asset" onClose={onClose}>
-      <form onSubmit={save}>
+    <Modal title="Register Industrial Asset" onClose={onClose} maxWidth="640px">
+      <form onSubmit={save} className="stack">
         <ErrorNote error={error} />
-        <div className="field"><label htmlFor="an">Asset name</label><input id="an" value={f.name} onChange={(e) => set('name', e.target.value)} required autoFocus /></div>
-        <div className="grid2">
-          <div className="field"><label htmlFor="ac">Category</label><input id="ac" value={f.category} onChange={(e) => set('category', e.target.value)} placeholder="For example Power" /></div>
-          <div className="field"><label htmlFor="al">Location</label>
+
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '0 0 180px', minWidth: 0 }}>
+            <label htmlFor="acode">Asset Tag / Code (Auto)</label>
+            <input
+              id="acode"
+              type="text"
+              readOnly
+              value={nextCode}
+              style={{
+                fontFamily: 'monospace',
+                fontWeight: 700,
+                background: 'var(--bg)',
+                color: 'var(--navy)',
+                cursor: 'default',
+              }}
+            />
+          </div>
+          <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+            <label htmlFor="an">Equipment / Asset Name *</label>
+            <input
+              id="an"
+              value={f.name}
+              onChange={(e) => set('name', e.target.value)}
+              placeholder="e.g. Rotary Screw Air Compressor 75kW"
+              required
+              autoFocus
+            />
+          </div>
+        </div>
+
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+            <label htmlFor="al">Plant Location / Bay *</label>
             <select id="al" value={f.location_id} onChange={(e) => set('location_id', e.target.value)}>
               {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </select></div>
-        </div>
-        <div className="grid2">
-          <div className="field">
-            <label htmlFor="aut">Utility Type (optional)</label>
-            <select id="aut" value={f.utility_type} onChange={(e) => set('utility_type', e.target.value)}>
-              <option value="">None (Standard Machine)</option>
+            </select>
+          </div>
+          <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+            <label htmlFor="aut">Utility Classification (Optional)</label>
+            <select
+              id="aut"
+              value={f.utility_type}
+              onChange={(e) => set('utility_type', e.target.value)}
+            >
+              <option value="">None (Production Equipment)</option>
               <option value="compressor">Compressor</option>
               <option value="boiler">Boiler</option>
               <option value="chiller">Chiller</option>
               <option value="generator">Generator</option>
-              <option value="other">Other</option>
+              <option value="other">Other (Specify)</option>
             </select>
           </div>
-          <div className="field"><label htmlFor="av">Replacement value (₹)</label><input id="av" type="number" min="0" value={f.replacement_value} onChange={(e) => set('replacement_value', e.target.value)} />
-            <div className="hint">Used to judge whether an old asset is worth repairing.</div></div>
         </div>
-        <div className="field"><label><input type="checkbox" style={{ width: 'auto', minHeight: 0, marginRight: 8 }} checked={f.is_movable} onChange={(e) => set('is_movable', e.target.checked)} />This asset can move between locations</label></div>
-        <div className="field"><label><input type="checkbox" style={{ width: 'auto', minHeight: 0, marginRight: 8 }} checked={f.under_warranty} onChange={(e) => set('under_warranty', e.target.checked)} />Under warranty</label></div>
-        <div className="row"><button className="primary">Save asset</button><button type="button" onClick={onClose}>Cancel</button></div>
+
+        {f.utility_type === 'other' && (
+          <div>
+            <label htmlFor="acut">Specify Utility / Equipment Type *</label>
+            <input
+              id="acut"
+              type="text"
+              maxLength={60}
+              required
+              value={f.custom_utility_type}
+              onChange={(e) => set('custom_utility_type', e.target.value)}
+              placeholder="e.g. Cooling Tower, Nitrogen Plant, Vacuum Pump"
+            />
+          </div>
+        )}
+
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 170px', minWidth: 0 }}>
+            <label htmlFor="apd">Procurement / Purchase Date</label>
+            <input
+              id="apd"
+              type="date"
+              value={f.purchase_date}
+              onChange={(e) => set('purchase_date', e.target.value)}
+            />
+          </div>
+          <div style={{ flex: '1.3 1 200px', minWidth: 0 }}>
+            <label htmlFor="apf">OEM / Supplier / Vendor</label>
+            <input
+              id="apf"
+              type="text"
+              value={f.purchased_from}
+              onChange={(e) => set('purchased_from', e.target.value)}
+              placeholder="e.g. Atlas Copco India / Siemens"
+            />
+          </div>
+          <div style={{ flex: '1 1 150px', minWidth: 0 }}>
+            <label htmlFor="apc">Capital / Purchase Cost (₹)</label>
+            <input
+              id="apc"
+              type="number"
+              min="0"
+              step="any"
+              value={f.purchase_cost}
+              onChange={(e) => set('purchase_cost', e.target.value)}
+              placeholder="e.g. 1250000"
+            />
+          </div>
+        </div>
+
+        <div
+          className="row"
+          style={{
+            gap: '12px 24px',
+            flexWrap: 'wrap',
+            padding: '10px 12px',
+            background: 'var(--bg)',
+            border: '1px solid var(--bd)',
+            borderRadius: '8px',
+            marginTop: '4px',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0, color: 'var(--tx)' }}>
+            <input
+              type="checkbox"
+              style={{ width: 'auto', minHeight: 0, margin: 0 }}
+              checked={f.is_movable}
+              onChange={(e) => set('is_movable', e.target.checked)}
+            />
+            <strong>Movable Equipment (Inter-Plant Transfer)</strong>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0, color: 'var(--tx)' }}>
+            <input
+              type="checkbox"
+              style={{ width: 'auto', minHeight: 0, margin: 0 }}
+              checked={f.under_warranty}
+              onChange={(e) => set('under_warranty', e.target.checked)}
+            />
+            <strong>Under OEM Warranty</strong>
+          </label>
+        </div>
+
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '6px' }}>
+          <button type="button" onClick={onClose} disabled={saving}>Cancel</button>
+          <button type="submit" className="primary" disabled={saving}>
+            {saving ? 'Saving…' : 'Save Asset'}
+          </button>
+        </div>
       </form>
     </Modal>
   )
@@ -114,7 +261,7 @@ export default function Assets() {
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="For example press or AST-0003"
+            placeholder="e.g. press, AST-0003, or supplier name"
             style={{ width: '100%', height: '38px', boxSizing: 'border-box' }}
           />
         </div>
@@ -169,7 +316,7 @@ export default function Assets() {
       {data && data.length > 0 && (
         <div className="card table-wrap" style={{ padding: 0 }}>
           <table>
-            <thead><tr><th>Code</th><th>Asset</th><th>Category</th><th>Utility Type</th><th>Location</th><th>Status</th></tr></thead>
+            <thead><tr><th>Code</th><th>Equipment / Asset</th><th>Utility Type</th><th>OEM / Supplier</th><th>Purchased / Cost</th><th>Location</th><th>Status</th></tr></thead>
             <tbody>
               {data.map((a) => (
                 <tr
@@ -186,7 +333,6 @@ export default function Assets() {
                 >
                   <td className="num"><Link to={`/assets/${a.id}`}>{a.code}</Link></td>
                   <td>{a.name}</td>
-                  <td>{a.category}</td>
                   <td>
                     {a.utility_type ? (
                       <span className="badge grey small" style={{ textTransform: 'capitalize' }}>
@@ -195,6 +341,11 @@ export default function Assets() {
                     ) : (
                       <span className="muted">—</span>
                     )}
+                  </td>
+                  <td>{a.purchased_from || a.manufacturer || <span className="muted">—</span>}</td>
+                  <td>
+                    <div>{a.purchase_cost > 0 ? money(a.purchase_cost) : <span className="muted">—</span>}</div>
+                    {a.purchase_date && <div className="small muted">{fmtDate(a.purchase_date)}</div>}
                   </td>
                   <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
                   <td>
