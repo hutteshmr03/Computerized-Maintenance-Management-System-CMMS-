@@ -27,7 +27,7 @@ export default function Transfers() {
 
   return (
     <div>
-      <div className="page-head"><div><h1>Transfers</h1><p className="lead">Requests to move movable assets between locations.</p></div></div>
+      <div className="page-head"><div><h1>Assets Transfer</h1><p className="lead">Requests to move movable assets between locations.</p></div></div>
       <ErrorNote error={error || err} />
       {loading && !data && <Loading />}
       {data && data.length === 0 && <Empty title="No transfers yet">Open a movable asset and choose Request transfer.</Empty>}

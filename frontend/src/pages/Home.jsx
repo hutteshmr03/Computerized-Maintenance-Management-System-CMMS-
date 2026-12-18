@@ -22,7 +22,7 @@ const MODULE_CONFIG = {
   },
   transfers: {
     to: '/transfers',
-    label: 'Transfers',
+    label: 'Assets Transfer',
     icon: '🔄',
     color: '#1e40af',
     bg: 'var(--tint-blue-bg)',

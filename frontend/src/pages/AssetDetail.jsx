@@ -228,9 +228,6 @@ export default function AssetDetail() {
           <button role="tab" aria-selected={tab === 'bom'} onClick={() => setTab('bom')}>
             Bill of Materials ({a.bom?.length || 0})
           </button>
-          <button role="tab" aria-selected={tab === 'readings'} onClick={() => setTab('readings')}>
-            Condition Telemetry ({a.readings?.length || 0})
-          </button>
           <button role="tab" aria-selected={tab === 'history'} onClick={() => setTab('history')}>
             Location Log ({a.history?.length || 0})
           </button>
@@ -362,56 +359,7 @@ export default function AssetDetail() {
           </div>
         )}
 
-        {/* Tab 4: Condition Telemetry */}
-        {tab === 'readings' && (
-          <div className="card stack" style={{ padding: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0 }}>Recent Condition Monitoring Telemetry</h3>
-              <Link to="/readings" className="btn small">
-                All Sensor Logs →
-              </Link>
-            </div>
-
-            {!a.readings || a.readings.length === 0 ? (
-              <p className="muted">No manual sensor measurements recorded for this machine.</p>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>Metric</th>
-                      <th>Value</th>
-                      <th>Condition</th>
-                      <th>Technician</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {a.readings.map((r) => (
-                      <tr key={r.id}>
-                        <td>{fmtDateTime(r.recorded_at)}</td>
-                        <td style={{ textTransform: 'capitalize' }}>
-                          {r.metric.replace('_', ' ')}
-                        </td>
-                        <td style={{ fontWeight: 600 }}>
-                          {r.value} {r.unit}
-                        </td>
-                        <td>
-                          <span className={`badge ${r.status === 'critical' ? 'red' : r.status === 'warning' ? 'amber' : 'green'} small`}>
-                            {r.status}
-                          </span>
-                        </td>
-                        <td>{r.recorded_by}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Tab 5: Location History */}
+        {/* Tab 4: Location History */}
         {tab === 'history' && (
           <div className="card table-wrap" style={{ padding: 0 }}>
             <table>

@@ -20,7 +20,6 @@ import Requests from './pages/Requests.jsx'
 import Breakdowns from './pages/Breakdowns.jsx'
 import Parts from './pages/Parts.jsx'
 import Procurement from './pages/Procurement.jsx'
-import Readings from './pages/Readings.jsx'
 import Contracts from './pages/Contracts.jsx'
 import Transfers from './pages/Transfers.jsx'
 import Reports from './pages/Reports.jsx'
@@ -30,7 +29,6 @@ import Scan from './pages/Scan.jsx'
 import Calibration from './pages/Calibration.jsx'
 import Security from './pages/Security.jsx'
 import Workforce from './pages/Workforce.jsx'
-import Utilities from './pages/Utilities.jsx'
 import Documents from './pages/Documents.jsx'
 
 function NavIcon({ name }) {
@@ -129,19 +127,6 @@ function NavIcon({ name }) {
           <path d="M21 17H3" />
         </svg>
       )
-    case 'readings':
-      return (
-        <svg {...props}>
-          <path d="M12 14l4-4" />
-          <path d="M3.34 19a10 10 0 1 1 17.32 0" />
-        </svg>
-      )
-    case 'utilities':
-      return (
-        <svg {...props}>
-          <path d="M12 2v6l4-2-4 8v6l-4-2 4-8V2z" />
-        </svg>
-      )
     case 'calibration':
       return (
         <svg {...props}>
@@ -220,6 +205,15 @@ const SIDEBAR_GROUPS = [
     ],
   },
   {
+    title: 'Assets & Reliability',
+    items: [
+      { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets' },
+      { to: '/transfers', label: 'Assets Transfer', icon: 'transfers', menuKey: 'transfers' },
+      { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
+      { to: '/documents', label: 'Documents & SOPs', icon: 'documents', menuKeys: ['assets', 'calibration', 'audit'] },
+    ],
+  },
+  {
     title: 'Maintenance Ops',
     items: [
       { to: '/requests', label: 'Operator Requests', icon: 'requests', menuKeys: ['jobs', 'assets'] },
@@ -229,17 +223,6 @@ const SIDEBAR_GROUPS = [
       { to: '/plans', label: 'PM Plans & Calendar', icon: 'plans', menuKey: 'jobs' },
       { to: '/workforce', label: 'Workforce & Shifts', icon: 'workforce', menuKeys: ['jobs', 'users'] },
       { to: '/scan', label: 'Scan QR', icon: 'scan', menuKeys: ['assets', 'jobs'] },
-    ],
-  },
-  {
-    title: 'Assets & Reliability',
-    items: [
-      { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets' },
-      { to: '/transfers', label: 'Plant Transfers', icon: 'transfers', menuKey: 'transfers' },
-      { to: '/readings', label: 'Condition Sensors', icon: 'readings', menuKey: 'assets' },
-      { to: '/utilities', label: 'Utilities & IoT', icon: 'utilities', menuKeys: ['assets', 'reports'] },
-      { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
-      { to: '/documents', label: 'Documents & SOPs', icon: 'documents', menuKeys: ['assets', 'calibration', 'audit'] },
     ],
   },
   {
@@ -784,7 +767,6 @@ export default function App() {
         <Route path="breakdowns" element={<Breakdowns />} />
         <Route path="parts" element={<Parts />} />
         <Route path="procurement" element={<Procurement />} />
-        <Route path="readings" element={<Readings />} />
         <Route path="contracts" element={<Contracts />} />
         <Route path="transfers" element={<Transfers />} />
         <Route path="reports" element={<Reports />} />
@@ -794,7 +776,6 @@ export default function App() {
         <Route path="calibration" element={<Calibration />} />
         <Route path="security" element={<Security />} />
         <Route path="workforce" element={<Workforce />} />
-        <Route path="utilities" element={<Utilities />} />
         <Route path="documents" element={<Documents />} />
         <Route path="scan/:code" element={<Scan />} />
         <Route
