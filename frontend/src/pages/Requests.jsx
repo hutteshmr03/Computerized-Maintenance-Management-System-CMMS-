@@ -450,7 +450,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: '600px' }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <div className="modal-header">
           <div>
             <h3 style={{ margin: 0, fontSize: '16px' }}>Report Breakdown / Maintenance Request</h3>
             <p className="muted" style={{ margin: '2px 0 0 0', fontSize: '11.5px' }}>
@@ -460,12 +460,15 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
@@ -615,6 +618,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
             </button>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )
@@ -695,7 +699,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: '640px' }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+        <div className="modal-header" style={{ alignItems: 'flex-start' }}>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '14px', color: 'var(--accent, #1d4ed8)' }}>
@@ -722,12 +726,15 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <ErrorNote error={err} />
 
         {/* Asset & Symptom Summary Box */}
@@ -915,6 +922,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
             </button>
           </div>
         )}
+        </div>
       </div>
     </div>
   )

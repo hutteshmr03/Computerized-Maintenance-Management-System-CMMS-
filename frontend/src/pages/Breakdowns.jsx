@@ -402,7 +402,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: '700px' }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+        <div className="modal-header" style={{ alignItems: 'flex-start' }}>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <Link to={`/jobs/${breakdown.id}`} style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '14px' }}>
@@ -421,12 +421,15 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         {/* SCR-027: 3-Stage Breakdown & Downtime Precision Timeline */}
         <div
           style={{
@@ -636,6 +639,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
             </div>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )

@@ -1370,17 +1370,20 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
           maxWidth: '580px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <div className="modal-header">
           <h3 style={{ margin: 0, fontSize: '15px' }}>Create New User</h3>
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
@@ -1562,6 +1565,7 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
             </button>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )
@@ -1650,7 +1654,7 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
           maxWidth: '580px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <div className="modal-header">
           <div>
             <h3 style={{ margin: 0, fontSize: '15px' }}>Edit User: {user.full_name || user.name}</h3>
             <p className="muted" style={{ margin: '2px 0 0 0', fontSize: '11px' }}>ID: #{user.id} &bull; {user.email}</p>
@@ -1658,12 +1662,15 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <form onSubmit={handleSubmit} autoComplete="off" className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
@@ -1891,6 +1898,7 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
             </button>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )
@@ -1977,19 +1985,22 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
           maxWidth: '640px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <div className="modal-header">
           <h3 style={{ margin: 0, fontSize: '15px' }}>
             {isEdit ? `Edit Role: ${role?.display_name || role?.name || name}` : 'Create Custom Role'}
           </h3>
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
@@ -2203,6 +2214,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
             </button>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )
@@ -2268,7 +2280,7 @@ function SiteModal({ site, organizations, onClose, onSaved }) {
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: '540px' }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <div className="modal-header">
           <div>
             <h3 style={{ margin: 0, fontSize: '15px' }}>{isEdit ? 'Edit Manufacturing Site' : 'Register Manufacturing Site'}</h3>
             <p className="muted" style={{ margin: '2px 0 0 0', fontSize: '11px' }}>
@@ -2278,12 +2290,15 @@ function SiteModal({ site, organizations, onClose, onSaved }) {
           <button
             type="button"
             onClick={onClose}
-            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px' }}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
           >
             ✕
           </button>
         </div>
 
+        <div className="modal-body">
         <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
@@ -2433,6 +2448,7 @@ function SiteModal({ site, organizations, onClose, onSaved }) {
             </button>
           </div>
         </form>
+        </div>
       </div>
     </div>
   )

@@ -593,7 +593,7 @@ function Shell() {
       {idleWarnOpen && (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="idle-warn-title">
           <div className="modal">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+            <div className="modal-header">
               <h3 id="idle-warn-title" style={{ margin: 0 }}>Session Timeout Warning</h3>
               <button
                 type="button"
@@ -605,16 +605,18 @@ function Shell() {
                 ✕
               </button>
             </div>
-            <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--tx)' }}>
-              You will be logged out in {idleSecondsLeft} s due to inactivity
-            </p>
-            <div className="modal-footer">
-              <button type="button" className="bt" onClick={logout}>
-                Log out
-              </button>
-              <button type="button" className="bt p" onClick={handleStayLoggedIn}>
-                Stay logged in
-              </button>
+            <div className="modal-body">
+              <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--tx)' }}>
+                You will be logged out in {idleSecondsLeft} s due to inactivity
+              </p>
+              <div className="modal-footer">
+                <button type="button" className="bt" onClick={logout}>
+                  Log out
+                </button>
+                <button type="button" className="bt p" onClick={handleStayLoggedIn}>
+                  Stay logged in
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -623,7 +625,7 @@ function Shell() {
       {changePwOpen && (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="change-pw-title" onClick={() => !pwSaving && setChangePwOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+            <div className="modal-header">
               <h3 id="change-pw-title" style={{ margin: 0 }}>Change Password</h3>
               <button
                 type="button"
@@ -635,6 +637,7 @@ function Shell() {
                 ✕
               </button>
             </div>
+            <div className="modal-body">
             <form onSubmit={handleChangePassword}>
               <label htmlFor="prof-cur-pw">Current Password *</label>
               <input
@@ -681,6 +684,7 @@ function Shell() {
                 </button>
               </div>
             </form>
+            </div>
           </div>
         </div>
       )}

@@ -1502,14 +1502,34 @@ tr.row-due-soon:hover td {
 .mb, .modal, .modal-box {
   background: var(--card);
   border-radius: 12px;
-  padding: 18px;
+  padding: 0;
   width: 100%;
   max-width: 440px;
   max-height: 85vh;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   border: 1px solid var(--bd);
   box-shadow: 0 20px 40px rgba(0, 0, 0, 0.15);
   box-sizing: border-box;
+}
+
+.modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--card);
+  flex-shrink: 0;
+}
+
+.modal-body {
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .mb label, .modal label {

@@ -352,7 +352,7 @@ export default function Security() {
       {confirmState && (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sec-confirm-title" onClick={() => !saving && setConfirmState(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+            <div className="modal-header">
               <h3 id="sec-confirm-title" style={{ margin: 0 }}>Confirm Security Policy Change</h3>
               <button
                 type="button"
@@ -364,18 +364,20 @@ export default function Security() {
                 ✕
               </button>
             </div>
-            <div className="stack" style={{ gap: '8px', margin: '0 0 12px' }}>
-              {confirmState.prompts.map((p, idx) => (
-                <p key={idx} style={{ margin: 0, fontSize: '14px', color: 'var(--tx)' }}>{p}</p>
-              ))}
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="bt" onClick={() => setConfirmState(null)} disabled={saving}>
-                Cancel
-              </button>
-              <button type="button" className="bt p" onClick={() => executeSave(confirmState.payload)} disabled={saving}>
-                {saving ? 'Saving…' : 'Continue'}
-              </button>
+            <div className="modal-body">
+              <div className="stack" style={{ gap: '8px', margin: '0 0 12px' }}>
+                {confirmState.prompts.map((p, idx) => (
+                  <p key={idx} style={{ margin: 0, fontSize: '14px', color: 'var(--tx)' }}>{p}</p>
+                ))}
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="bt" onClick={() => setConfirmState(null)} disabled={saving}>
+                  Cancel
+                </button>
+                <button type="button" className="bt p" onClick={() => executeSave(confirmState.payload)} disabled={saving}>
+                  {saving ? 'Saving…' : 'Continue'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

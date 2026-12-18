@@ -274,7 +274,7 @@ export function Modal({ title, onClose, children, maxWidth }) {
         style={maxWidth ? { maxWidth } : undefined}
         onClick={(e) => e.stopPropagation()}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
+        <div className="modal-header">
           <h3 className="modal-title" style={{ margin: 0 }}>{title}</h3>
           {onClose && (
             <button
@@ -297,7 +297,7 @@ export function Modal({ title, onClose, children, maxWidth }) {
             </button>
           )}
         </div>
-        {children}
+        <div className="modal-body">{children}</div>
       </div>
     </div>
   )
