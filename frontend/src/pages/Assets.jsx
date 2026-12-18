@@ -20,7 +20,7 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
     name: '',
     utility_type: '',
     custom_utility_type: '',
-    calibration_required: '',
+    calibration_required: 'yes',
     purchase_date: '',
     purchased_from: '',
     purchase_cost: '',
@@ -51,10 +51,6 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
       f.utility_type === 'other' ? f.custom_utility_type.trim() : f.utility_type
     if (f.utility_type === 'other' && !resolvedUtility) {
       setError('Please enter the custom utility type.')
-      return
-    }
-    if (!f.calibration_required) {
-      setError('Please select whether Calibration is required (Yes or No).')
       return
     }
     setSaving(true)
@@ -144,7 +140,6 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
               value={f.calibration_required}
               onChange={(e) => set('calibration_required', e.target.value)}
             >
-              <option value="">Yes / No...</option>
               <option value="yes">Yes</option>
               <option value="no">No</option>
             </select>
@@ -235,7 +230,7 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: '6px' }}>
           <button type="button" onClick={onClose} disabled={saving}>Cancel</button>
           <button type="submit" className="primary" disabled={saving}>
-            {saving ? 'Saving…' : 'Save Asset'}
+            {saving ? 'Saving…' : 'Save'}
           </button>
         </div>
       </form>

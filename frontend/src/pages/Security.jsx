@@ -350,9 +350,20 @@ export default function Security() {
       </form>
 
       {confirmState && (
-        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sec-confirm-title">
-          <div className="modal">
-            <h3 id="sec-confirm-title">Confirm Security Policy Change</h3>
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sec-confirm-title" onClick={() => !saving && setConfirmState(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+              <h3 id="sec-confirm-title" style={{ margin: 0 }}>Confirm Security Policy Change</h3>
+              <button
+                type="button"
+                onClick={() => !saving && setConfirmState(null)}
+                aria-label="Close"
+                title="Close"
+                style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+              >
+                ✕
+              </button>
+            </div>
             <div className="stack" style={{ gap: '8px', margin: '0 0 12px' }}>
               {confirmState.prompts.map((p, idx) => (
                 <p key={idx} style={{ margin: 0, fontSize: '14px', color: 'var(--tx)' }}>{p}</p>

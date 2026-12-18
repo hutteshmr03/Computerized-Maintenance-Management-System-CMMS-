@@ -593,7 +593,18 @@ function Shell() {
       {idleWarnOpen && (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="idle-warn-title">
           <div className="modal">
-            <h3 id="idle-warn-title">Session Timeout Warning</h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+              <h3 id="idle-warn-title" style={{ margin: 0 }}>Session Timeout Warning</h3>
+              <button
+                type="button"
+                onClick={handleStayLoggedIn}
+                aria-label="Close"
+                title="Close"
+                style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+              >
+                ✕
+              </button>
+            </div>
             <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--tx)' }}>
               You will be logged out in {idleSecondsLeft} s due to inactivity
             </p>
@@ -610,9 +621,20 @@ function Shell() {
       )}
 
       {changePwOpen && (
-        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="change-pw-title">
-          <div className="modal">
-            <h3 id="change-pw-title">Change Password</h3>
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="change-pw-title" onClick={() => !pwSaving && setChangePwOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+              <h3 id="change-pw-title" style={{ margin: 0 }}>Change Password</h3>
+              <button
+                type="button"
+                onClick={() => !pwSaving && setChangePwOpen(false)}
+                aria-label="Close"
+                title="Close"
+                style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+              >
+                ✕
+              </button>
+            </div>
             <form onSubmit={handleChangePassword}>
               <label htmlFor="prof-cur-pw">Current Password *</label>
               <input
