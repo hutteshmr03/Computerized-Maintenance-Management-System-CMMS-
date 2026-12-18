@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, Link } from 'react-router-dom'
 import { api, setSessionExpiredMessage } from './api'
 import { useAuth } from './auth.jsx'
-import { Loading, OfflineBanner, fmtDateTime, useToast } from './ui.jsx'
+import { Loading, OfflineBanner, useToast } from './ui.jsx'
 import Login from './pages/Login.jsx'
 import ResetPassword from './pages/ResetPassword.jsx'
 import Home from './pages/Home.jsx'
@@ -256,84 +256,6 @@ const ROLE_LABELS = {
   purchase_manager: 'Purchase Manager',
   quality_manager: 'Quality Manager',
   auditor: 'Auditor',
-}
-
-function Bell() {
-  const [open, setOpen] = useState(false)
-  const [data, setData] = useState({ unread: 0, items: [] })
-  const navigate = useNavigate()
-  const bellRef = useRef(null)
-
-  const load = () => api.get('/api/notifications').then(setData).catch(() => {})
-
-  useEffect(() => {
-    load()
-    const t = setInterval(load, 30000)
-    return () => clearInterval(t)
-  }, [])
-
-  useEffect(() => {
-    const handleClickOutside = (e) => {
-      if (bellRef.current && !bellRef.current.contains(e.target)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [])
-
-  const toggle = async () => {
-    const next = !open
-    setOpen(next)
-    if (next && data.unread) {
-      await api.post('/api/notifications/read-all').catch(() => {})
-      setData((d) => ({ ...d, unread: 0 }))
-    }
-  }
-
-  return (
-    <div className="bell-container" ref={bellRef} style={{ position: 'relative' }}>
-      <button
-        type="button"
-        className="bell-icon-btn"
-        onClick={toggle}
-        aria-label={`Notifications, ${data.unread} unread`}
-        aria-expanded={open}
-        title="Notifications"
-      >
-        <span style={{ fontSize: '15px', color: '#9fb3d1', lineHeight: 1 }}>🔔</span>
-        {data.unread > 0 && <span className="bell-badge-count">{data.unread}</span>}
-      </button>
-
-      {open && (
-        <div className="bell-popover">
-          <div className="bell-popover-head">
-            <span style={{ fontWeight: 600, fontSize: '13px', color: 'var(--tx)' }}>Notifications</span>
-            {data.unread > 0 && <span className="small muted">{data.unread} unread</span>}
-          </div>
-          <div className="bell-popover-list">
-            {data.items.length === 0 && <div className="bell-popover-item muted">No alerts yet.</div>}
-            {data.items.map((n) => (
-              <a
-                key={n.id}
-                href={n.link || '#'}
-                className={`bell-popover-item ${n.read ? '' : 'unread'}`}
-                onClick={(e) => {
-                  e.preventDefault()
-                  setOpen(false)
-                  load()
-                  if (n.link) navigate(n.link)
-                }}
-              >
-                <div style={{ color: 'var(--tx)', fontSize: '12px' }}>{n.message}</div>
-                <div className="small muted" style={{ marginTop: '2px', fontSize: '11px' }}>{fmtDateTime(n.at)}</div>
-              </a>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  )
 }
 
 function Shell() {
@@ -599,8 +521,6 @@ function Shell() {
               </div>
             )}
           </div>
-
-          <Bell />
 
           <button type="button" className="header-logout-btn" onClick={logout}>
             Log out
