@@ -1865,8 +1865,7 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
 ---------------------------------------------------- */
 function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
   const isEdit = Boolean(role && role.id)
-  const [name, setName] = useState(role ? role.name : '')
-  const [displayName, setDisplayName] = useState(role ? role.display_name : '')
+  const [name, setName] = useState(role ? (role.display_name || role.name) : '')
   const [selectedPrivileges, setSelectedPrivileges] = useState(role ? role.privileges || [] : [])
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
@@ -1902,17 +1901,17 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
     try {
       if (isEdit) {
         await api.put(`/api/roles/${role.id}`, {
-          display_name: displayName.trim(),
           privileges: selectedPrivileges,
         })
       } else {
-        const cleanSlug = name.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+        const rawName = name.trim()
+        const cleanSlug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
         if (!cleanSlug) {
           throw new Error('Please enter a valid role name.')
         }
         await api.post('/api/roles', {
           name: cleanSlug,
-          display_name: displayName.trim() || cleanSlug,
+          display_name: rawName,
           privileges: selectedPrivileges,
         })
       }
@@ -1937,7 +1936,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
           <h3 style={{ margin: 0, fontSize: '15px' }}>
-            {isEdit ? `Edit Role: ${role?.display_name || displayName || name}` : 'Create Custom Role'}
+            {isEdit ? `Edit Role: ${role?.display_name || role?.name || name}` : 'Create Custom Role'}
           </h3>
           <button
             type="button"
@@ -1951,7 +1950,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
         <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
-          {/* Role Name * (slug, lowercase, no spaces) */}
+          {/* Role Name * */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="role-name" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
               Role Name * {isEdit && role?.is_builtin && <span style={{ fontWeight: 400, color: 'var(--mu)' }}>(Built-in System Role)</span>}
@@ -1961,35 +1960,17 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
               type="text"
               required
               disabled={isEdit}
-              placeholder="e.g. shift_supervisor"
+              placeholder="e.g. Shift Supervisor"
               value={name}
-              onChange={(e) => setName(e.target.value.toLowerCase().replace(/\s+/g, '_'))}
+              onChange={(e) => setName(e.target.value)}
               style={{
                 backgroundColor: isEdit ? 'var(--bg)' : 'var(--card)',
                 cursor: isEdit ? 'not-allowed' : 'text',
               }}
             />
-            <span className="muted small" style={{ fontSize: '11px', color: 'var(--mu)' }}>
-              {isEdit ? 'Slug identifier cannot be changed once created.' : 'Slug identifier: lowercase, no spaces, e.g. "shift_supervisor"'}
-            </span>
           </div>
 
-          {/* Display Name * */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-            <label htmlFor="role-display-name" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              Display Name *
-            </label>
-            <input
-              id="role-display-name"
-              type="text"
-              required
-              placeholder="e.g. Shift Supervisor"
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-            />
-          </div>
-
-          {name === 'admin' && (
+          {role?.name === 'admin' && (
             <div style={{ padding: '8px 12px', background: 'var(--tint-info-soft)', border: '1px solid var(--tint-info-border)', borderRadius: '6px', fontSize: '12px', color: 'var(--tint-info-text)' }}>
               ℹ️ <strong>Administrator Role:</strong> Automatically retains full enterprise wildcard access (<code>*</code>). Module privileges below are displayed for capability reference.
             </div>
