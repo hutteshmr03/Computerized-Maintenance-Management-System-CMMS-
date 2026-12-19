@@ -29,7 +29,7 @@ const SEVERITIES = [
 ]
 
 const STATUS_BADGES = {
-  submitted: { label: 'Pending Triage', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  submitted: { label: 'Pending Review', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
   converted: { label: 'Converted to WO', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
   rejected: { label: 'Rejected / Closed', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
 }
@@ -137,18 +137,15 @@ export default function Requests() {
         style={{
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'flex-start',
+          alignItems: 'center',
           flexWrap: 'wrap',
           gap: '12px 16px',
         }}
       >
-        <div style={{ flex: '1 1 340px', minWidth: 0 }}>
+        <div style={{ flex: '1 1 300px', minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
             Operator Maintenance Requests
           </h1>
-          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px', lineHeight: 1.4 }}>
-            2-click shop-floor breakdown reporting, equipment symptom capture &amp; Maintenance Manager triage (SCR-013 to SCR-015).
-          </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
           <Link to="/scan" className="bt">
@@ -167,22 +164,22 @@ export default function Requests() {
 
       {/* KPI Strip */}
       <div className="kpi-grid">
-        <div className="kp" style={{ borderTopColor: '#d97706', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
-          <span>Pending Triage</span>
+        <div className="kp" style={{ borderTopColor: '#d97706', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
+          <span>Pending Review</span>
           <b>{pendingCount}</b>
           <div className="small muted">Awaiting manager review</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
+        <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Machines Stopped</span>
           <b>{stoppedCount}</b>
           <div className="small muted">Active production halts</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
+        <div className="kp" style={{ borderTopColor: '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Converted to Work Orders</span>
           <b>{convertedCount}</b>
           <div className="small muted">Dispatched to maintenance</div>
         </div>
-        <div className="kp" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
+        <div className="kp" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Total Requests</span>
           <b>{requests.length}</b>
           <div className="small muted">All logged operator reports</div>
@@ -193,7 +190,7 @@ export default function Requests() {
       <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: 0 }}>
         <div className="chips" role="group" aria-label="Filter maintenance requests" style={{ marginBottom: 0 }}>
           {[
-            ['submitted', `Pending Triage (${pendingCount})`],
+            ['submitted', `Pending Review (${pendingCount})`],
             ['converted', `Converted to WO (${convertedCount})`],
             ['rejected', 'Rejected'],
             ['all', `All (${requests.length})`],
@@ -222,12 +219,12 @@ export default function Requests() {
       <ErrorNote error={error} />
       {loading && <Loading />}
 
-      {/* Requests Table (SCR-013) */}
+      {/* Requests Table */}
       {!loading && (
         filteredRequests.length === 0 ? (
           <Empty title="No maintenance requests in this view">
             {statusFilter === 'submitted'
-              ? 'All shop-floor breakdown reports have been triaged. Click "+ Report Breakdown / Issue" to submit a new request.'
+              ? 'All shop-floor breakdown reports have been reviewed. Click "+ Report Breakdown / Issue" to submit a new request.'
               : 'Try changing the status filter or search query.'}
           </Empty>
         ) : (
@@ -235,13 +232,13 @@ export default function Requests() {
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th style={{ padding: '11px 10px 11px 16px' }}>Request #</th>
-                  <th style={{ padding: '11px 10px' }}>Equipment &amp; Plant</th>
-                  <th style={{ padding: '11px 10px' }}>Issue &amp; Category</th>
-                  <th style={{ padding: '11px 10px', textAlign: 'center' }}>Severity</th>
-                  <th style={{ padding: '11px 10px' }}>Reporter &amp; Time</th>
-                  <th style={{ padding: '11px 10px', textAlign: 'center' }}>Status</th>
-                  <th style={{ padding: '11px 16px 11px 10px', textAlign: 'right' }}>Actions</th>
+                  <th style={{ padding: '12px 10px 12px 16px' }}>Request #</th>
+                  <th style={{ padding: '12px 10px' }}>Equipment &amp; Plant</th>
+                  <th style={{ padding: '12px 10px' }}>Issue &amp; Category</th>
+                  <th style={{ padding: '12px 10px', textAlign: 'center' }}>Severity</th>
+                  <th style={{ padding: '12px 10px' }}>Reporter &amp; Time</th>
+                  <th style={{ padding: '12px 10px', textAlign: 'center' }}>Status</th>
+                  <th style={{ padding: '12px 16px 12px 10px', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -250,7 +247,7 @@ export default function Requests() {
                   const st = STATUS_BADGES[r.status] || STATUS_BADGES.submitted
                   return (
                     <tr key={r.id}>
-                      <td style={{ padding: '12px 10px 12px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
+                      <td style={{ padding: '13px 10px 13px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <button
                           type="button"
                           onClick={() => setSelectedRequest(r)}
@@ -275,7 +272,7 @@ export default function Requests() {
                         )}
                       </td>
 
-                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '150px' }}>
+                      <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '150px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <span style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: '12px' }}>{r.asset_code}</span>
                           <CriticalityBadge grade={r.asset_criticality} />
@@ -284,7 +281,7 @@ export default function Requests() {
                         <div className="small muted" style={{ fontSize: '11.5px', marginTop: '2px' }}>📍 {r.asset_location}</div>
                       </td>
 
-                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '180px' }}>
+                      <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '180px' }}>
                         <div style={{ fontWeight: 600, fontSize: '13px', lineHeight: 1.35 }}>{r.title}</div>
                         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '5px', alignItems: 'center' }}>
                           <span className="b" style={{ fontSize: '11px' }}>
@@ -306,16 +303,16 @@ export default function Requests() {
                         </div>
                       </td>
 
-                      <td style={{ padding: '12px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
+                      <td style={{ padding: '13px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                         <SeverityPill severity={r.severity} />
                       </td>
 
-                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
+                      <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                         <div style={{ fontWeight: 600, fontSize: '12.5px', lineHeight: 1.3 }}>{r.requester_name}</div>
                         <div className="small muted" style={{ fontSize: '11px', marginTop: '2px', whiteSpace: 'nowrap' }}>{fmtDateTime(r.reported_down_at || r.created_at)}</div>
                       </td>
 
-                      <td style={{ padding: '12px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
+                      <td style={{ padding: '13px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                         <span
                           className="b"
                           style={{
@@ -340,14 +337,14 @@ export default function Requests() {
                         )}
                       </td>
 
-                      <td style={{ padding: '12px 16px 12px 10px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
+                      <td style={{ padding: '13px 16px 13px 10px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <button
                           type="button"
                           className={`bt ${r.status === 'submitted' && canTriage ? 'p' : ''}`}
                           style={{ fontSize: '12px', padding: '6px 11px' }}
                           onClick={() => setSelectedRequest(r)}
                         >
-                          {r.status === 'submitted' && canTriage ? 'Triage & Convert' : 'View Details'}
+                          {r.status === 'submitted' && canTriage ? 'Review & Convert' : 'View Details'}
                         </button>
                       </td>
                     </tr>
@@ -821,7 +818,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
         {/* Manager Triage & Conversion Form */}
         {request.status === 'submitted' && canTriage && (
           <form onSubmit={handleConvert} className="stack" style={{ gap: '10px', borderTop: '1px solid var(--bd)', paddingTop: '12px' }}>
-            <h4 style={{ margin: 0, fontSize: '14px' }}>Manager Triage — Convert to Official Work Order</h4>
+            <h4 style={{ margin: 0, fontSize: '14px' }}>Manager Review — Convert to Work Order</h4>
 
             <div className="row" style={{ gap: '12px', display: 'flex' }}>
               <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
