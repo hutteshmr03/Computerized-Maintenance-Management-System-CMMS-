@@ -71,8 +71,8 @@ export default function AssetDetail() {
         <Link to="/assets">← Assets list</Link> | <Link to="/hierarchy">Asset tree hierarchy</Link>
       </p>
 
-      <div className="page-head">
-        <div>
+      <div className="page-head" style={{ alignItems: 'center', gap: '24px', flexWrap: 'wrap' }}>
+        <div style={{ minWidth: 0 }}>
           <div className="row" style={{ gap: '8px', marginBottom: '4px' }}>
             <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{a.code}</span>
             <span className="badge grey" style={{ textTransform: 'capitalize' }}>Tier: {a.tier || 'Asset'}</span>
@@ -85,7 +85,25 @@ export default function AssetDetail() {
           </p>
         </div>
 
-        <div className="right row" style={{ gap: '8px' }}>
+        <div
+          className="qr-frame"
+          title={`Equipment QR Tag (${a.code})`}
+          style={{
+            background: '#ffffff',
+            padding: '6px',
+            borderRadius: '8px',
+            border: '1px solid var(--bd)',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+            boxShadow: '0 2px 6px rgba(15, 23, 42, 0.06)',
+          }}
+        >
+          <QRCodeSVG value={scanUrl} size={74} level="M" />
+        </div>
+
+        <div className="right row" style={{ gap: '8px', marginLeft: 'auto' }}>
           {can('job.create') && (
             <Link className="btn primary" to={`/jobs/new?asset_id=${a.id}`}>
               + Raise Work Order
@@ -100,10 +118,9 @@ export default function AssetDetail() {
         </div>
       )}
 
-      {/* Main Details and QR Card */}
-      <div className="cols">
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-          <div>
+      {/* Main Details */}
+      <section className="card">
+        <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
               <h2 style={{ margin: 0 }}>Equipment Specification (ISO 55001)</h2>
               <span className="badge grey small">Technical Specs</span>
@@ -184,68 +201,16 @@ export default function AssetDetail() {
           )}
         </section>
 
-        <section className="card" style={{ display: 'flex', flexDirection: 'column' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: 'var(--tx)' }}>Equipment QR Tag</h2>
-            <span className="badge blue small" style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '12px', padding: '3px 8px' }}>{a.code}</span>
-          </div>
-
-          <div
-            className="qr-box"
-            style={{
-              flex: 1,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '14px',
-              background: 'var(--bg)',
-              padding: '24px 20px',
-              borderRadius: '12px',
-              border: '1px solid var(--bd)',
-              textAlign: 'center',
-            }}
-          >
-            <div
-              className="qr-frame"
-              style={{
-                background: '#ffffff',
-                padding: '14px',
-                borderRadius: '12px',
-                border: '1px solid var(--bd)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
-              }}
-            >
-              <QRCodeSVG value={scanUrl} size={184} level="M" />
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxWidth: '280px' }}>
-              <div style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '13px', color: 'var(--accent, #1d4ed8)', letterSpacing: '0.04em' }}>
-                {a.code}
-              </div>
-              <div style={{ fontWeight: 700, fontSize: '16px', color: 'var(--tx)', lineHeight: 1.35, wordBreak: 'break-word' }}>
-                {a.name}
-              </div>
-              <div className="small muted" style={{ fontSize: '12.5px' }}>
-                {a.location}
-              </div>
-            </div>
-          </div>
-
-          {/* Hidden print label: strictly for window.print() output */}
-          <div className="label-print" style={{ display: 'none' }} aria-hidden="true">
-            <QRCodeSVG value={scanUrl} size={180} level="H" />
-            <div style={{ fontWeight: 800, fontSize: 20, marginTop: '12px', letterSpacing: '0.05em' }}>
-              {a.code}
-            </div>
-            <div style={{ fontSize: 15, fontWeight: 600, marginTop: '4px' }}>{a.name}</div>
-            <div style={{ fontSize: 12, color: '#555', marginTop: '4px' }}>
-              {a.category || 'Equipment'} • {a.location}
-            </div>
-          </div>
-        </section>
+      {/* Hidden print label: strictly for window.print() output */}
+      <div className="label-print" style={{ display: 'none' }} aria-hidden="true">
+        <QRCodeSVG value={scanUrl} size={180} level="H" />
+        <div style={{ fontWeight: 800, fontSize: 20, marginTop: '12px', letterSpacing: '0.05em' }}>
+          {a.code}
+        </div>
+        <div style={{ fontSize: 15, fontWeight: 600, marginTop: '4px' }}>{a.name}</div>
+        <div style={{ fontSize: 12, color: '#555', marginTop: '4px' }}>
+          {a.category || 'Equipment'} • {a.location}
+        </div>
       </div>
 
       {/* Tabs Section */}
