@@ -133,14 +133,24 @@ export default function Requests() {
   return (
     <div className="stack" style={{ maxWidth: '100%' }}>
       {/* Header */}
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700 }}>Operator Maintenance Requests</h1>
-          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px' }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          flexWrap: 'wrap',
+          gap: '12px 16px',
+        }}
+      >
+        <div style={{ flex: '1 1 340px', minWidth: 0 }}>
+          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
+            Operator Maintenance Requests
+          </h1>
+          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px', lineHeight: 1.4 }}>
             2-click shop-floor breakdown reporting, equipment symptom capture &amp; Maintenance Manager triage (SCR-013 to SCR-015).
           </p>
         </div>
-        <div className="row" style={{ gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
           <Link to="/scan" className="bt">
             📷 Scan QR Tag
           </Link>
@@ -157,22 +167,22 @@ export default function Requests() {
 
       {/* KPI Strip */}
       <div className="kpi-grid">
-        <div className="kp" style={{ borderTopColor: '#d97706' }}>
+        <div className="kp" style={{ borderTopColor: '#d97706', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
           <span>Pending Triage</span>
           <b>{pendingCount}</b>
           <div className="small muted">Awaiting manager review</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#dc2626' }}>
+        <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
           <span>Machines Stopped</span>
           <b>{stoppedCount}</b>
           <div className="small muted">Active production halts</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#059669' }}>
+        <div className="kp" style={{ borderTopColor: '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
           <span>Converted to Work Orders</span>
           <b>{convertedCount}</b>
           <div className="small muted">Dispatched to maintenance</div>
         </div>
-        <div className="kp">
+        <div className="kp" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '4px' }}>
           <span>Total Requests</span>
           <b>{requests.length}</b>
           <div className="small muted">All logged operator reports</div>
@@ -180,7 +190,7 @@ export default function Requests() {
       </div>
 
       {/* Filter Toolbar */}
-      <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: 0 }}>
         <div className="chips" role="group" aria-label="Filter maintenance requests" style={{ marginBottom: 0 }}>
           {[
             ['submitted', `Pending Triage (${pendingCount})`],
@@ -202,10 +212,10 @@ export default function Requests() {
 
         <input
           type="search"
-          placeholder="Search REQ #, machine code, symptom, or reporter..."
+          placeholder="Search REQ #, machine, or reporter..."
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          style={{ minWidth: '260px', maxWidth: '340px' }}
+          style={{ width: '280px', maxWidth: '100%' }}
         />
       </div>
 
@@ -225,13 +235,13 @@ export default function Requests() {
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th style={{ padding: '11px 14px' }}>Request #</th>
-                  <th style={{ padding: '11px 14px' }}>Equipment &amp; Plant</th>
-                  <th style={{ padding: '11px 14px' }}>Issue &amp; Category</th>
-                  <th style={{ padding: '11px 14px' }}>Severity</th>
-                  <th style={{ padding: '11px 14px' }}>Reporter &amp; Time</th>
-                  <th style={{ padding: '11px 14px' }}>Status</th>
-                  <th style={{ padding: '11px 14px', textAlign: 'right' }}>Actions</th>
+                  <th style={{ padding: '11px 10px 11px 16px' }}>Request #</th>
+                  <th style={{ padding: '11px 10px' }}>Equipment &amp; Plant</th>
+                  <th style={{ padding: '11px 10px' }}>Issue &amp; Category</th>
+                  <th style={{ padding: '11px 10px', textAlign: 'center' }}>Severity</th>
+                  <th style={{ padding: '11px 10px' }}>Reporter &amp; Time</th>
+                  <th style={{ padding: '11px 10px', textAlign: 'center' }}>Status</th>
+                  <th style={{ padding: '11px 16px 11px 10px', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -240,7 +250,7 @@ export default function Requests() {
                   const st = STATUS_BADGES[r.status] || STATUS_BADGES.submitted
                   return (
                     <tr key={r.id}>
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 10px 12px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <button
                           type="button"
                           onClick={() => setSelectedRequest(r)}
@@ -259,53 +269,53 @@ export default function Requests() {
                           {r.req_number}
                         </button>
                         {r.photo_url && (
-                          <div className="small muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                          <div className="small muted" style={{ fontSize: '11px', marginTop: '3px' }}>
                             📷 Photo attached
                           </div>
                         )}
                       </td>
 
-                      <td style={{ padding: '10px 14px', whiteSpace: 'normal', minWidth: '180px' }}>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '150px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <span style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: '12px' }}>{r.asset_code}</span>
                           <CriticalityBadge grade={r.asset_criticality} />
                         </div>
-                        <div style={{ fontWeight: 600, fontSize: '13px', marginTop: '2px' }}>{r.asset_name}</div>
-                        <div className="small muted" style={{ fontSize: '11px' }}>📍 {r.asset_location}</div>
+                        <div style={{ fontWeight: 600, fontSize: '13px', lineHeight: 1.35, marginTop: '3px' }}>{r.asset_name}</div>
+                        <div className="small muted" style={{ fontSize: '11.5px', marginTop: '2px' }}>📍 {r.asset_location}</div>
                       </td>
 
-                      <td style={{ padding: '10px 14px', whiteSpace: 'normal', minWidth: '220px', maxWidth: '300px' }}>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '180px' }}>
                         <div style={{ fontWeight: 600, fontSize: '13px', lineHeight: 1.35 }}>{r.title}</div>
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '5px', alignItems: 'center' }}>
                           <span className="b" style={{ fontSize: '11px' }}>
                             {cat.icon} {cat.label}
                           </span>
                           {r.machine_stopped && (
                             <span
                               className="b"
-                                style={{
+                              style={{
                                 fontSize: '11px',
                                 background: 'var(--tint-red-bg)',
                                 color: 'var(--tint-red-text)',
                                 border: '1px solid var(--tint-red-border)',
                               }}
                             >
-                              🛑 Machine Stopped
+                              ⚠️ Machine Stopped
                             </span>
                           )}
                         </div>
                       </td>
 
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                         <SeverityPill severity={r.severity} />
                       </td>
 
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
-                        <div style={{ fontWeight: 500, fontSize: '12.5px' }}>{r.requester_name}</div>
-                        <div className="small muted" style={{ fontSize: '11px' }}>{fmtDateTime(r.reported_down_at || r.created_at)}</div>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
+                        <div style={{ fontWeight: 600, fontSize: '12.5px', lineHeight: 1.3 }}>{r.requester_name}</div>
+                        <div className="small muted" style={{ fontSize: '11px', marginTop: '2px', whiteSpace: 'nowrap' }}>{fmtDateTime(r.reported_down_at || r.created_at)}</div>
                       </td>
 
-                      <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                         <span
                           className="b"
                           style={{
@@ -330,14 +340,14 @@ export default function Requests() {
                         )}
                       </td>
 
-                      <td style={{ padding: '10px 14px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 16px 12px 10px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <button
                           type="button"
                           className={`bt ${r.status === 'submitted' && canTriage ? 'p' : ''}`}
-                          style={{ fontSize: '11.5px', padding: '5px 12px' }}
+                          style={{ fontSize: '12px', padding: '6px 11px' }}
                           onClick={() => setSelectedRequest(r)}
                         >
-                          {r.status === 'submitted' && canTriage ? 'Triage & Convert →' : 'View Details'}
+                          {r.status === 'submitted' && canTriage ? 'Triage & Convert' : 'View Details'}
                         </button>
                       </td>
                     </tr>
@@ -451,12 +461,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
         style={{ maxWidth: '600px' }}
       >
         <div className="modal-header">
-          <div>
-            <h3 style={{ margin: 0, fontSize: '16px' }}>Report Breakdown / Maintenance Request</h3>
-            <p className="muted" style={{ margin: '2px 0 0 0', fontSize: '11.5px' }}>
-              Select equipment &amp; symptom to alert Maintenance Engineering immediately (SCR-014).
-            </p>
-          </div>
+          <h3 style={{ margin: 0, fontSize: '16px' }}>Report Breakdown / Maintenance Request</h3>
           <button
             type="button"
             onClick={onClose}
@@ -516,7 +521,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
                       cursor: 'pointer',
                     }}
                   >
-                    {c.icon} {c.label}
+                    {c.label}
                   </button>
                 )
               })}
@@ -562,7 +567,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
                 style={{ width: 'auto', cursor: 'pointer' }}
               />
               <label htmlFor="req-stopped" style={{ fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', margin: 0 }}>
-                🛑 Machine is Stopped
+                ⚠️ Machine is Stopped
               </label>
             </div>
           </div>
@@ -714,7 +719,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
               <SeverityPill severity={request.severity} />
               {request.machine_stopped && (
                 <span className="b" style={{ background: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: '1px solid var(--tint-red-border)', fontSize: '11px' }}>
-                  🛑 Machine Stopped
+                  ⚠️ Machine Stopped
                 </span>
               )}
             </div>
