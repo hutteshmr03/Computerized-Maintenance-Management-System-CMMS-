@@ -405,6 +405,7 @@ export default function Requests() {
 function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
   const [assetId, setAssetId] = useState(initialAssetId || (assets[0]?.id ? String(assets[0].id) : ''))
   const [category, setCategory] = useState('breakdown')
+  const [customCategory, setCustomCategory] = useState('')
   const [severity, setSeverity] = useState('high')
   const [machineStopped, setMachineStopped] = useState(true)
   const [title, setTitle] = useState('')
@@ -426,6 +427,11 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
       setErr('Please select the affected machine or equipment.')
       return
     }
+    const resolvedCategory = category === 'other' ? customCategory.trim() : category
+    if (category === 'other' && !resolvedCategory) {
+      setErr('Please specify the other issue category.')
+      return
+    }
     setSaving(true)
     setErr('')
     try {
@@ -433,7 +439,7 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
         asset_id: Number(assetId),
         title: title.trim(),
         description: description.trim(),
-        category,
+        category: resolvedCategory,
         severity,
         machine_stopped: machineStopped,
       })
@@ -526,6 +532,22 @@ function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
                 )
               })}
             </div>
+            {category === 'other' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
+                <label htmlFor="req-other-cat" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
+                  Specify Other Issue Category *
+                </label>
+                <input
+                  id="req-other-cat"
+                  type="text"
+                  required
+                  maxLength={40}
+                  placeholder="e.g. Sensor Fault, Belt Misalignment, Calibration Drift"
+                  value={customCategory}
+                  onChange={(e) => setCustomCategory(e.target.value)}
+                />
+              </div>
+            )}
           </div>
 
           {/* 3. Severity & Machine Stopped */}
