@@ -361,12 +361,25 @@ export default function Assets() {
       {data && data.length === 0 && <Empty title="No assets match your search">Try a different filter or search term.</Empty>}
       {data && data.length > 0 && (
         <div className="card table-wrap" style={{ padding: 0 }}>
-          <table>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               {canViewDetails ? (
-                <tr><th>Code</th><th>Asset Name</th><th>Utility Type</th><th>Vendor Name</th><th>Purchase Date / Cost</th><th>Calibration</th><th>Location</th><th>Status</th></tr>
+                <tr>
+                  <th style={{ padding: '12px 10px 12px 16px' }}>Code</th>
+                  <th style={{ padding: '12px 10px' }}>Asset Name</th>
+                  <th style={{ padding: '12px 10px', textAlign: 'center' }}>Utility Type</th>
+                  <th style={{ padding: '12px 10px' }}>Vendor Name</th>
+                  <th style={{ padding: '12px 10px' }}>Purchase Date / Cost</th>
+                  <th style={{ padding: '12px 10px', textAlign: 'center' }}>Calibration</th>
+                  <th style={{ padding: '12px 10px' }}>Location</th>
+                  <th style={{ padding: '12px 16px 12px 10px', textAlign: 'right' }}>Status</th>
+                </tr>
               ) : (
-                <tr><th>Code</th><th>Asset Name</th><th>Location</th></tr>
+                <tr>
+                  <th style={{ padding: '12px 10px 12px 16px' }}>Code</th>
+                  <th style={{ padding: '12px 10px' }}>Asset Name</th>
+                  <th style={{ padding: '12px 16px 12px 10px' }}>Location</th>
+                </tr>
               )}
             </thead>
             <tbody>
@@ -384,9 +397,13 @@ export default function Assets() {
                       }
                     }}
                   >
-                    <td className="num"><Link to={`/assets/${a.id}`}>{a.code}</Link></td>
-                    <td>{a.name}</td>
-                    <td>
+                    <td className="num" style={{ padding: '13px 10px 13px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle', fontWeight: 600 }}>
+                      <Link to={`/assets/${a.id}`}>{a.code}</Link>
+                    </td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '160px', maxWidth: '240px', fontWeight: 500, lineHeight: 1.4 }}>
+                      {a.name}
+                    </td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                       {a.utility_type ? (
                         <span className="badge grey small" style={{ textTransform: 'capitalize' }}>
                           {a.utility_type}
@@ -395,36 +412,45 @@ export default function Assets() {
                         <span className="muted">—</span>
                       )}
                     </td>
-                    <td>{a.purchased_from || a.manufacturer || <span className="muted">—</span>}</td>
-                    <td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '85px', lineHeight: 1.35 }}>
+                      {a.purchased_from || a.manufacturer || <span className="muted">—</span>}
+                    </td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'nowrap', verticalAlign: 'middle', lineHeight: 1.35 }}>
                       {(() => {
                         const cost = a.purchase_cost > 0 ? a.purchase_cost : a.replacement_value
                         const pDate = a.purchase_date || a.install_date
                         if (!(cost > 0 || pDate)) return <span className="muted">—</span>
                         return (
                           <>
-                            <div>{cost > 0 ? money(cost) : <span className="muted">—</span>}</div>
-                            {pDate && <div className="small muted">{fmtDate(pDate)}</div>}
+                            <div style={{ fontWeight: 600 }}>{cost > 0 ? money(cost) : <span className="muted">—</span>}</div>
+                            {pDate && <div className="small muted" style={{ marginTop: '2px' }}>{fmtDate(pDate)}</div>}
                           </>
                         )
                       })()}
                     </td>
-                    <td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'nowrap', textAlign: 'center', verticalAlign: 'middle' }}>
                       <span className={`badge ${a.requires_calibration !== false ? 'green' : 'grey'} small`}>
                         {a.requires_calibration !== false ? 'Yes' : 'No'}
                       </span>
                     </td>
-                    <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
-                    <td>
-                      {a.open_job_id ? <Pill tone="amber">Open job #{a.open_job_id}</Pill> : <Pill tone="green">No open job</Pill>}{' '}
-                      {a.under_warranty && <Pill tone="blue">Warranty</Pill>}
+                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '95px', lineHeight: 1.35 }}>
+                      <div>{a.location}</div>
+                      {!a.is_movable && <div className="small muted" style={{ fontSize: '11px' }}>Fixed</div>}
+                    </td>
+                    <td style={{ padding: '13px 16px 13px 10px', whiteSpace: 'nowrap', textAlign: 'right', verticalAlign: 'middle' }}>
+                      <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                        {a.open_job_id ? <Pill tone="amber">Open job #{a.open_job_id}</Pill> : <Pill tone="green">No open job</Pill>}
+                        {a.under_warranty && <Pill tone="blue">Warranty</Pill>}
+                      </div>
                     </td>
                   </tr>
                 ) : (
                   <tr key={a.id}>
-                    <td className="num">{a.code}</td>
-                    <td>{a.name}</td>
-                    <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
+                    <td className="num" style={{ padding: '13px 10px 13px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle', fontWeight: 600 }}>{a.code}</td>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', lineHeight: 1.4 }}>{a.name}</td>
+                    <td style={{ padding: '13px 16px 13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', lineHeight: 1.35 }}>
+                      {a.location}{a.is_movable ? '' : ' (fixed)'}
+                    </td>
                   </tr>
                 )
               )}
