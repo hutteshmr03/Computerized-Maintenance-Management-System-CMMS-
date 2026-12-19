@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Modal } from './ui.jsx'
+import { Modal, PasswordInput } from './ui.jsx'
 
 export default function Part11SignModal({
   title = '21 CFR Part 11 Electronic Signature',
@@ -61,8 +61,7 @@ export default function Part11SignModal({
 
         <div>
           <label>Account Password *</label>
-          <input
-            type="password"
+          <PasswordInput
             required
             autoComplete="current-password"
             value={password}

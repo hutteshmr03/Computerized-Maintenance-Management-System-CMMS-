@@ -9,6 +9,7 @@ import {
   ErrorNote,
   Loading,
   Modal,
+  PasswordInput,
   Pill,
   PRIORITY,
   SpeechInput,
@@ -874,8 +875,7 @@ export default function JobDetail() {
                 </div>
                 <div>
                   <label>Account Password *</label>
-                  <input
-                    type="password"
+                  <PasswordInput
                     required
                     autoComplete="current-password"
                     placeholder="Re-enter your login password to close"

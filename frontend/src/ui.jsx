@@ -455,3 +455,25 @@ export function OfflineBanner() {
   // Completely removed from UI - operates silently in background
   return null
 }
+
+export function PasswordInput({ style, className = '', ...props }) {
+  const [visible, setVisible] = useState(false)
+  return (
+    <div className="pw-input-wrap">
+      <input
+        {...props}
+        type={visible ? 'text' : 'password'}
+        className={`pw-input ${className}`.trim()}
+        style={style}
+      />
+      <button
+        type="button"
+        className="pw-toggle-btn"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? 'Hide' : 'Show'}
+      </button>
+    </div>
+  )
+}

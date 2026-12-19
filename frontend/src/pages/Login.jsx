@@ -247,6 +247,11 @@ export default function Login() {
           color: #9CA3AF;
         }
 
+        .login-input::-ms-reveal,
+        .login-input::-ms-clear {
+          display: none;
+        }
+
         .login-pwd-wrapper {
           position: relative;
           width: 100%;

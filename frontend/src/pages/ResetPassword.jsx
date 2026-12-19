@@ -177,7 +177,7 @@ export default function ResetPassword() {
 
         .login-input {
           width: 100%;
-          padding: 11px 44px 11px 14px;
+          padding: 11px 64px 11px 14px;
           font-size: 14.5px;
           color: var(--login-heading);
           background: var(--card);
@@ -185,6 +185,11 @@ export default function ResetPassword() {
           border-radius: 8px;
           box-sizing: border-box;
           outline: none;
+        }
+
+        .login-input::-ms-reveal,
+        .login-input::-ms-clear {
+          display: none;
         }
 
         .login-input:focus {
@@ -313,6 +318,7 @@ export default function ResetPassword() {
                   type="button"
                   className="login-toggle-btn"
                   onClick={() => setShowNew(!showNew)}
+                  aria-label={showNew ? 'Hide password' : 'Show password'}
                 >
                   {showNew ? 'Hide' : 'Show'}
                 </button>
@@ -337,6 +343,7 @@ export default function ResetPassword() {
                   type="button"
                   className="login-toggle-btn"
                   onClick={() => setShowConfirm(!showConfirm)}
+                  aria-label={showConfirm ? 'Hide password' : 'Show password'}
                 >
                   {showConfirm ? 'Hide' : 'Show'}
                 </button>

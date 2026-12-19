@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, Link } from 'react-router-dom'
 import { api, setSessionExpiredMessage } from './api'
 import { useAuth } from './auth.jsx'
-import { Loading, OfflineBanner, useToast } from './ui.jsx'
+import { Loading, OfflineBanner, PasswordInput, useToast } from './ui.jsx'
 import Login from './pages/Login.jsx'
 import ResetPassword from './pages/ResetPassword.jsx'
 import Home from './pages/Home.jsx'
@@ -640,9 +640,8 @@ function Shell() {
             <div className="modal-body">
             <form onSubmit={handleChangePassword}>
               <label htmlFor="prof-cur-pw">Current Password *</label>
-              <input
+              <PasswordInput
                 id="prof-cur-pw"
-                type="password"
                 autoComplete="current-password"
                 value={curPw}
                 onChange={(e) => setCurPw(e.target.value)}
@@ -650,9 +649,8 @@ function Shell() {
                 autoFocus
               />
               <label htmlFor="prof-new-pw">New Password *</label>
-              <input
+              <PasswordInput
                 id="prof-new-pw"
-                type="password"
                 autoComplete="new-password"
                 minLength={10}
                 placeholder="Min 10 characters, letters + digits"
@@ -661,9 +659,8 @@ function Shell() {
                 required
               />
               <label htmlFor="prof-confirm-pw">Confirm New Password *</label>
-              <input
+              <PasswordInput
                 id="prof-confirm-pw"
-                type="password"
                 autoComplete="new-password"
                 minLength={10}
                 value={confirmPw}

@@ -4,6 +4,7 @@ import { useAuth } from '../auth.jsx'
 import {
   ErrorNote,
   Loading,
+  PasswordInput,
   fmtDate,
   useToast,
 } from '../ui.jsx'
@@ -1310,7 +1311,6 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
   const [units, setUnits] = useState([])
   const [departments, setDepartments] = useState([])
   const [password, setPassword] = useState('')
-  const [showPassword, setShowPassword] = useState(false)
   const [status, setStatus] = useState('active')
 
   const [saving, setSaving] = useState(false)
@@ -1495,41 +1495,16 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
               <label htmlFor="usr-password" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
                 Password *
               </label>
-              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                <input
-                  id="usr-password"
-                  name="cmms-create-password"
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  required
-                  minLength={10}
-                  placeholder="Min 10 characters (letters + digits)"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  style={{
-                    paddingRight: '38px',
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  style={{
-                    position: 'absolute',
-                    right: '8px',
-                    background: 'none',
-                    border: 'none',
-                    cursor: 'pointer',
-                    fontSize: '14px',
-                    color: 'var(--mu)',
-                    padding: '2px',
-                    display: 'flex',
-                    alignItems: 'center',
-                  }}
-                >
-                  {showPassword ? '👁️' : '🔒'}
-                </button>
-              </div>
+              <PasswordInput
+                id="usr-password"
+                name="cmms-create-password"
+                autoComplete="new-password"
+                required
+                minLength={10}
+                placeholder="Min 10 characters (letters + digits)"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
             </div>
 
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -1590,7 +1565,6 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
   const [contractorCompany, setContractorCompany] = useState(user.contractor_company || '')
   const [status, setStatus] = useState(user.status || 'active')
   const [password, setPassword] = useState('')
-  const [showPassword, setShowPassword] = useState(false)
 
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
@@ -1840,43 +1814,20 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
               <label htmlFor="edit-usr-password" style={{ fontSize: '12px', fontWeight: 600, color: (user.is_locked || user._focusPasswordReset) ? '#B45309' : 'var(--mu)' }}>
                 {(user.is_locked || user._focusPasswordReset) ? 'New Temporary Password *' : 'Reset Password (Optional)'}
               </label>
-              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                <input
-                  id="edit-usr-password"
-                  name="cmms-reset-temp-password"
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  minLength={10}
-                  required={Boolean(user._focusPasswordReset)}
-                  autoFocus={Boolean(user._focusPasswordReset)}
-                  placeholder={(user.is_locked || user._focusPasswordReset) ? 'Min 10 chars (letters + digits) to unlock' : 'Leave blank to keep current (min 10 chars if set)'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  style={{
-                    paddingRight: '38px',
-                    borderColor: (user.is_locked || user._focusPasswordReset) ? '#F59E0B' : undefined,
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  style={{
-                    position: 'absolute',
-                    right: '8px',
-                    background: 'none',
-                    border: 'none',
-                    cursor: 'pointer',
-                    fontSize: '14px',
-                    color: 'var(--mu)',
-                    padding: '2px',
-                    display: 'flex',
-                    alignItems: 'center',
-                  }}
-                >
-                  {showPassword ? '👁️' : '🔒'}
-                </button>
-              </div>
+              <PasswordInput
+                id="edit-usr-password"
+                name="cmms-reset-temp-password"
+                autoComplete="new-password"
+                minLength={10}
+                required={Boolean(user._focusPasswordReset)}
+                autoFocus={Boolean(user._focusPasswordReset)}
+                placeholder={(user.is_locked || user._focusPasswordReset) ? 'Min 10 chars (letters + digits) to unlock' : 'Leave blank to keep current (min 10 chars if set)'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                style={{
+                  borderColor: (user.is_locked || user._focusPasswordReset) ? '#F59E0B' : undefined,
+                }}
+              />
             </div>
           </div>
 
