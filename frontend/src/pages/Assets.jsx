@@ -114,7 +114,11 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
           <div style={{ flex: '1 1 180px', minWidth: 0 }}>
             <label htmlFor="al">Location *</label>
             <select id="al" value={f.location_id} onChange={(e) => set('location_id', e.target.value)}>
-              {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              {locations.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.site_name && l.name !== l.site_name ? `${l.name} (${l.site_name})` : l.name}
+                </option>
+              ))}
             </select>
           </div>
           <div style={{ flex: '1 1 210px', minWidth: 0 }}>
@@ -253,7 +257,7 @@ export default function Assets() {
         : Promise.resolve([]),
     [q, utilityType, canViewAssets, canViewDetails]
   )
-  const locs = useLoad(() => api.get('/api/locations'), [])
+  const locs = useLoad(() => api.get('/api/locations?assigned_only=true'), [])
   if (!canViewAssets) {
     return (
       <div className="stack">

@@ -1490,6 +1490,40 @@ def test_plant_head_granted_asset_transfer_gets_menu_and_can_request(client, adm
         client.put("/api/roles/plant_head", headers=admin, json={"privileges": orig_role["privileges"]})
 
 
+def test_asset_creation_restricted_to_user_assigned_locations(client, admin):
+    """Non-admin users see only Admin-assigned locations on ?assigned_only=true and cannot create assets outside them."""
+    mgr_login = client.post("/api/login", json={"email": "manager@cmms.test", "password": "Manager@123"})
+    assert mgr_login.status_code == 200
+    mgr = {"Authorization": f"Bearer {mgr_login.json()['token']}"}
+
+    all_locs = client.get("/api/locations", headers=admin).json()
+    loc_a = next(l for l in all_locs if l["name"] == "Plant A")
+    loc_b = next(l for l in all_locs if l["name"] == "Plant B")
+    mgr_user = next(u for u in client.get("/api/admin/users", headers=admin).json() if u["email"] == "manager@cmms.test")
+    orig_locs = mgr_user["locations"]
+
+    try:
+        # Initially Anita Manager is assigned ["Plant A"]
+        assigned_locs = client.get("/api/locations?assigned_only=true", headers=mgr).json()
+        assert [l["name"] for l in assigned_locs] == ["Plant A"]
+        assert client.post("/api/assets", headers=mgr, json={"name": "Blocked At Plant B", "location_id": loc_b["id"]}).status_code == 403
+        assert client.post("/api/assets", headers=mgr, json={"name": "Allowed At Plant A", "location_id": loc_a["id"]}).status_code == 201
+
+        # Admin reassigns Anita Manager using full Site name ("Plant B - Precision Assembly & Packaging")
+        upd = client.put(
+            f"/api/admin/users/{mgr_user['id']}",
+            headers=admin,
+            json={"locations": ["Plant B - Precision Assembly & Packaging"]},
+        )
+        assert upd.status_code == 200
+        reassigned = client.get("/api/locations?assigned_only=true", headers=mgr).json()
+        assert [l["name"] for l in reassigned] == ["Plant B"]
+        assert client.post("/api/assets", headers=mgr, json={"name": "Blocked At Plant A", "location_id": loc_a["id"]}).status_code == 403
+        assert client.post("/api/assets", headers=mgr, json={"name": "Allowed At Plant B", "location_id": loc_b["id"]}).status_code == 201
+    finally:
+        client.put(f"/api/admin/users/{mgr_user['id']}", headers=admin, json={"locations": orig_locs})
+
+
 
 
 

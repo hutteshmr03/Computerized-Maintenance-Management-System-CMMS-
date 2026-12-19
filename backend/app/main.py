@@ -1294,6 +1294,7 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
         "username": u.username,
         "email": u.email,
         "role": u.role,
+        "locations": u.locations or [],
         "units": u.units or [],
         "departments": u.departments or [],
         "status": u.status or "active",
@@ -1927,7 +1928,9 @@ def create_node(body: NodeIn, db: Session = Depends(get_db), user: m.User = Depe
     code = f"{prefix}-{n:04d}"
 
     parent = load_in_tenant(db, m.Asset, body.parent_id, user, allow_none=True) if body.parent_id else None
-    loc = load_in_tenant(db, m.Location, body.location_id, user) if body.location_id else None
+    loc = load_in_tenant(db, m.Location, body.location_id, user)
+    if not _location_allowed_for_user(loc, user, db=db):
+        raise HTTPException(403, f"You are not assigned to register assets at '{loc.name}'.") if body.location_id else None
     if not loc and parent:
         loc = db.get(m.Location, parent.location_id)
     if not loc:
@@ -2197,10 +2200,50 @@ def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db),
 
 
 # ---------------------------------------------------------------- ASSETS (Flat / Search & Backward Compatibility)
+def _location_allowed_for_user(loc: m.Location, user: m.User, site_name: str | None = None, db: Session | None = None) -> bool:
+    """Return True if user is unrestricted or loc matches user.locations assigned by Admin."""
+    if is_admin_user(user):
+        return True
+    assigned = [str(x).strip().lower() for x in (getattr(user, "locations", None) or []) if str(x).strip()]
+    if not assigned:
+        return True
+    loc_name = (loc.name or "").strip().lower()
+    if loc_name in assigned:
+        return True
+    if site_name is None and getattr(loc, "site_id", None) and db is not None:
+        st = db.get(m.Site, loc.site_id)
+        site_name = st.name if st else ""
+    clean_site = (site_name or "").strip().lower()
+    if clean_site and clean_site in assigned:
+        return loc_name != "workshop" or "workshop" in assigned
+    return False
+
+
 @app.get("/api/locations")
-def list_locations(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_locations(
+    assigned_only: bool = False,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
     stmt = tenant_scope(select(m.Location), m.Location, user).order_by(m.Location.name)
-    return [{"id": l.id, "name": l.name} for l in db.scalars(stmt)]
+    locs = db.scalars(stmt).all()
+    site_ids = {l.site_id for l in locs if getattr(l, "site_id", None)}
+    site_map = (
+        {s.id: s.name for s in db.scalars(select(m.Site).where(m.Site.id.in_(site_ids)))}
+        if site_ids
+        else {}
+    )
+    if assigned_only:
+        locs = [l for l in locs if _location_allowed_for_user(l, user, site_name=site_map.get(l.site_id))]
+    return [
+        {
+            "id": l.id,
+            "name": l.name,
+            "site_id": l.site_id,
+            "site_name": site_map.get(l.site_id),
+        }
+        for l in locs
+    ]
 
 
 @app.get("/api/assets")
@@ -2303,6 +2346,8 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
     if not body.name.strip():
         raise HTTPException(422, "Please enter the asset name.")
     loc = load_in_tenant(db, m.Location, body.location_id, user)
+    if not _location_allowed_for_user(loc, user, db=db):
+        raise HTTPException(403, f"You are not assigned to register assets at '{loc.name}'.")
     parent = load_in_tenant(db, m.Asset, body.parent_id, user) if body.parent_id else None
     org_id = resolve_create_org(user, parent_org_id=(parent.organization_id if parent else loc.organization_id))
     site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
