@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, Pill, fmtDateTime, useLoad, useToast } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, Pill, fmtDateTime, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
 
 const TONE = { pending: 'amber', approved: 'green', rejected: 'red' }
 const LABEL = { pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' }
@@ -27,8 +27,17 @@ export default function Transfers() {
   const [err, setErr] = useState('')
 
   const movableAssets = (assets.data || []).filter((a) => a.is_movable)
+  const allLocs = locs.data || []
+  const siteLocs = primarySiteLocations(allLocs)
   const selectedAsset = movableAssets.find((a) => String(a.id) === String(reqAssetId))
-  const destinationLocs = (locs.data || []).filter((l) => !selectedAsset || l.name !== selectedAsset.location)
+  const selectedLocObj = allLocs.find((l) => l.name === selectedAsset?.location)
+  const destinationLocs = siteLocs.filter((l) => {
+    if (!selectedAsset) return true
+    if (selectedLocObj?.site_id != null && l.site_id != null) {
+      return l.site_id !== selectedLocObj.site_id
+    }
+    return l.name !== selectedAsset.location
+  })
 
   const openRequestModal = () => {
     setErr('')
@@ -106,7 +115,7 @@ export default function Transfers() {
                     )}
                     <div className="small muted">{t.asset.code}</div>
                   </td>
-                  <td>{t.asset.from} to {t.to}</td>
+                  <td>{siteLabelForLocation(t.asset.from, allLocs)} to {siteLabelForLocation(t.to, allLocs)}</td>
                   <td>{t.requested_by}<div className="small muted">{fmtDateTime(t.created_at)}</div></td>
                   <td><Pill tone={TONE[t.status]}>{LABEL[t.status]}</Pill>{t.reason && <div className="small muted">{t.reason}</div>}</td>
                   <td>
@@ -141,7 +150,7 @@ export default function Transfers() {
                 <option value="">-- Select Movable Asset --</option>
                 {movableAssets.map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.code} — {a.name} ({a.location})
+                    {a.code} — {a.name} ({siteLabelForLocation(a.location, allLocs)})
                   </option>
                 ))}
               </select>
@@ -160,7 +169,7 @@ export default function Transfers() {
                 <option value="">-- Select Target Location --</option>
                 {destinationLocs.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.name}
+                    {l.displayName}
                   </option>
                 ))}
               </select>

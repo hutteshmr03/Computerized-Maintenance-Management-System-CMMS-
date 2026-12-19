@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, Pill, fmtDate, money, useLoad, useToast } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, Pill, fmtDate, money, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
 
 function computeNextAstCode(assets) {
   let maxNum = 0
@@ -14,6 +14,7 @@ function computeNextAstCode(assets) {
 }
 
 function AddAsset({ locations, assets, onClose, onSaved }) {
+  const siteLocations = primarySiteLocations(locations)
   const toast = useToast()
   const [nextCode, setNextCode] = useState(() => computeNextAstCode(assets))
   const [f, setF] = useState({
@@ -26,7 +27,7 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
     purchase_cost: '',
     is_movable: false,
     under_warranty: false,
-    location_id: locations[0]?.id,
+    location_id: siteLocations[0]?.id || '',
   })
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -114,9 +115,9 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
           <div style={{ flex: '1 1 180px', minWidth: 0 }}>
             <label htmlFor="al">Location *</label>
             <select id="al" value={f.location_id} onChange={(e) => set('location_id', e.target.value)}>
-              {locations.map((l) => (
+              {siteLocations.map((l) => (
                 <option key={l.id} value={l.id}>
-                  {l.site_name && l.name !== l.site_name ? `${l.name} (${l.site_name})` : l.name}
+                  {l.displayName}
                 </option>
               ))}
             </select>
@@ -258,6 +259,7 @@ export default function Assets() {
     [q, utilityType, canViewAssets, canViewDetails]
   )
   const locs = useLoad(() => api.get('/api/locations?assigned_only=true'), [])
+  const allLocs = useLoad(() => api.get('/api/locations'), [], 'static:locs')
   if (!canViewAssets) {
     return (
       <div className="stack">
@@ -433,8 +435,8 @@ export default function Assets() {
                         {a.requires_calibration !== false ? 'Yes' : 'No'}
                       </span>
                     </td>
-                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '95px', lineHeight: 1.35 }}>
-                      <div>{a.location}</div>
+                    <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '120px', lineHeight: 1.35 }}>
+                      <div>{siteLabelForLocation(a.location, allLocs.data || [])}</div>
                       {!a.is_movable && <div className="small muted" style={{ fontSize: '11px' }}>Fixed</div>}
                     </td>
                     <td style={{ padding: '13px 16px 13px 10px', whiteSpace: 'nowrap', textAlign: 'right', verticalAlign: 'middle' }}>
@@ -449,7 +451,7 @@ export default function Assets() {
                     <td className="num" style={{ padding: '13px 10px 13px 16px', whiteSpace: 'nowrap', verticalAlign: 'middle', fontWeight: 600 }}>{a.code}</td>
                     <td style={{ padding: '13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', lineHeight: 1.4 }}>{a.name}</td>
                     <td style={{ padding: '13px 16px 13px 10px', whiteSpace: 'normal', verticalAlign: 'middle', lineHeight: 1.35 }}>
-                      {a.location}{a.is_movable ? '' : ' (fixed)'}
+                      {siteLabelForLocation(a.location, allLocs.data || [])}{a.is_movable ? '' : ' (fixed)'}
                     </td>
                   </tr>
                 )

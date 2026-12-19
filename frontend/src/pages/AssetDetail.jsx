@@ -15,6 +15,8 @@ import {
   fmtDateTime,
   money,
   num,
+  primarySiteLocations,
+  siteLabelForLocation,
   useLoad,
   useToast,
 } from '../ui.jsx'
@@ -128,7 +130,7 @@ export default function AssetDetail() {
             <dl className="facts">
               <div>
                 <dt>Physical Location</dt>
-                <dd>{a.location}</dd>
+                <dd>{siteLabelForLocation(a.location, locs.data || [])}</dd>
               </div>
               <div>
                 <dt>Cost Centre</dt>
@@ -185,11 +187,17 @@ export default function AssetDetail() {
                       style={{ flex: 1 }}
                     >
                       <option value="">Select target destination...</option>
-                      {locs.data?.filter((l) => l.name !== a.location).map((l) => (
-                        <option key={l.id} value={l.id}>
-                          {l.name}
-                        </option>
-                      ))}
+                      {(() => {
+                        const allLocs = locs.data || []
+                        const curLoc = allLocs.find((l) => l.name === a.location)
+                        return primarySiteLocations(allLocs)
+                          .filter((l) => (curLoc?.site_id != null && l.site_id != null ? l.site_id !== curLoc.site_id : l.name !== a.location))
+                          .map((l) => (
+                            <option key={l.id} value={l.id}>
+                              {l.displayName}
+                            </option>
+                          ))
+                      })()}
                     </select>
                     <button onClick={transfer} disabled={!target} className="primary small">
                       Request Transfer

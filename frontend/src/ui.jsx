@@ -477,3 +477,28 @@ export function PasswordInput({ style, className = '', ...props }) {
     </div>
   )
 }
+
+export function primarySiteLocations(locations = []) {
+  const byKey = new Map()
+  for (const loc of locations || []) {
+    if (!loc) continue
+    const key = loc.site_id != null ? `site:${loc.site_id}` : `name:${loc.name}`
+    const isWorkshop = String(loc.name || '').trim().toLowerCase() === 'workshop'
+    if (!byKey.has(key)) {
+      byKey.set(key, loc)
+    } else if (String(byKey.get(key).name || '').trim().toLowerCase() === 'workshop' && !isWorkshop) {
+      byKey.set(key, loc)
+    }
+  }
+  return Array.from(byKey.values()).map((loc) => ({
+    ...loc,
+    displayName: loc.site_name || loc.name,
+  }))
+}
+
+export function siteLabelForLocation(locationName, locations = []) {
+  if (!locationName) return ''
+  const clean = String(locationName).trim().toLowerCase()
+  const match = (locations || []).find((l) => String(l.name || '').trim().toLowerCase() === clean)
+  return match?.site_name || locationName
+}
