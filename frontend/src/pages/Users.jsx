@@ -171,13 +171,6 @@ export const PRIVILEGE_DESCRIPTIONS = {
   "user.manage": "Create users, manage roles & unlock",
 }
 
-const DEFAULT_LOCATION_OPTIONS = [
-  'Plant A',
-  'Plant B',
-  'Warehouse',
-  'Workshop',
-]
-
 const UNIT_OPTIONS = [
   'Unit 1',
   'Unit 2',
@@ -1077,6 +1070,7 @@ export default function Users() {
       {showAddUserModal && (
         <CreateUserModal
           customRoles={customRoles}
+          sites={sites}
           onClose={() => setShowAddUserModal(false)}
           onAdded={() => {
             setShowAddUserModal(false)
@@ -1091,6 +1085,7 @@ export default function Users() {
         <EditUserModal
           user={editingUser}
           customRoles={customRoles}
+          sites={sites}
           onClose={() => setEditingUser(null)}
           onSaved={() => {
             setEditingUser(null)
@@ -1291,7 +1286,7 @@ function MultiSelect({ label, options, selected = [], onChange, placeholder = 'S
    Row 6: Password * (show/hide eye) | Status (Active/Inactive)
    Buttons: Cancel | Create User
 ---------------------------------------------------- */
-function CreateUserModal({ customRoles, onClose, onAdded }) {
+function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
   const builtinRoleIds = new Set(BUILTIN_ROLES.map((r) => r.id))
   const userDefinedCustomRoles = (customRoles || []).filter((cr) => !builtinRoleIds.has(cr.name || cr.id))
 
@@ -1300,7 +1295,9 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
   const [email, setEmail] = useState('')
   const [role, setRole] = useState(BUILTIN_ROLES[0].id)
   const [locations, setLocations] = useState([])
-  const [locationOptions, setLocationOptions] = useState(DEFAULT_LOCATION_OPTIONS)
+  const [siteOptions, setSiteOptions] = useState(() =>
+    (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+  )
   const [units, setUnits] = useState([])
   const [departments, setDepartments] = useState([])
   const [password, setPassword] = useState('')
@@ -1310,16 +1307,19 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
   const [err, setErr] = useState('')
 
   useEffect(() => {
+    if (sites && sites.length > 0) {
+      setSiteOptions(sites.filter((s) => s.status !== 'inactive').map((s) => s.name))
+      return
+    }
     api
-      .get('/api/locations')
+      .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          const names = Array.from(new Set([...res.map((l) => l.name), ...DEFAULT_LOCATION_OPTIONS]))
-          setLocationOptions(names)
+          setSiteOptions(res.filter((s) => s.status !== 'inactive').map((s) => s.name))
         }
       })
       .catch(() => {})
-  }, [])
+  }, [sites])
 
   useEffect(() => {
     const handleKey = (e) => e.key === 'Escape' && onClose()
@@ -1455,13 +1455,13 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
             </select>
           </div>
 
-          {/* Row 4 (full width): Location (Select Multiple) */}
+          {/* Row 4 (full width): Assigned Plants / Locations (Select Multiple) */}
           <MultiSelect
-            label="Location (Select Multiple)"
-            options={locationOptions}
+            label="Assigned Plants / Locations (Select Multiple)"
+            options={siteOptions}
             selected={locations}
             onChange={setLocations}
-            placeholder="Select applicable locations (e.g. Plant A, Plant B)..."
+            placeholder="Select applicable plants / sites..."
           />
 
           {/* Row 5 (full width): Units (Select Multiple) */}
@@ -1542,16 +1542,32 @@ function CreateUserModal({ customRoles, onClose, onAdded }) {
 /* ----------------------------------------------------
    EDIT USER MODAL (SCR-059 Enterprise Administration)
 ---------------------------------------------------- */
-function EditUserModal({ user, customRoles, onClose, onSaved }) {
+function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
   const builtinRoleIds = new Set(BUILTIN_ROLES.map((r) => r.id))
   const userDefinedCustomRoles = (customRoles || []).filter((cr) => !builtinRoleIds.has(cr.name || cr.id))
+
+  const normalizeToSiteNames = (rawList, siteList) => {
+    const names = (siteList || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+    if (!Array.isArray(rawList) || names.length === 0) return Array.isArray(rawList) ? rawList : []
+    return Array.from(
+      new Set(
+        rawList.map((val) => {
+          if (names.includes(val)) return val
+          const matched = names.find((n) => n.toLowerCase().startsWith(String(val).toLowerCase() + ' -'))
+          return matched || val
+        })
+      )
+    )
+  }
 
   const [username, setUsername] = useState(user.username || '')
   const [fullName, setFullName] = useState(user.full_name || user.name || '')
   const [email, setEmail] = useState(user.email || '')
   const [role, setRole] = useState(user.role || BUILTIN_ROLES[0].id)
-  const [locations, setLocations] = useState(Array.isArray(user.locations) ? user.locations : [])
-  const [locationOptions, setLocationOptions] = useState(DEFAULT_LOCATION_OPTIONS)
+  const [locations, setLocations] = useState(() => normalizeToSiteNames(user.locations, sites))
+  const [siteOptions, setSiteOptions] = useState(() =>
+    (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+  )
   const [units, setUnits] = useState(Array.isArray(user.units) ? user.units : [])
   const [departments, setDepartments] = useState(Array.isArray(user.departments) ? user.departments : [])
   const [phone, setPhone] = useState(user.phone || '')
@@ -1563,16 +1579,21 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
   const [err, setErr] = useState('')
 
   useEffect(() => {
+    if (sites && sites.length > 0) {
+      setSiteOptions(sites.filter((s) => s.status !== 'inactive').map((s) => s.name))
+      setLocations((prev) => normalizeToSiteNames(prev, sites))
+      return
+    }
     api
-      .get('/api/locations')
+      .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          const names = Array.from(new Set([...res.map((l) => l.name), ...DEFAULT_LOCATION_OPTIONS]))
-          setLocationOptions(names)
+          setSiteOptions(res.filter((s) => s.status !== 'inactive').map((s) => s.name))
+          setLocations((prev) => normalizeToSiteNames(prev, res))
         }
       })
       .catch(() => {})
-  }, [])
+  }, [sites])
 
   useEffect(() => {
     const handleKey = (e) => e.key === 'Escape' && onClose()
@@ -1749,10 +1770,10 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
           {/* Row 4: Location (Select Multiple) */}
           <MultiSelect
             label="Assigned Plants / Locations (Select Multiple)"
-            options={locationOptions}
+            options={siteOptions}
             selected={locations}
             onChange={setLocations}
-            placeholder="Select applicable plants / locations..."
+            placeholder="Select applicable plants / sites..."
           />
 
           {/* Row 5: Units (Select Multiple) */}
