@@ -1449,6 +1449,38 @@ def test_view_assets_vs_view_asset_details_privilege(client, admin, tech):
     assert client.get(f"/api/assets/{aid}", headers=v_hdr).status_code == 200
 
 
+def test_plant_head_granted_asset_transfer_gets_menu_and_can_request(client, admin):
+    """When Admin grants asset.transfer to Plant Head (even without asset.details), /api/me exposes 'transfers' and POST transfer works."""
+    ph_login = client.post("/api/login", json={"email": "planthead@cmms.test", "password": "PlantHead@123"})
+    assert ph_login.status_code == 200
+    ph = {"Authorization": f"Bearer {ph_login.json()['token']}"}
+
+    orig_role = next(r for r in client.get("/api/roles", headers=admin).json() if r["name"] == "plant_head")
+    locs = client.get("/api/locations", headers=admin).json()
+    movable = next(a for a in client.get("/api/assets", headers=admin).json() if a.get("is_movable"))
+    target_loc = next(l for l in locs if l["name"] != movable["location"])
+
+    try:
+        upd = client.put(
+            "/api/roles/plant_head",
+            headers=admin,
+            json={"privileges": ["asset.view", "asset.transfer", "job.view", "report.view"]},
+        )
+        assert upd.status_code == 200
+        me = client.get("/api/me", headers=ph).json()
+        assert "transfers" in me["menu"]
+        assert "asset.details" not in me["permissions"]
+
+        req_res = client.post(
+            f"/api/assets/{movable['id']}/transfer",
+            headers=ph,
+            json={"to_location_id": target_loc["id"], "reason": "Plant Head reallocation"},
+        )
+        assert req_res.status_code in (201, 409)  # 409 only if a prior test already left a pending transfer
+    finally:
+        client.put("/api/roles/plant_head", headers=admin, json={"privileges": orig_role["privileges"]})
+
+
 
 
 

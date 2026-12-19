@@ -1236,7 +1236,16 @@ def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
     if u.role == "super_admin" or "*" in perms:
         return MENUS.get(u.role, MENUS["admin"])
     if u.role in MENUS and u.role != "admin":
-        return MENUS[u.role]
+        base = list(MENUS[u.role])
+        default_role_perms = PERMISSIONS.get(u.role, set())
+        if (
+            ("asset.transfer" in perms or "transfer.decide" in perms)
+            and ("asset.transfer" not in default_role_perms and "transfer.decide" not in default_role_perms)
+            and "transfers" not in base
+        ):
+            idx = base.index("assets") + 1 if "assets" in base else len(base)
+            base.insert(idx, "transfers")
+        return base
     menu = ["dashboard"]
     if any(p.startswith("asset.") or p.startswith("transfer.") or p.startswith("bom.") for p in perms):
         menu.append("assets")
