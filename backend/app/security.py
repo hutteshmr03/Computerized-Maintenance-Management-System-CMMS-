@@ -646,13 +646,13 @@ def current_user(
 
 def require(permission: str):
     def checker(user: User = Depends(current_user), db: Session = Depends(get_db)) -> User:
-        if user.role in ("admin", "super_admin"):
+        if user.role == "super_admin":
             return user
         user_perms = None
         from .models import CustomRole
         cr = db.query(CustomRole).filter_by(name=user.role).first()
-        if cr and cr.privileges:
-            user_perms = set(cr.privileges)
+        if cr is not None:
+            user_perms = set(cr.privileges or [])
         if user_perms is None:
             user_perms = PERMISSIONS.get(user.role, set())
         if permission not in user_perms and "*" not in user_perms:

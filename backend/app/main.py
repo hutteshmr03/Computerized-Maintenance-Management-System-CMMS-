@@ -1216,12 +1216,12 @@ def user_name(db: Session, uid: int | None) -> str:
 
 
 def get_user_permissions(u: m.User, db: Session | None = None) -> list[str]:
-    if u.role in ("admin", "super_admin"):
+    if u.role == "super_admin":
         return ["*"]
-    if db:
+    if db is not None:
         cr = db.scalar(select(m.CustomRole).where(m.CustomRole.name == u.role))
-        if cr and cr.privileges:
-            perms = set(cr.privileges)
+        if cr is not None:
+            perms = set(cr.privileges or [])
             for p in list(perms):
                 if p in PRIVILEGE_ALIASES:
                     perms.add(PRIVILEGE_ALIASES[p])
@@ -1232,10 +1232,12 @@ def get_user_permissions(u: m.User, db: Session | None = None) -> list[str]:
 
 
 def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
-    if u.role in MENUS:
+    perms = get_user_permissions(u, db)
+    if u.role == "super_admin" or "*" in perms:
+        return MENUS.get(u.role, MENUS["admin"])
+    if u.role in MENUS and u.role != "admin":
         return MENUS[u.role]
     menu = ["dashboard"]
-    perms = get_user_permissions(u, db)
     if any(p.startswith("asset.") or p.startswith("transfer.") or p.startswith("bom.") for p in perms):
         menu.append("assets")
     if any(p.startswith("transfer.") for p in perms):
@@ -1254,10 +1256,16 @@ def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
         menu.append("calibration")
     if any(p.startswith("user.") for p in perms):
         menu.append("users")
-    if u.role in ("admin", "super_admin"):
+    if u.role == "admin" and "user.manage" in perms:
         menu.append("security")
     return menu
-    return menu
+
+
+def _can_manage_roles(user: m.User, db: Session) -> bool:
+    if user.role == "super_admin":
+        return True
+    perms = set(get_user_permissions(user, db))
+    return "*" in perms or "user.manage" in perms
 
 
 def user_payload(u: m.User, db: Session | None = None) -> dict:
@@ -1294,14 +1302,14 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
     }
 
 
-def job_actions(job: m.Job, user: m.User) -> list[str]:
+def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str]:
     """State transition actions available to the user based on role and current job status."""
     role = user.role
-    perms = PERMISSIONS.get(role, set())
+    perms_set = set(get_user_permissions(user, db))
     acts: list[str] = []
 
-    # Admin, Super Admin, and Maintenance Manager
-    if role in ("admin", "super_admin", "maintenance_manager"):
+    # Super Admin, uncustomized Admin (*), and Maintenance Manager
+    if role == "super_admin" or (role == "admin" and "*" in perms_set) or role == "maintenance_manager":
         if job.status == "created":
             acts += ["send", "plan", "edit", "cancel"]
         elif job.status == "planned":
@@ -1349,10 +1357,10 @@ def job_actions(job: m.Job, user: m.User) -> list[str]:
         if job.status == "created":
             acts += ["send", "edit"]
 
-    # Dynamic custom roles with assigned work order privileges
-    if not acts:
-        perms_set = set(get_user_permissions(user))
-        if "*" in perms_set or "job.work" in perms_set or "job.create" in perms_set or "job.plan" in perms_set or "job.approve" in perms_set:
+    # Dynamic custom roles and customized Admin with assigned work order privileges
+    if not acts and (role != "admin" or "*" not in perms_set):
+        job_perm_keys = ("*", "job.work", "job.create", "job.plan", "job.send", "job.approve", "job.decide", "job.start", "job.review", "job.close")
+        if any(p in perms_set for p in job_perm_keys):
             if job.status == "created":
                 if "job.plan" in perms_set or "*" in perms_set:
                     acts.append("plan")
@@ -1371,15 +1379,15 @@ def job_actions(job: m.Job, user: m.User) -> list[str]:
             elif job.status == "approved":
                 if "job.start" in perms_set or "job.work" in perms_set or "*" in perms_set:
                     acts.append("start")
-                if "job.plan" in perms_set or "*" in perms_set:
+                if "job.plan" in perms_set or "job.approve" in perms_set or "job.decide" in perms_set or "*" in perms_set:
                     acts.append("assign")
             elif job.status == "in_progress":
-                if "job.work" in perms_set or "*" in perms_set:
+                if "job.work" in perms_set or "job.review" in perms_set or "*" in perms_set:
                     acts.append("review")
-                if "job.close" in perms_set or "*" in perms_set:
+                if "job.close" in perms_set or "job.work" in perms_set or "*" in perms_set:
                     acts.append("close")
             elif job.status == "review":
-                if "job.close" in perms_set or "*" in perms_set:
+                if "job.close" in perms_set or "job.work" in perms_set or "*" in perms_set:
                     acts.append("close")
                 acts.append("revise")
             elif job.status == "rejected":
@@ -1555,7 +1563,7 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
                 .order_by(m.ElectronicSignature.signed_at.desc(), m.ElectronicSignature.id.desc())
             ).all()
         ],
-        "actions": job_actions(job, user),
+        "actions": job_actions(job, user, db),
     }
 
 
@@ -3553,15 +3561,15 @@ def toggle_checklist_step(
 
 # ---------------------------------------------------------------- WORK ORDER ACTIONS (State Machine)
 ACTION_PERMS = {
-    "send": "job.send",
-    "plan": "job.plan",
-    "approve": "job.decide",
-    "reject": "job.decide",
-    "assign": "job.decide",
-    "start": "job.work",
-    "review": "job.work",
-    "close": "job.work",
-    "revise": "job.send",
+    "send": ("job.send",),
+    "plan": ("job.plan",),
+    "approve": ("job.decide", "job.approve"),
+    "reject": ("job.decide", "job.approve"),
+    "assign": ("job.decide", "job.approve", "job.plan"),
+    "start": ("job.work", "job.start"),
+    "review": ("job.work", "job.review"),
+    "close": ("job.work", "job.close"),
+    "revise": ("job.send",),
 }
 
 
@@ -3575,13 +3583,13 @@ def perform_job_action(
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
 
-    perm = ACTION_PERMS.get(action)
-    user_perms = PERMISSIONS.get(user.role, set())
-    if perm and perm not in user_perms and user.role not in ("admin", "super_admin"):
+    req_perms = ACTION_PERMS.get(action)
+    user_perms = set(get_user_permissions(user, db))
+    if req_perms and not any(p in user_perms for p in req_perms) and "*" not in user_perms and user.role != "super_admin":
         raise HTTPException(403, f"Your role ({user.role}) is not allowed to '{action}' jobs.")
 
-    allowed = job_actions(job, user)
-    if action not in allowed and user.role not in ("admin", "super_admin"):
+    allowed = job_actions(job, user, db)
+    if action not in allowed and "*" not in user_perms and user.role != "super_admin":
         raise HTTPException(409, f"Cannot '{action}' a job that is in '{job.status}'.")
 
     now = utcnow()
@@ -7119,7 +7127,7 @@ def ensure_builtin_roles(db: Session):
 
 @app.get("/api/roles")
 def list_custom_roles(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin"):
+    if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
     ensure_builtin_roles(db)
     roles = db.scalars(select(m.CustomRole)).all()
@@ -7148,7 +7156,7 @@ class RoleCreateIn(BaseModel):
 
 @app.post("/api/roles", status_code=201)
 def create_custom_role(body: RoleCreateIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin"):
+    if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
 
     clean_name = body.name.strip().lower().replace(" ", "_")
@@ -7190,7 +7198,7 @@ class RoleUpdateIn(BaseModel):
 
 @app.put("/api/roles/{role_id}")
 def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin"):
+    if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
 
     ensure_builtin_roles(db)
@@ -7223,7 +7231,7 @@ def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(g
 
 @app.delete("/api/roles/{role_id}")
 def delete_custom_role(role_id: str, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin"):
+    if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
 
     if role_id.isdigit():
@@ -7249,8 +7257,8 @@ def delete_custom_role(role_id: str, db: Session = Depends(get_db), user: m.User
 
 
 @app.get("/api/roles/privileges")
-def get_privilege_groups(user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin"):
+def get_privilege_groups(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
     return PRIVILEGE_GROUPS
 
@@ -8026,10 +8034,9 @@ def create_calibration(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    # Verify permission (asset.manage / asset.edit / asset.create / calibration.manage or super_admin / admin / plant_head)
-    user_perms = PERMISSIONS.get(user.role, set())
+    user_perms = set(get_user_permissions(user, db))
     allowed = (
-        user.role in ("admin", "super_admin", "maintenance_manager", "plant_head")
+        user.role in ("super_admin", "maintenance_manager", "plant_head")
         or "*" in user_perms
         or "asset.manage" in user_perms
         or "asset.edit" in user_perms
@@ -8069,9 +8076,9 @@ def update_calibration(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    user_perms = PERMISSIONS.get(user.role, set())
+    user_perms = set(get_user_permissions(user, db))
     allowed = (
-        user.role in ("admin", "super_admin", "maintenance_manager", "plant_head")
+        user.role in ("super_admin", "maintenance_manager", "plant_head")
         or "*" in user_perms
         or "asset.manage" in user_perms
         or "asset.edit" in user_perms
@@ -8323,7 +8330,7 @@ def convert_request_to_job(
     user: m.User = Depends(current_user),
 ):
     perms = get_user_permissions(user, db)
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
+    if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
         raise HTTPException(403, "Only Maintenance Managers or Engineers can triage requests into Work Orders.")
 
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
@@ -8413,7 +8420,7 @@ def reject_maintenance_request(
     user: m.User = Depends(current_user),
 ):
     perms = get_user_permissions(user, db)
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
+    if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
         raise HTTPException(403, "Only Maintenance Managers or Engineers can reject maintenance requests.")
 
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)

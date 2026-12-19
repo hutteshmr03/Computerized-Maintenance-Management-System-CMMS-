@@ -1320,6 +1320,68 @@ def test_document_register_and_sop_vault_workflow(client):
     assert any(v["version"] == "1.1" and v["status"] == "draft" for v in vers)
 
 
+def test_custom_and_builtin_admin_privilege_scoping(client, admin):
+    """Admins can assign distinct privilege subsets to custom admin roles and customize built-in admin."""
+    loc_id = client.get("/api/locations", headers=admin).json()[0]["id"]
+
+    # 1. Create a sub-admin role with user.manage + asset.view (NO asset.create)
+    r_role = client.post(
+        "/api/roles",
+        headers=admin,
+        json={
+            "name": "plant_sub_admin",
+            "display_name": "Plant Sub Admin",
+            "privileges": ["user.manage", "user.view", "asset.view"],
+        },
+    )
+    assert r_role.status_code == 201, r_role.text
+
+    u_res = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "full_name": "Sub Admin One",
+            "email": "subadmin1@cmms.test",
+            "password": "SubAdmin@1234",
+            "role": "plant_sub_admin",
+        },
+    )
+    assert u_res.status_code == 201, u_res.text
+
+    login_sub = client.post("/api/login", json={"email": "subadmin1@cmms.test", "password": "SubAdmin@1234"})
+    assert login_sub.status_code == 200
+    sub_hdr = {"Authorization": f"Bearer {login_sub.json()['token']}"}
+    rst = client.post(
+        "/api/auth/reset-password",
+        headers=sub_hdr,
+        json={"current_password": "SubAdmin@1234", "new_password": "SubAdmin@5678"},
+    )
+    assert rst.status_code == 200, rst.text
+
+    # Sub-admin can view roles/users and assets, but cannot create assets
+    assert client.get("/api/roles", headers=sub_hdr).status_code == 200
+    assert client.get("/api/assets", headers=sub_hdr).status_code == 200
+    assert client.post("/api/assets", headers=sub_hdr, json={"name": "Blocked Machine", "location_id": loc_id}).status_code == 403
+
+    # 2. Customize built-in admin role to omit asset.create; verify /api/me & POST /api/assets reflect it
+    try:
+        upd = client.put(
+            "/api/roles/admin",
+            headers=admin,
+            json={"privileges": ["user.manage", "user.view", "asset.view"]},
+        )
+        assert upd.status_code == 200, upd.text
+        me_perms = client.get("/api/me", headers=admin).json()["permissions"]
+        assert "*" not in me_perms
+        assert "asset.create" not in me_perms
+        assert client.post("/api/assets", headers=admin, json={"name": "Blocked For Admin", "location_id": loc_id}).status_code == 403
+    finally:
+        # Restore full privileges on built-in admin for subsequent tests
+        restore = client.put("/api/roles/admin", headers=admin, json={"privileges": ["*"]})
+        assert restore.status_code == 200
+
+
+
 
 
 

@@ -242,7 +242,7 @@ function EditIcon({ size = 14, color = 'currentColor' }) {
 export default function Users() {
   const { user, can } = useAuth()
   const toast = useToast()
-  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin'
+  const isAdmin = user?.role === 'super_admin' || can('user.manage')
 
   const [activeTab, setActiveTab] = useState('users') // 'users' | 'roles' | 'sites'
   const [users, setUsers] = useState([])
@@ -892,7 +892,7 @@ export default function Users() {
                   const displayName = role.display_name || role.label
                   const desc = role.desc || BUILTIN_DESC_MAP[roleName] || 'Enterprise configured role'
                   const isBuiltin = role.is_builtin || Boolean(BUILTIN_DESC_MAP[roleName])
-                  const isFullAccess = roleName === 'admin' || (role.privileges && role.privileges.includes('*'))
+                  const isFullAccess = Boolean(role.privileges && role.privileges.includes('*'))
                   const privCount = isFullAccess
                     ? 'Full Access (*)'
                     : `${(role.privileges || []).length} privileges`
@@ -1868,7 +1868,13 @@ function EditUserModal({ user, customRoles, onClose, onSaved }) {
 function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
   const isEdit = Boolean(role && role.id)
   const [name, setName] = useState(role ? (role.display_name || role.name) : '')
-  const [selectedPrivileges, setSelectedPrivileges] = useState(role ? role.privileges || [] : [])
+  const [selectedPrivileges, setSelectedPrivileges] = useState(() => {
+    const raw = role?.privileges || []
+    if (raw.includes('*')) {
+      return Object.values(privilegeGroups || {}).flat()
+    }
+    return raw
+  })
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
@@ -1974,12 +1980,6 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
               }}
             />
           </div>
-
-          {role?.name === 'admin' && (
-            <div style={{ padding: '8px 12px', background: 'var(--tint-info-soft)', border: '1px solid var(--tint-info-border)', borderRadius: '6px', fontSize: '12px', color: 'var(--tint-info-text)' }}>
-              ℹ️ <strong>Administrator Role:</strong> Automatically retains full enterprise wildcard access (<code>*</code>). Module privileges below are displayed for capability reference.
-            </div>
-          )}
 
           {/* Privileges Grouped Checklist */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
