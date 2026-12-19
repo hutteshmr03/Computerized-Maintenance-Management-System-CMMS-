@@ -393,8 +393,17 @@ export default function Assets() {
                     </td>
                     <td>{a.purchased_from || a.manufacturer || <span className="muted">—</span>}</td>
                     <td>
-                      <div>{a.purchase_cost > 0 ? money(a.purchase_cost) : <span className="muted">—</span>}</div>
-                      {a.purchase_date && <div className="small muted">{fmtDate(a.purchase_date)}</div>}
+                      {(() => {
+                        const cost = a.purchase_cost > 0 ? a.purchase_cost : a.replacement_value
+                        const pDate = a.purchase_date || a.install_date
+                        if (!(cost > 0 || pDate)) return <span className="muted">—</span>
+                        return (
+                          <>
+                            <div>{cost > 0 ? money(cost) : <span className="muted">—</span>}</div>
+                            {pDate && <div className="small muted">{fmtDate(pDate)}</div>}
+                          </>
+                        )
+                      })()}
                     </td>
                     <td>
                       <span className={`badge ${a.requires_calibration !== false ? 'green' : 'grey'} small`}>

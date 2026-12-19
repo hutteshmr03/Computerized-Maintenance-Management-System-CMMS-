@@ -184,43 +184,52 @@ export default function AssetDetail() {
           )}
         </section>
 
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-              <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: 'var(--tx)' }}>Equipment QR Tag</h2>
-              <span className="badge blue small" style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '12px', padding: '3px 8px' }}>{a.code}</span>
-            </div>
+        <section className="card" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: 'var(--tx)' }}>Equipment QR Tag</h2>
+            <span className="badge blue small" style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '12px', padding: '3px 8px' }}>{a.code}</span>
+          </div>
 
-            <div className="qr-box" style={{ display: 'flex', gap: '18px', alignItems: 'center', background: 'var(--bg)', padding: '16px', borderRadius: '10px', border: '1px solid var(--bd)' }}>
-              <div className="qr-frame" style={{ background: '#ffffff', padding: '10px', borderRadius: '8px', border: '1px solid var(--bd)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, boxShadow: '0 2px 6px rgba(0, 0, 0, 0.06)' }}>
-                <QRCodeSVG value={scanUrl} size={144} level="M" />
+          <div
+            className="qr-box"
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '14px',
+              background: 'var(--bg)',
+              padding: '24px 20px',
+              borderRadius: '12px',
+              border: '1px solid var(--bd)',
+              textAlign: 'center',
+            }}
+          >
+            <div
+              className="qr-frame"
+              style={{
+                background: '#ffffff',
+                padding: '14px',
+                borderRadius: '12px',
+                border: '1px solid var(--bd)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
+              }}
+            >
+              <QRCodeSVG value={scanUrl} size={184} level="M" />
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxWidth: '280px' }}>
+              <div style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '13px', color: 'var(--accent, #1d4ed8)', letterSpacing: '0.04em' }}>
+                {a.code}
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 700, fontSize: '16px', color: 'var(--tx)', wordBreak: 'break-word', lineHeight: 1.3 }}>
-                  {a.name}
-                </div>
-                <p className="small muted" style={{ margin: 0, fontSize: '13px', lineHeight: 1.45, color: 'var(--mu)' }}>
-                  Industrial identification tag. Scanning directly opens equipment context and telemetry in under 2 seconds.
-                </p>
-                <div className="row" style={{ gap: '10px', marginTop: '6px' }}>
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="small bt primary"
-                    style={{ fontWeight: 600, padding: '7px 14px' }}
-                  >
-                    Print QR Tag
-                  </button>
-                  <a
-                    href={scanUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="small bt"
-                    style={{ fontWeight: 500, padding: '7px 14px' }}
-                  >
-                    Test Scan ↗
-                  </a>
-                </div>
+              <div style={{ fontWeight: 700, fontSize: '16px', color: 'var(--tx)', lineHeight: 1.35, wordBreak: 'break-word' }}>
+                {a.name}
+              </div>
+              <div className="small muted" style={{ fontSize: '12.5px' }}>
+                {a.location}
               </div>
             </div>
           </div>
