@@ -993,16 +993,9 @@ export default function Users() {
         </div>
       )}
 
-      {/* PLANTS & SITES TAB CONTENT (URS-001 & URS-002) */}
+      {/* PLANTS & SITES TAB CONTENT */}
       {activeTab === 'sites' && !loading && (
         <div className="stack" style={{ gap: '10px' }}>
-          <div className="card" style={{ padding: '16px', background: 'var(--subtle)' }}>
-            <h3 style={{ margin: '0 0 6px 0', fontSize: '14px', fontWeight: 600 }}>Multi-Plant Enterprise Governance (URS-001 & URS-002)</h3>
-            <p className="muted" style={{ margin: 0, fontSize: '12px' }}>
-              Manufacturing plants, physical factory sites, and logistics facilities registered across your enterprise group. Each site establishes operational data boundaries for equipment, inventory, work orders, and plant-specific user permissions.
-            </p>
-          </div>
-
           <div className="card table-wrap" style={{ padding: 0 }}>
             <table>
               <thead>
