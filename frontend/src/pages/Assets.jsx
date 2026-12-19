@@ -240,15 +240,30 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
 
 export default function Assets() {
   const { can } = useAuth()
+  const canViewDetails = can('asset.details')
+  const canViewAssets = can('asset.view') || canViewDetails
   const [q, setQ] = useState('')
   const [utilityType, setUtilityType] = useState('')
   const [adding, setAdding] = useState(false)
   const navigate = useNavigate()
   const { data, error, loading, reload } = useLoad(
-    () => api.get(`/api/assets?q=${encodeURIComponent(q)}&utility_type=${encodeURIComponent(utilityType)}`),
-    [q, utilityType]
+    () =>
+      canViewAssets
+        ? api.get(`/api/assets?q=${encodeURIComponent(q)}&utility_type=${encodeURIComponent(canViewDetails ? utilityType : '')}`)
+        : Promise.resolve([]),
+    [q, utilityType, canViewAssets, canViewDetails]
   )
   const locs = useLoad(() => api.get('/api/locations'), [])
+  if (!canViewAssets) {
+    return (
+      <div className="stack">
+        <div className="page-head">
+          <div><h1>Assets</h1><p className="lead">Every machine and vehicle you maintain.</p></div>
+        </div>
+        <div className="note warn">You do not have permission to view assets.</div>
+      </div>
+    )
+  }
   return (
     <div>
       <div className="page-head">
@@ -286,38 +301,40 @@ export default function Assets() {
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="e.g. press, AST-0003, or supplier name"
+            placeholder={canViewDetails ? 'e.g. press, AST-0003, or supplier name' : 'e.g. press or AST-0003'}
             style={{ width: '100%', height: '38px', boxSizing: 'border-box' }}
           />
         </div>
-        <div style={{ flex: '0 1 260px', minWidth: '200px' }}>
-          <label
-            htmlFor="util-filter"
-            style={{
-              fontSize: '12px',
-              fontWeight: 600,
-              color: 'var(--mu)',
-              display: 'block',
-              marginBottom: '6px',
-            }}
-          >
-            Filter by Utility Type
-          </label>
-          <select
-            id="util-filter"
-            value={utilityType}
-            onChange={(e) => setUtilityType(e.target.value)}
-            style={{ width: '100%', height: '38px', boxSizing: 'border-box', cursor: 'pointer' }}
-          >
-            <option value="">All Utility Types</option>
-            <option value="compressor">Compressor</option>
-            <option value="boiler">Boiler</option>
-            <option value="chiller">Chiller</option>
-            <option value="generator">Generator</option>
-            <option value="other">Other</option>
-          </select>
-        </div>
-        {(q || utilityType) && (
+        {canViewDetails && (
+          <div style={{ flex: '0 1 260px', minWidth: '200px' }}>
+            <label
+              htmlFor="util-filter"
+              style={{
+                fontSize: '12px',
+                fontWeight: 600,
+                color: 'var(--mu)',
+                display: 'block',
+                marginBottom: '6px',
+              }}
+            >
+              Filter by Utility Type
+            </label>
+            <select
+              id="util-filter"
+              value={utilityType}
+              onChange={(e) => setUtilityType(e.target.value)}
+              style={{ width: '100%', height: '38px', boxSizing: 'border-box', cursor: 'pointer' }}
+            >
+              <option value="">All Utility Types</option>
+              <option value="compressor">Compressor</option>
+              <option value="boiler">Boiler</option>
+              <option value="chiller">Chiller</option>
+              <option value="generator">Generator</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+        )}
+        {(q || (canViewDetails && utilityType)) && (
           <button
             type="button"
             className="bt"
@@ -341,54 +358,68 @@ export default function Assets() {
       {data && data.length > 0 && (
         <div className="card table-wrap" style={{ padding: 0 }}>
           <table>
-            <thead><tr><th>Code</th><th>Asset Name</th><th>Utility Type</th><th>Vendor Name</th><th>Purchase Date / Cost</th><th>Calibration</th><th>Location</th><th>Status</th></tr></thead>
+            <thead>
+              {canViewDetails ? (
+                <tr><th>Code</th><th>Asset Name</th><th>Utility Type</th><th>Vendor Name</th><th>Purchase Date / Cost</th><th>Calibration</th><th>Location</th><th>Status</th></tr>
+              ) : (
+                <tr><th>Code</th><th>Asset Name</th><th>Location</th></tr>
+              )}
+            </thead>
             <tbody>
-              {data.map((a) => (
-                <tr
-                  key={a.id}
-                  className="click"
-                  tabIndex={0}
-                  onClick={() => navigate(`/assets/${a.id}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      navigate(`/assets/${a.id}`)
-                    }
-                  }}
-                >
-                  <td className="num"><Link to={`/assets/${a.id}`}>{a.code}</Link></td>
-                  <td>{a.name}</td>
-                  <td>
-                    {a.utility_type ? (
-                      <span className="badge grey small" style={{ textTransform: 'capitalize' }}>
-                        {a.utility_type}
+              {data.map((a) =>
+                canViewDetails ? (
+                  <tr
+                    key={a.id}
+                    className="click"
+                    tabIndex={0}
+                    onClick={() => navigate(`/assets/${a.id}`)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        navigate(`/assets/${a.id}`)
+                      }
+                    }}
+                  >
+                    <td className="num"><Link to={`/assets/${a.id}`}>{a.code}</Link></td>
+                    <td>{a.name}</td>
+                    <td>
+                      {a.utility_type ? (
+                        <span className="badge grey small" style={{ textTransform: 'capitalize' }}>
+                          {a.utility_type}
+                        </span>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td>{a.purchased_from || a.manufacturer || <span className="muted">—</span>}</td>
+                    <td>
+                      <div>{a.purchase_cost > 0 ? money(a.purchase_cost) : <span className="muted">—</span>}</div>
+                      {a.purchase_date && <div className="small muted">{fmtDate(a.purchase_date)}</div>}
+                    </td>
+                    <td>
+                      <span className={`badge ${a.requires_calibration !== false ? 'green' : 'grey'} small`}>
+                        {a.requires_calibration !== false ? 'Yes' : 'No'}
                       </span>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
-                  </td>
-                  <td>{a.purchased_from || a.manufacturer || <span className="muted">—</span>}</td>
-                  <td>
-                    <div>{a.purchase_cost > 0 ? money(a.purchase_cost) : <span className="muted">—</span>}</div>
-                    {a.purchase_date && <div className="small muted">{fmtDate(a.purchase_date)}</div>}
-                  </td>
-                  <td>
-                    <span className={`badge ${a.requires_calibration !== false ? 'green' : 'grey'} small`}>
-                      {a.requires_calibration !== false ? 'Yes' : 'No'}
-                    </span>
-                  </td>
-                  <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
-                  <td>
-                    {a.open_job_id ? <Pill tone="amber">Open job #{a.open_job_id}</Pill> : <Pill tone="green">No open job</Pill>}{' '}
-                    {a.under_warranty && <Pill tone="blue">Warranty</Pill>}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
+                    <td>
+                      {a.open_job_id ? <Pill tone="amber">Open job #{a.open_job_id}</Pill> : <Pill tone="green">No open job</Pill>}{' '}
+                      {a.under_warranty && <Pill tone="blue">Warranty</Pill>}
+                    </td>
+                  </tr>
+                ) : (
+                  <tr key={a.id}>
+                    <td className="num">{a.code}</td>
+                    <td>{a.name}</td>
+                    <td>{a.location}{a.is_movable ? '' : ' (fixed)'}</td>
+                  </tr>
+                )
+              )}
             </tbody>
           </table>
         </div>
       )}
-      {adding && locs.data && <AddAsset locations={locs.data} assets={data || []} onClose={() => setAdding(false)} onSaved={(a) => { setAdding(false); reload(); navigate(`/assets/${a.id}`) }} />}
+      {adding && locs.data && <AddAsset locations={locs.data} assets={data || []} onClose={() => setAdding(false)} onSaved={(a) => { setAdding(false); reload(); if (canViewDetails) navigate(`/assets/${a.id}`) }} />}
     </div>
   )
 }

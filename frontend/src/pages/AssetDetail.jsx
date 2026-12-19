@@ -22,10 +22,15 @@ import {
 export default function AssetDetail() {
   const { id } = useParams()
   const { can } = useAuth()
+  const canViewDetails = can('asset.details')
   const toast = useToast()
-  const { data: a, error, loading, reload } = useLoad(() => api.get(`/api/assets/${id}`), [id], `asset:${id}`)
-  const locs = useLoad(() => api.get('/api/locations'), [], 'static:locs')
-  const parts = useLoad(() => api.get('/api/parts'), [], 'static:parts')
+  const { data: a, error, loading, reload } = useLoad(
+    () => (canViewDetails ? api.get(`/api/assets/${id}`) : Promise.resolve(null)),
+    [id, canViewDetails],
+    `asset:${id}`
+  )
+  const locs = useLoad(() => (canViewDetails ? api.get('/api/locations') : Promise.resolve([])), [canViewDetails], 'static:locs')
+  const parts = useLoad(() => (canViewDetails ? api.get('/api/parts') : Promise.resolve([])), [canViewDetails], 'static:parts')
   const [tab, setTab] = useState('jobs')
   const [target, setTarget] = useState('')
   const [err, setErr] = useState('')
@@ -34,6 +39,16 @@ export default function AssetDetail() {
   const [showUploadDoc, setShowUploadDoc] = useState(false)
   const [showAddBom, setShowAddBom] = useState(false)
 
+  if (!canViewDetails) {
+    return (
+      <div className="stack">
+        <p className="small"><Link to="/assets">← Assets list</Link></p>
+        <div className="note warn">
+          Access restricted: your role does not include the <strong>View Asset Details</strong> privilege.
+        </div>
+      </div>
+    )
+  }
   if (loading && !a) return <Loading />
   if (error) return <ErrorNote error={error} />
 

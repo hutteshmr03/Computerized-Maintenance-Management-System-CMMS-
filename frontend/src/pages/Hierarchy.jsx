@@ -111,6 +111,7 @@ function TreeNode({ node, level = 0, selectedId, onSelect, expandedIds, toggleEx
 
 export default function Hierarchy() {
   const { can } = useAuth()
+  const canViewDetails = can('asset.details')
   const toast = useToast()
   const { data: hierarchy, loading, error, reload } = useLoad(() => api.get('/api/hierarchy'))
   const [selectedNode, setSelectedNode] = useState(null)
@@ -121,9 +122,13 @@ export default function Hierarchy() {
   const [nodeDetail, setNodeDetail] = useState(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
 
-  // Fetch complete details whenever a node is selected
+  // Fetch complete details whenever a node is selected (requires asset.details)
   const handleSelectNode = async (node) => {
     setSelectedNode(node)
+    if (!canViewDetails) {
+      setNodeDetail(node)
+      return
+    }
     setLoadingDetail(true)
     try {
       const full = await api.get(`/api/assets/${node.id}`)
@@ -361,9 +366,11 @@ export default function Hierarchy() {
                 )}
 
                 <div className="row" style={{ marginTop: '8px' }}>
-                  <Link to={`/assets/${selectedNode.id}`} className="btn small" style={{ flex: 1, textAlign: 'center' }}>
-                    Open Full Asset Detail →
-                  </Link>
+                  {canViewDetails && (
+                    <Link to={`/assets/${selectedNode.id}`} className="btn small" style={{ flex: 1, textAlign: 'center' }}>
+                      Open Full Asset Detail →
+                    </Link>
+                  )}
                   <Link to={`/jobs/new?asset_id=${selectedNode.id}`} className="btn primary small" style={{ flex: 1, textAlign: 'center' }}>
                     + Raise Job
                   </Link>

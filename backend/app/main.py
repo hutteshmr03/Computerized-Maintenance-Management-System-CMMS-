@@ -1567,6 +1567,30 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
     }
 
 
+def _has_asset_details(user: m.User, db: Session) -> bool:
+    if user.role == "super_admin":
+        return True
+    perms = set(get_user_permissions(user, db))
+    return "*" in perms or "asset.details" in perms
+
+
+def asset_summary_dict(a: m.Asset) -> dict:
+    """Minimal directory fields returned when caller lacks asset.details."""
+    return {
+        "id": a.id,
+        "code": a.code,
+        "name": a.name,
+        "tier": a.tier,
+        "parent_id": a.parent_id,
+        "criticality": a.criticality,
+        "status": a.status,
+        "is_movable": a.is_movable,
+        "requires_calibration": bool(getattr(a, "requires_calibration", True)),
+        "location": a.location.name if a.location else "Plant",
+        "location_id": a.location_id,
+    }
+
+
 def asset_dict(db: Session, a: m.Asset) -> dict:
     oj = open_job_for(db, a.id)
     doc_count = db.scalar(select(func.count(m.AssetDocument.id)).where(m.AssetDocument.asset_id == a.id)) or 0
@@ -2193,7 +2217,8 @@ def list_assets(
         stmt = stmt.where(m.Asset.requires_calibration.is_(True))
     elif requires_calibration is False:
         stmt = stmt.where(m.Asset.requires_calibration.is_(False))
-    if utility_type:
+    can_details = _has_asset_details(user, db)
+    if utility_type and can_details:
         if utility_type == "other":
             stmt = stmt.where(
                 m.Asset.utility_type.isnot(None),
@@ -2204,17 +2229,27 @@ def list_assets(
             stmt = stmt.where(m.Asset.utility_type == utility_type)
     if q:
         like = f"%{q.lower()}%"
-        stmt = stmt.where(
-            or_(
-                func.lower(m.Asset.name).like(like),
-                func.lower(m.Asset.code).like(like),
-                func.lower(m.Asset.category).like(like),
-                func.lower(m.Asset.purchased_from).like(like),
-                func.lower(m.Asset.utility_type).like(like),
+        if can_details:
+            stmt = stmt.where(
+                or_(
+                    func.lower(m.Asset.name).like(like),
+                    func.lower(m.Asset.code).like(like),
+                    func.lower(m.Asset.category).like(like),
+                    func.lower(m.Asset.purchased_from).like(like),
+                    func.lower(m.Asset.utility_type).like(like),
+                )
             )
-        )
+        else:
+            stmt = stmt.where(
+                or_(
+                    func.lower(m.Asset.name).like(like),
+                    func.lower(m.Asset.code).like(like),
+                )
+            )
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/assets", unique_results=True)
-    return [asset_dict(db, a) for a in rows]
+    if can_details:
+        return [asset_dict(db, a) for a in rows]
+    return [asset_summary_dict(a) for a in rows]
 
 
 def _next_unused_asset_code(db: Session) -> str:
@@ -2295,7 +2330,7 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
 
 
 @app.get("/api/assets/by-code/{code}")
-def asset_by_code(code: str, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def asset_by_code(code: str, db: Session = Depends(get_db), user: m.User = Depends(require("asset.details"))):
     a = db.scalar(tenant_scope(select(m.Asset).where(func.lower(m.Asset.code) == code.strip().lower()), m.Asset, user))
     if not a:
         raise HTTPException(404, "Asset not found.")
@@ -2303,7 +2338,7 @@ def asset_by_code(code: str, db: Session = Depends(get_db), user: m.User = Depen
 
 
 @app.get("/api/assets/{asset_id}")
-def asset_detail(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def asset_detail(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("asset.details"))):
     a = load_in_tenant(db, m.Asset, asset_id, user)
     history = db.scalars(
         select(m.LocationHistory).where(m.LocationHistory.asset_id == a.id).order_by(m.LocationHistory.moved_at.desc())

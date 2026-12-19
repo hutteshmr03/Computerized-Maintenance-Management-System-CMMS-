@@ -25,6 +25,7 @@ export const BUILTIN_ROLES = [
 export const PRIVILEGE_GROUPS_FALLBACK = {
   "Master Data & Assets": [
     "asset.view",
+    "asset.details",
     "asset.create",
     "asset.edit",
     "asset.delete",
@@ -87,6 +88,7 @@ export const PRIVILEGE_GROUPS_FALLBACK = {
 
 export const PRIVILEGE_LABELS = {
   "asset.view": "View Assets",
+  "asset.details": "View Asset Details",
   "asset.create": "Create Assets & Upload Docs",
   "asset.edit": "Edit Assets",
   "asset.delete": "Delete / Decommission Assets",
@@ -129,7 +131,8 @@ export const PRIVILEGE_LABELS = {
 }
 
 export const PRIVILEGE_DESCRIPTIONS = {
-  "asset.view": "View equipment specs & hierarchy tree",
+  "asset.view": "View asset code, name & location list",
+  "asset.details": "Open full asset specs, QR tag & history",
   "asset.create": "Add new assets & upload manuals/documents",
   "asset.edit": "Edit equipment specs & asset details",
   "asset.delete": "Decommission / delete assets",

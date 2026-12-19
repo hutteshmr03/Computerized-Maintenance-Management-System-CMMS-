@@ -1381,6 +1381,75 @@ def test_custom_and_builtin_admin_privilege_scoping(client, admin):
         assert restore.status_code == 200
 
 
+def test_view_assets_vs_view_asset_details_privilege(client, admin, tech):
+    """asset.view returns summary-only (code, name, location) & blocks detail; asset.details unlocks details."""
+    prod_login = client.post("/api/login", json={"email": "production@cmms.test", "password": "Prod@123"})
+    assert prod_login.status_code == 200
+    prod = {"Authorization": f"Bearer {prod_login.json()['token']}"}
+
+    # Production Manager has asset.view ONLY (no asset.details)
+    prod_perms = client.get("/api/me", headers=prod).json()["permissions"]
+    assert "asset.view" in prod_perms
+    assert "asset.details" not in prod_perms
+
+    # GET /api/assets returns summary-only fields without vendor/cost/utility/job details
+    prod_list = client.get("/api/assets", headers=prod)
+    assert prod_list.status_code == 200
+    assert len(prod_list.json()) > 0
+    first_item = prod_list.json()[0]
+    assert {"code", "name", "location"}.issubset(first_item.keys())
+    for hidden_key in ("purchased_from", "purchase_cost", "utility_type", "contract", "open_job_id"):
+        assert hidden_key not in first_item
+
+    # Direct asset detail & by-code endpoints return 403 for asset.view-only user
+    aid = first_item["id"]
+    acode = first_item["code"]
+    assert client.get(f"/api/assets/{aid}", headers=prod).status_code == 403
+    assert client.get(f"/api/assets/by-code/{acode}", headers=prod).status_code == 403
+
+    # Technician has asset.details and receives full payload + 200 on detail endpoints
+    tech_list = client.get("/api/assets", headers=tech)
+    assert tech_list.status_code == 200
+    assert "purchased_from" in tech_list.json()[0]
+    assert client.get(f"/api/assets/{aid}", headers=tech).status_code == 200
+    assert client.get(f"/api/assets/by-code/{acode}", headers=tech).status_code == 200
+
+    # Custom role with asset.view + asset.details works; removing asset.details blocks it
+    r_res = client.post(
+        "/api/roles",
+        headers=admin,
+        json={"name": "asset_viewer_only", "display_name": "Asset Viewer", "privileges": ["asset.view"]},
+    )
+    assert r_res.status_code == 201
+    u_res = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "full_name": "Viewer Only",
+            "email": "vieweronly@cmms.test",
+            "password": "Viewer@1234",
+            "role": "asset_viewer_only",
+        },
+    )
+    assert u_res.status_code == 201
+    v_login = client.post("/api/login", json={"email": "vieweronly@cmms.test", "password": "Viewer@1234"})
+    v_hdr = {"Authorization": f"Bearer {v_login.json()['token']}"}
+    assert client.post(
+        "/api/auth/reset-password",
+        headers=v_hdr,
+        json={"current_password": "Viewer@1234", "new_password": "Viewer@5678"},
+    ).status_code == 200
+    assert client.get(f"/api/assets/{aid}", headers=v_hdr).status_code == 403
+
+    assert client.put(
+        "/api/roles/asset_viewer_only",
+        headers=admin,
+        json={"privileges": ["asset.view", "asset.details"]},
+    ).status_code == 200
+    assert client.get(f"/api/assets/{aid}", headers=v_hdr).status_code == 200
+
+
+
 
 
 
