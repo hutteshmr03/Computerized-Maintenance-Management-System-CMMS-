@@ -7879,6 +7879,8 @@ def request_transfer(asset_id: int, body: dict, db: Session = Depends(get_db), u
     if existing:
         raise HTTPException(409, "A transfer is already waiting for approval.")
     to_loc = load_in_tenant(db, m.Location, int(body["to_location_id"]), user)
+    if to_loc.id == asset.location_id:
+        raise HTTPException(422, f"{asset.name} is already at {to_loc.name}.")
 
     t = m.Transfer(
         organization_id=asset.organization_id,

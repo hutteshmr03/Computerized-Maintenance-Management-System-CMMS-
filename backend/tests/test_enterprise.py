@@ -1471,6 +1471,15 @@ def test_plant_head_granted_asset_transfer_gets_menu_and_can_request(client, adm
         assert "transfers" in me["menu"]
         assert "asset.details" not in me["permissions"]
 
+        # Same-location transfer (e.g. Warehouse -> Warehouse) is rejected
+        same_loc = next(l for l in locs if l["name"] == movable["location"])
+        same_res = client.post(
+            f"/api/assets/{movable['id']}/transfer",
+            headers=ph,
+            json={"to_location_id": same_loc["id"], "reason": "No-op move"},
+        )
+        assert same_res.status_code == 422
+
         req_res = client.post(
             f"/api/assets/{movable['id']}/transfer",
             headers=ph,
