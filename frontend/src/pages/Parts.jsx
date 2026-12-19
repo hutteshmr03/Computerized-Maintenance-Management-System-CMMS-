@@ -291,17 +291,22 @@ export default function Parts() {
   return (
     <div className="stack" style={{ maxWidth: '100%' }}>
       {/* Header */}
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700 }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '12px 16px',
+        }}
+      >
+        <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
             Multi-Warehouse Inventory &amp; Spare Parts
           </h1>
-          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px' }}>
-            Warehouse stock balances, Work Order material reservations, stock ledger &amp; reorder requisitions (SCR-029 to SCR-033).
-          </p>
         </div>
 
-        <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
           {manage && allWarehouses.length >= 2 && (
             <button
               type="button"
@@ -353,24 +358,24 @@ export default function Parts() {
 
       {/* KPI Strip */}
       <div className="kpi-grid">
-        <div className="kp" style={{ borderTopColor: '#2563eb' }}>
+        <div className="kp" style={{ borderTopColor: '#2563eb', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Spare Part SKUs</span>
           <b>{allParts.length}</b>
           <div className="small muted">Across {allWarehouses.length} active warehouse(s)</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#7c3aed' }}>
+        <div className="kp" style={{ borderTopColor: '#7c3aed', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Units On-Hand / Reserved</span>
-          <b>
-            {totalUnits} <span className="muted" style={{ fontSize: '13px', fontWeight: 500 }}>({totalReserved} reserved)</span>
-          </b>
-          <div className="small muted">{Math.max(0, totalUnits - totalReserved)} available for immediate issue</div>
+          <b>{totalUnits}</b>
+          <div className="small muted">
+            {totalReserved} reserved &bull; {Math.max(0, totalUnits - totalReserved)} available
+          </div>
         </div>
-        <div className="kp" style={{ borderTopColor: low.length > 0 ? '#dc2626' : '#059669' }}>
+        <div className="kp" style={{ borderTopColor: low.length > 0 ? '#dc2626' : '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Low Stock Alerts</span>
           <b style={{ color: low.length > 0 ? '#dc2626' : 'inherit' }}>{low.length}</b>
           <div className="small muted">At or below minimum reorder level</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#0e7490' }}>
+        <div className="kp" style={{ borderTopColor: '#0e7490', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Total Inventory Value</span>
           <b>{money(totalValue)}</b>
           <div className="small muted">Current valuation across all stores</div>
@@ -378,29 +383,29 @@ export default function Parts() {
       </div>
 
       {/* Navigation Tabs */}
-      <div className="chips" role="tablist" aria-label="Inventory views" style={{ marginBottom: '2px' }}>
+      <div className="chips" role="tablist" aria-label="Inventory views" style={{ marginBottom: 0 }}>
         <button type="button" className="chip" aria-pressed={tab === 'parts'} onClick={() => setTab('parts')}>
-          🔩 Spare Parts Master (SCR-029)
+          🔩 Spare Parts Master
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'stock'} onClick={() => setTab('stock')}>
-          🏭 Warehouse Stock Balances (SCR-030)
+          🏭 Warehouse Stock Balances
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'transactions'} onClick={() => setTab('transactions')}>
-          📒 Stock Transactions Ledger (SCR-031)
+          📒 Stock Transactions Ledger
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'warehouses'} onClick={() => setTab('warehouses')}>
-          🏢 Warehouses Master (SCR-032)
+          🏢 Warehouses Master
         </button>
       </div>
 
       <ErrorNote error={error} />
 
-      {/* Low Stock Reorder Alert Banner (SCR-033 / TC-008) */}
+      {/* Low Stock Reorder Alert Banner */}
       {tab === 'parts' && low.length > 0 && (
         <section className="card" style={{ borderLeft: '4px solid var(--red)', padding: '12px 16px' }}>
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-            <h2 style={{ fontSize: '15px', margin: 0 }}>Low-Stock Reorder Alerts ({low.length}) — SCR-033</h2>
-            <Link to="/procurement" className="bt" style={{ fontSize: '12px', padding: '4px 10px' }}>
+          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+            <h2 style={{ fontSize: '15px', margin: 0 }}>Low-Stock Reorder Alerts ({low.length})</h2>
+            <Link to="/procurement" className="bt" style={{ fontSize: '12px', padding: '5px 10px' }}>
               Open Procurement →
             </Link>
           </div>
@@ -438,10 +443,10 @@ export default function Parts() {
         </section>
       )}
 
-      {/* TAB 1: SPARE PARTS MASTER (SCR-029) */}
+      {/* TAB 1: SPARE PARTS MASTER */}
       {tab === 'parts' && (
         <>
-          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: 0 }}>
             <select value={catFilter} onChange={(e) => setCatFilter(e.target.value)} style={{ width: 'auto', minWidth: '170px' }}>
               <option value="">All Categories</option>
               {categories.map((c) => (
@@ -453,7 +458,7 @@ export default function Parts() {
               placeholder="Search SKU, part name, vendor..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              style={{ minWidth: '240px', maxWidth: '320px' }}
+              style={{ width: '280px', maxWidth: '100%' }}
             />
           </div>
 
@@ -466,31 +471,31 @@ export default function Parts() {
               <table>
                 <thead>
                   <tr>
-                    <th>Part &amp; Category</th>
-                    <th>Vendor</th>
-                    <th className="n">On-Hand / Avail</th>
-                    <th>Warehouse Split</th>
-                    <th>Level</th>
-                    <th className="n">Unit Cost</th>
-                    <th />
+                    <th style={{ padding: '11px 10px 11px 16px' }}>Part &amp; Category</th>
+                    <th style={{ padding: '11px 10px' }}>Vendor</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>On-Hand / Avail</th>
+                    <th style={{ padding: '11px 10px' }}>Warehouse Split</th>
+                    <th style={{ padding: '11px 10px' }}>Level</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>Unit Cost</th>
+                    <th style={{ padding: '11px 16px 11px 10px', textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredParts.map((p) => (
                     <tr key={p.id}>
-                      <td>
+                      <td style={{ padding: '12px 10px 12px 16px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                         <strong>{p.name}</strong>
-                        <div className="small muted">{p.sku} &bull; {p.category || 'General'}</div>
+                        <div className="small muted" style={{ marginTop: '2px' }}>{p.sku} &bull; {p.category || 'General'}</div>
                       </td>
-                      <td>{p.vendor || '—'}</td>
-                      <td className="n" style={{ whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>{p.vendor || '—'}</td>
+                      <td className="n" style={{ padding: '12px 10px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <strong>{p.stock}</strong> {p.unit}
-                        <div className="small muted" style={{ fontSize: '11px' }}>
+                        <div className="small muted" style={{ fontSize: '11px', marginTop: '2px' }}>
                           {p.reserved > 0 ? `${p.reserved} res / ${p.available} avail` : `Min ${p.min_level} / Max ${p.max_level}`}
                         </div>
-                        {p.low && <Pill tone="red">Low stock</Pill>}
+                        {p.low && <div style={{ marginTop: '3px' }}><Pill tone="red">Low stock</Pill></div>}
                       </td>
-                      <td>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                           {(p.warehouses || []).map((w) => (
                             <span key={w.warehouse_id} className="b" style={{ background: 'var(--subtle)', fontSize: '10.5px' }}>
@@ -499,14 +504,14 @@ export default function Parts() {
                           ))}
                         </div>
                       </td>
-                      <td style={{ minWidth: 110 }}><StockBar p={p} /></td>
-                      <td className="n">{money(p.unit_cost)}</td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <td style={{ padding: '12px 10px', minWidth: 110, verticalAlign: 'middle' }}><StockBar p={p} /></td>
+                      <td className="n" style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{money(p.unit_cost)}</td>
+                      <td style={{ padding: '12px 16px 12px 10px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         {manage && (
                           <button
                             type="button"
                             className="bt"
-                            style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                            style={{ fontSize: '11.5px', padding: '5px 10px' }}
                             onClick={() => {
                               setErr('')
                               setReceiveWhId(p.warehouses?.[0]?.warehouse_id ? String(p.warehouses[0].warehouse_id) : (allWarehouses[0]?.id ? String(allWarehouses[0].id) : ''))
@@ -526,10 +531,10 @@ export default function Parts() {
         </>
       )}
 
-      {/* TAB 2: PER-WAREHOUSE STOCK BALANCES (SCR-030) */}
+      {/* TAB 2: PER-WAREHOUSE STOCK BALANCES */}
       {tab === 'stock' && (
         <>
-          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: 0 }}>
             <div className="row" style={{ gap: '10px', alignItems: 'center' }}>
               <select value={whFilter} onChange={(e) => setWhFilter(e.target.value)} style={{ width: 'auto', minWidth: '210px' }}>
                 <option value="">All Warehouses</option>
@@ -547,7 +552,7 @@ export default function Parts() {
               placeholder="Search part or warehouse..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              style={{ minWidth: '220px', maxWidth: '300px' }}
+              style={{ width: '260px', maxWidth: '100%' }}
             />
           </div>
 
@@ -560,40 +565,40 @@ export default function Parts() {
               <table>
                 <thead>
                   <tr>
-                    <th>Warehouse</th>
-                    <th>Bin</th>
-                    <th>Part</th>
-                    <th className="n">On-Hand</th>
-                    <th className="n">Reserved (WO)</th>
-                    <th className="n">Available</th>
-                    <th />
+                    <th style={{ padding: '11px 10px 11px 16px' }}>Warehouse</th>
+                    <th style={{ padding: '11px 10px' }}>Bin</th>
+                    <th style={{ padding: '11px 10px' }}>Part</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>On-Hand</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>Reserved (WO)</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>Available</th>
+                    <th style={{ padding: '11px 16px 11px 10px', textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredWhStocks.map((s) => (
                     <tr key={s.id}>
-                      <td>
+                      <td style={{ padding: '12px 10px 12px 16px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                         <strong>{s.warehouse_code}</strong>
                         <div className="small muted">{s.warehouse_name}</div>
                       </td>
-                      <td style={{ fontFamily: 'monospace' }}>{s.bin_code}</td>
-                      <td>
+                      <td style={{ padding: '12px 10px', fontFamily: 'monospace', verticalAlign: 'middle' }}>{s.bin_code}</td>
+                      <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                         <strong>{s.part_name}</strong>
                         <div className="small muted">{s.sku}</div>
                       </td>
-                      <td className="n">{s.on_hand} {s.unit}</td>
-                      <td className="n" style={{ color: s.reserved_qty > 0 ? '#b45309' : 'var(--mu)', fontWeight: s.reserved_qty > 0 ? 700 : 400 }}>
+                      <td className="n" style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{s.on_hand} {s.unit}</td>
+                      <td className="n" style={{ padding: '12px 10px', color: s.reserved_qty > 0 ? '#b45309' : 'var(--mu)', fontWeight: s.reserved_qty > 0 ? 700 : 400, verticalAlign: 'middle' }}>
                         {s.reserved_qty}
                       </td>
-                      <td className="n" style={{ fontWeight: 700, color: s.available_qty <= s.min_level ? '#b91c1c' : '#047857' }}>
+                      <td className="n" style={{ padding: '12px 10px', fontWeight: 700, color: s.available_qty <= s.min_level ? '#b91c1c' : '#047857', verticalAlign: 'middle' }}>
                         {s.available_qty} {s.unit}
                       </td>
-                      <td style={{ textAlign: 'right' }}>
+                      <td style={{ padding: '12px 16px 12px 10px', textAlign: 'right', verticalAlign: 'middle' }}>
                         {manage && allWarehouses.length >= 2 && s.available_qty > 0 && (
                           <button
                             type="button"
                             className="bt"
-                            style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                            style={{ fontSize: '11.5px', padding: '5px 10px' }}
                             onClick={() => {
                               const dest = allWarehouses.find((w) => w.id !== s.warehouse_id)
                               setErr('')
@@ -621,10 +626,10 @@ export default function Parts() {
         </>
       )}
 
-      {/* TAB 3: STOCK TRANSACTIONS LEDGER (SCR-031) */}
+      {/* TAB 3: STOCK TRANSACTIONS LEDGER */}
       {tab === 'transactions' && (
         <>
-          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: 0 }}>
             <div className="row" style={{ gap: '8px' }}>
               <select value={txTypeFilter} onChange={(e) => setTxTypeFilter(e.target.value)} style={{ width: 'auto', minWidth: '175px' }}>
                 <option value="all">All Movements</option>
@@ -657,13 +662,13 @@ export default function Parts() {
               <table>
                 <thead>
                   <tr>
-                    <th>Timestamp</th>
-                    <th>Type</th>
-                    <th>Part</th>
-                    <th>Warehouse</th>
-                    <th className="n">Qty</th>
-                    <th>Reference &amp; Notes</th>
-                    <th>By</th>
+                    <th style={{ padding: '11px 10px 11px 16px' }}>Timestamp</th>
+                    <th style={{ padding: '11px 10px' }}>Type</th>
+                    <th style={{ padding: '11px 10px' }}>Part</th>
+                    <th style={{ padding: '11px 10px' }}>Warehouse</th>
+                    <th className="n" style={{ padding: '11px 10px' }}>Qty</th>
+                    <th style={{ padding: '11px 10px' }}>Reference &amp; Notes</th>
+                    <th style={{ padding: '11px 16px 11px 10px' }}>By</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -671,21 +676,21 @@ export default function Parts() {
                     const m = TX_META[t.tx_type] || TX_META.stock_in
                     return (
                       <tr key={t.id}>
-                        <td style={{ whiteSpace: 'nowrap', fontSize: '12px' }}>{fmtDateTime(t.created_at)}</td>
-                        <td>
+                        <td style={{ padding: '12px 10px 12px 16px', whiteSpace: 'nowrap', fontSize: '12px', verticalAlign: 'middle' }}>{fmtDateTime(t.created_at)}</td>
+                        <td style={{ padding: '12px 10px', verticalAlign: 'middle' }}>
                           <span className="b" style={{ background: m.bg, color: m.color, border: `1px solid ${m.border}`, fontSize: '11px' }}>
                             {m.label}
                           </span>
                         </td>
-                        <td>
+                        <td style={{ padding: '12px 10px', whiteSpace: 'normal', verticalAlign: 'middle' }}>
                           <strong>{t.part_name}</strong>
                           <div className="small muted">{t.part_sku}</div>
                         </td>
-                        <td style={{ fontSize: '12.5px' }}>
+                        <td style={{ padding: '12px 10px', whiteSpace: 'normal', fontSize: '12.5px', verticalAlign: 'middle' }}>
                           {t.to_warehouse_name ? `${t.warehouse_name} → ${t.to_warehouse_name}` : t.warehouse_name}
                         </td>
-                        <td className="n" style={{ fontWeight: 700 }}>{t.qty}</td>
-                        <td style={{ fontSize: '12px' }}>
+                        <td className="n" style={{ padding: '12px 10px', fontWeight: 700, verticalAlign: 'middle' }}>{t.qty}</td>
+                        <td style={{ padding: '12px 10px', whiteSpace: 'normal', fontSize: '12px', verticalAlign: 'middle' }}>
                           {t.job_id ? (
                             <Link to={`/jobs/${t.job_id}`} style={{ fontFamily: 'monospace', fontWeight: 700, marginRight: '6px' }}>
                               {t.reference || `WO-${t.job_id}`}
@@ -695,7 +700,7 @@ export default function Parts() {
                           )}
                           <span className="muted">{t.notes}</span>
                         </td>
-                        <td style={{ fontSize: '12px' }}>{t.performed_by}</td>
+                        <td style={{ padding: '12px 16px 12px 10px', fontSize: '12px', verticalAlign: 'middle' }}>{t.performed_by}</td>
                       </tr>
                     )
                   })}
@@ -706,33 +711,33 @@ export default function Parts() {
         </>
       )}
 
-      {/* TAB 4: WAREHOUSES MASTER (SCR-032) */}
+      {/* TAB 4: WAREHOUSES MASTER */}
       {tab === 'warehouses' && (
         <div className="card table-wrap" style={{ padding: 0 }}>
           <table>
             <thead>
               <tr>
-                <th>Code</th>
-                <th>Warehouse Name</th>
-                <th>Plant Area</th>
-                <th>Store Keeper</th>
-                <th className="n">Active SKUs</th>
-                <th className="n">Total Units</th>
-                <th className="n">Reserved</th>
-                <th className="n">Stock Value</th>
+                <th style={{ padding: '11px 10px 11px 16px' }}>Code</th>
+                <th style={{ padding: '11px 10px' }}>Warehouse Name</th>
+                <th style={{ padding: '11px 10px' }}>Plant Area</th>
+                <th style={{ padding: '11px 10px' }}>Store Keeper</th>
+                <th className="n" style={{ padding: '11px 10px' }}>Active SKUs</th>
+                <th className="n" style={{ padding: '11px 10px' }}>Total Units</th>
+                <th className="n" style={{ padding: '11px 10px' }}>Reserved</th>
+                <th className="n" style={{ padding: '11px 16px 11px 10px' }}>Stock Value</th>
               </tr>
             </thead>
             <tbody>
               {allWarehouses.map((w) => (
                 <tr key={w.id}>
-                  <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{w.code}</td>
-                  <td><strong>{w.name}</strong></td>
-                  <td>{w.location_area}</td>
-                  <td>{w.manager_name || '—'}</td>
-                  <td className="n">{w.sku_count}</td>
-                  <td className="n">{w.total_units}</td>
-                  <td className="n">{w.total_reserved}</td>
-                  <td className="n" style={{ fontWeight: 700 }}>{money(w.inventory_value)}</td>
+                  <td style={{ padding: '12px 10px 12px 16px', fontFamily: 'monospace', fontWeight: 700, verticalAlign: 'middle' }}>{w.code}</td>
+                  <td style={{ padding: '12px 10px', verticalAlign: 'middle' }}><strong>{w.name}</strong></td>
+                  <td style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{w.location_area}</td>
+                  <td style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{w.manager_name || '—'}</td>
+                  <td className="n" style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{w.sku_count}</td>
+                  <td className="n" style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{w.total_units}</td>
+                  <td className="n" style={{ padding: '12px 10px', verticalAlign: 'middle' }}>{w.total_reserved}</td>
+                  <td className="n" style={{ padding: '12px 16px 12px 10px', fontWeight: 700, verticalAlign: 'middle' }}>{money(w.inventory_value)}</td>
                 </tr>
               ))}
             </tbody>
@@ -770,9 +775,9 @@ export default function Parts() {
         </Modal>
       )}
 
-      {/* ADD SPARE PART MODAL (SCR-029) */}
+      {/* ADD SPARE PART MODAL */}
       {addingPart && (
-        <Modal title="Add Spare Part (SCR-029)" onClose={() => setAddingPart(false)}>
+        <Modal title="Add Spare Part" onClose={() => setAddingPart(false)}>
           <form onSubmit={createPart} className="stack">
             <ErrorNote error={err} />
             <div className="grid2">
@@ -812,9 +817,9 @@ export default function Parts() {
         </Modal>
       )}
 
-      {/* ADD WAREHOUSE MODAL (SCR-032) */}
+      {/* ADD WAREHOUSE MODAL */}
       {addingWh && (
-        <Modal title="Register Warehouse Storeroom (SCR-032)" onClose={() => setAddingWh(false)}>
+        <Modal title="Register Warehouse Storeroom" onClose={() => setAddingWh(false)}>
           <form onSubmit={createWarehouse} className="stack">
             <ErrorNote error={err} />
             <div className="grid2">
@@ -843,9 +848,9 @@ export default function Parts() {
         </Modal>
       )}
 
-      {/* INTER-WAREHOUSE STOCK TRANSFER MODAL (SCR-031) */}
+      {/* INTER-WAREHOUSE STOCK TRANSFER MODAL */}
       {transferModal && (
-        <Modal title="Transfer Spare Parts Between Warehouses (SCR-031)" onClose={() => setTransferModal(false)}>
+        <Modal title="Transfer Spare Parts Between Warehouses" onClose={() => setTransferModal(false)}>
           <form onSubmit={handleTransfer} className="stack">
             <ErrorNote error={err} />
             <div className="field">
