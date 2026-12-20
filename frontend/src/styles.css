@@ -2476,20 +2476,24 @@ tr.click:focus-visible,
   table-layout: fixed;
 }
 
-.page-breakdowns .bd-table col:nth-child(1) { width: 132px !important; }
-.page-breakdowns .bd-table col:nth-child(2) { width: 19% !important; }
+.page-breakdowns .bd-table col:nth-child(1) { width: 122px !important; }
+.page-breakdowns .bd-table col:nth-child(2) { width: 19.5% !important; }
 .page-breakdowns .bd-table col:nth-child(3) { width: auto !important; }
-.page-breakdowns .bd-table col:nth-child(4) { width: 156px !important; }
-.page-breakdowns .bd-table col:nth-child(5) { width: 104px !important; }
-.page-breakdowns .bd-table col:nth-child(6) { width: 156px !important; }
-.page-breakdowns .bd-table col:nth-child(7) { width: 138px !important; }
+.page-breakdowns .bd-table col:nth-child(4) { width: 148px !important; }
+.page-breakdowns .bd-table col:nth-child(5) { width: 98px !important; }
+.page-breakdowns .bd-table col:nth-child(6) { width: 152px !important; }
+.page-breakdowns .bd-table col:nth-child(7) { width: 132px !important; }
 
 .page-breakdowns .bd-table th,
 .page-breakdowns .bd-table td {
-  padding: 13px 12px;
+  padding: 14px 10px;
   vertical-align: middle;
   text-align: left;
   box-sizing: border-box;
+}
+
+.page-breakdowns .bd-table th {
+  white-space: nowrap;
 }
 
 .page-breakdowns .bd-table th:first-child,
@@ -2615,7 +2619,11 @@ tr.click:focus-visible,
 
 .page-breakdowns .bd-metric-label {
   display: inline-block;
-  width: 44px;
+  width: 42px;
+  font-variant-numeric: tabular-nums;
+}
+
+.page-breakdowns .bd-metric-row strong {
   font-variant-numeric: tabular-nums;
 }
 
@@ -2638,7 +2646,7 @@ tr.click:focus-visible,
 }
 
 .page-breakdowns .bd-row-action-btn {
-  min-width: 100px;
+  min-width: 102px;
   font-size: 11.5px;
   padding: 6px 10px;
   display: inline-flex;
@@ -2648,27 +2656,31 @@ tr.click:focus-visible,
 }
 
 @media (max-width: 1440px) {
-  .page-breakdowns .bd-table col:nth-child(1) { width: 122px !important; }
-  .page-breakdowns .bd-table col:nth-child(2) { width: 18% !important; }
+  .page-breakdowns .bd-table col:nth-child(1) { width: 118px !important; }
+  .page-breakdowns .bd-table col:nth-child(2) { width: 18.5% !important; }
   .page-breakdowns .bd-table col:nth-child(3) { width: auto !important; }
-  .page-breakdowns .bd-table col:nth-child(4) { width: 146px !important; }
-  .page-breakdowns .bd-table col:nth-child(5) { width: 96px !important; }
-  .page-breakdowns .bd-table col:nth-child(6) { width: 132px !important; }
+  .page-breakdowns .bd-table col:nth-child(4) { width: 144px !important; }
+  .page-breakdowns .bd-table col:nth-child(5) { width: 90px !important; }
+  .page-breakdowns .bd-table col:nth-child(6) { width: 146px !important; }
   .page-breakdowns .bd-table col:nth-child(7) { width: 124px !important; }
 
   .page-breakdowns .bd-table th,
   .page-breakdowns .bd-table td {
-    padding: 11px 10px;
+    padding: 12px 8px;
   }
 
   .page-breakdowns .bd-table th:first-child,
   .page-breakdowns .bd-table td:first-child {
-    padding-left: 12px;
+    padding-left: 16px;
   }
 
   .page-breakdowns .bd-table th:last-child,
   .page-breakdowns .bd-table td:last-child {
-    padding-right: 12px;
+    padding-right: 16px;
+  }
+
+  .page-breakdowns .bd-metric-label {
+    width: 40px;
   }
 
   .page-breakdowns .bd-status-cell .b,
@@ -2676,7 +2688,7 @@ tr.click:focus-visible,
   .page-breakdowns .bd-status-pill,
   .page-breakdowns .bd-downtime-pill {
     font-size: 10px;
-    padding: 3px 6px;
+    padding: 3px 7px;
   }
 }
 
