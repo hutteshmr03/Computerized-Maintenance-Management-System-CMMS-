@@ -2230,7 +2230,7 @@ tr.click:focus-visible,
 .page-breakdowns {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   max-width: 100%;
   width: 100%;
 }
@@ -2281,7 +2281,7 @@ tr.click:focus-visible,
   align-items: center;
   gap: 10px;
   border-bottom: 1px solid var(--bd);
-  padding-bottom: 12px;
+  padding-bottom: 10px;
   margin: 0;
   width: 100%;
 }
@@ -2360,7 +2360,7 @@ tr.click:focus-visible,
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  padding: 16px;
+  padding: 14px 16px;
   border-top-width: 3px;
   border-radius: var(--radius);
   box-sizing: border-box;
@@ -2369,15 +2369,21 @@ tr.click:focus-visible,
 }
 
 .page-breakdowns .bd-kpi-grid .kp span {
-  min-height: 2.6em;
+  min-height: 1.3em;
   display: flex;
   align-items: flex-start;
   margin: 0 0 6px 0;
   line-height: 1.3;
 }
 
+@media (max-width: 1180px) {
+  .page-breakdowns .bd-kpi-grid .kp span {
+    min-height: 2.6em;
+  }
+}
+
 .page-breakdowns .bd-kpi-grid .kp b {
-  margin: 0 0 6px 0;
+  margin: 0 0 5px 0;
   line-height: 1.15;
 }
 
