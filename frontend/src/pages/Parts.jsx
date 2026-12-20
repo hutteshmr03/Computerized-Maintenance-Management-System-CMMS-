@@ -391,7 +391,7 @@ export default function Parts() {
           🏭 Warehouse Stock Balances
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'transactions'} onClick={() => setTab('transactions')}>
-          📒 Stock Movement History
+          📒 Stock Transfer History
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'warehouses'} onClick={() => setTab('warehouses')}>
           🏢 Warehouses Master
