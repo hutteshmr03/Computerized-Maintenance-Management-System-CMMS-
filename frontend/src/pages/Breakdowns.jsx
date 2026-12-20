@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
+import Requests, { CreateRequestModal } from './Requests.jsx'
 import {
   CriticalityBadge,
   Empty,
@@ -35,13 +36,27 @@ function toDatetimeLocal(isoStr) {
   return clean.slice(0, 16)
 }
 
-export default function Breakdowns() {
+export default function Breakdowns({ initialTab = 'breakdowns' }) {
   const { user } = useAuth()
   const toast = useToast()
+  const [params, setParams] = useSearchParams()
   const canEditRca = !['auditor', 'store_manager', 'purchase_manager'].includes(user?.role)
+
+  const preselectedAssetId = params.get('asset_id') || ''
+  const actionParam = params.get('action') || ''
+  const tabParam = params.get('tab') || ''
+
+  const [activeTab, setActiveTab] = useState(() =>
+    initialTab === 'requests' || tabParam === 'requests' || actionParam === 'new' || preselectedAssetId
+      ? 'requests'
+      : 'breakdowns'
+  )
 
   const [data, setData] = useState({ summary: {}, items: [] })
   const [failureCodes, setFailureCodes] = useState([])
+  const [assets, setAssets] = useState([])
+  const [reqCounts, setReqCounts] = useState({ pending: 0, total: 0 })
+  const [requestsRefreshKey, setRequestsRefreshKey] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -49,18 +64,47 @@ export default function Breakdowns() {
   const [typeFilter, setTypeFilter] = useState('all')
   const [searchTerm, setSearchTerm] = useState('')
 
+  const [showCreateModal, setShowCreateModal] = useState(false)
   const [selectedBreakdown, setSelectedBreakdown] = useState(null)
+
+  useEffect(() => {
+    if (tabParam === 'requests' || actionParam === 'new' || preselectedAssetId) {
+      setActiveTab('requests')
+    } else if (tabParam === 'breakdowns') {
+      setActiveTab('breakdowns')
+    } else {
+      setActiveTab(initialTab === 'requests' ? 'requests' : 'breakdowns')
+    }
+  }, [initialTab, tabParam, actionParam, preselectedAssetId])
+
+  useEffect(() => {
+    if (actionParam === 'new' || preselectedAssetId) {
+      setShowCreateModal(true)
+    }
+  }, [actionParam, preselectedAssetId])
 
   const loadData = async () => {
     setLoading(true)
     setError('')
     try {
-      const [bdRes, fcRes] = await Promise.all([
+      const [bdRes, fcRes, reqRes, assetRes] = await Promise.all([
         api.get(`/api/breakdowns?status=${statusFilter}&downtime_type=${typeFilter}`),
         api.get('/api/failure-codes').catch(() => []),
+        api.get('/api/requests').catch(() => []),
+        api.get('/api/assets').catch(() => []),
       ])
       setData(bdRes || { summary: {}, items: [] })
       setFailureCodes(fcRes || [])
+      const reqList = reqRes || []
+      setReqCounts({
+        pending: reqList.filter((r) => r.status === 'submitted').length,
+        total: reqList.length,
+      })
+      setAssets(
+        (assetRes || []).filter(
+          (a) => !a.tier || a.tier === 'asset' || a.tier === 'component' || a.tier === 'system'
+        )
+      )
     } catch (err) {
       setError(err.message || 'Failed to load breakdown register')
     } finally {
@@ -71,6 +115,29 @@ export default function Breakdowns() {
   useEffect(() => {
     loadData()
   }, [statusFilter, typeFilter])
+
+  const handleTabChange = (nextTab) => {
+    setActiveTab(nextTab)
+    const nextParams = new URLSearchParams(params)
+    nextParams.delete('action')
+    nextParams.delete('asset_id')
+    if (nextTab === 'requests') {
+      nextParams.set('tab', 'requests')
+    } else {
+      nextParams.delete('tab')
+    }
+    setParams(nextParams, { replace: true })
+  }
+
+  const closeCreateModal = () => {
+    setShowCreateModal(false)
+    if (params.has('action') || params.has('asset_id')) {
+      const nextParams = new URLSearchParams(params)
+      nextParams.delete('action')
+      nextParams.delete('asset_id')
+      setParams(nextParams, { replace: true })
+    }
+  }
 
   const items = (data.items || []).filter((b) => {
     const q = searchTerm.trim().toLowerCase()
@@ -89,7 +156,7 @@ export default function Breakdowns() {
 
   return (
     <div className="stack" style={{ maxWidth: '100%' }}>
-      {/* Header */}
+      {/* Shared Header */}
       <div
         style={{
           display: 'flex',
@@ -99,21 +166,134 @@ export default function Breakdowns() {
           gap: '12px 16px',
         }}
       >
-        <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+        <div style={{ flex: '1 1 280px', minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
-            Breakdown Register &amp; Root Cause Analysis
+            Breakdowns &amp; Requests
           </h1>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
-          <Link to="/requests?action=new" className="bt p" style={{ fontWeight: 600 }}>
-            ⚡ Report Breakdown
+          <Link to="/scan" className="bt">
+            📷 Scan QR Tag
           </Link>
+          <button
+            type="button"
+            className="bt p"
+            onClick={() => setShowCreateModal(true)}
+            style={{ fontWeight: 600 }}
+          >
+            + Report Breakdown / Issue
+          </button>
           <Link to="/reports" className="bt">
             📈 EN 13306 Analytics
           </Link>
         </div>
       </div>
 
+      {/* Unified Tabs: Breakdown & RCA (Default) + Operator Requests */}
+      <div
+        className="tb"
+        role="tablist"
+        aria-label="Breakdowns and Operator Requests sections"
+        style={{
+          gap: '8px',
+          borderBottom: '1px solid var(--bd)',
+          paddingBottom: '10px',
+          marginTop: '-2px',
+          marginBottom: 0,
+        }}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'breakdowns'}
+          onClick={() => handleTabChange('breakdowns')}
+          style={{
+            padding: '7px 16px',
+            borderRadius: '7px',
+            fontWeight: 600,
+            fontSize: '13px',
+            background: activeTab === 'breakdowns' ? 'var(--navy)' : 'var(--card)',
+            color: activeTab === 'breakdowns' ? '#ffffff' : 'var(--mu)',
+            border: `1px solid ${activeTab === 'breakdowns' ? 'var(--navy)' : 'var(--bd)'}`,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          <span>Breakdown &amp; RCA</span>
+          <span
+            style={{
+              fontSize: '11.5px',
+              padding: '1px 7px',
+              borderRadius: '999px',
+              background: activeTab === 'breakdowns' ? 'rgba(255,255,255,0.18)' : 'var(--surface-soft)',
+              color: activeTab === 'breakdowns' ? '#ffffff' : 'var(--tx)',
+            }}
+          >
+            {sum.total_breakdowns ?? (data.items || []).length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'requests'}
+          onClick={() => handleTabChange('requests')}
+          style={{
+            padding: '7px 16px',
+            borderRadius: '7px',
+            fontWeight: 600,
+            fontSize: '13px',
+            background: activeTab === 'requests' ? 'var(--navy)' : 'var(--card)',
+            color: activeTab === 'requests' ? '#ffffff' : 'var(--mu)',
+            border: `1px solid ${activeTab === 'requests' ? 'var(--navy)' : 'var(--bd)'}`,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          <span>Operator Requests</span>
+          <span
+            style={{
+              fontSize: '11.5px',
+              padding: '1px 7px',
+              borderRadius: '999px',
+              background:
+                reqCounts.pending > 0
+                  ? activeTab === 'requests'
+                    ? '#f59e0b'
+                    : 'var(--tint-amber-bg)'
+                  : activeTab === 'requests'
+                    ? 'rgba(255,255,255,0.18)'
+                    : 'var(--surface-soft)',
+              color:
+                reqCounts.pending > 0
+                  ? activeTab === 'requests'
+                    ? '#111827'
+                    : 'var(--tint-amber-text)'
+                  : activeTab === 'requests'
+                    ? '#ffffff'
+                    : 'var(--tx)',
+            }}
+          >
+            {reqCounts.pending > 0 ? `${reqCounts.pending} Pending` : reqCounts.total}
+          </span>
+        </button>
+      </div>
+
+      {activeTab === 'requests' ? (
+        <Requests
+          embedded
+          refreshTrigger={requestsRefreshKey}
+          onCountsChange={setReqCounts}
+          onRequestUpdated={() => {
+            loadData()
+          }}
+        />
+      ) : (
+        <>
       {/* KPI Strip */}
       <div className="kpi-grid">
         <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
@@ -316,6 +496,24 @@ export default function Breakdowns() {
             setSelectedBreakdown(null)
             loadData()
             toast('Downtime timing & Root Cause Analysis saved.', 'ok')
+          }}
+        />
+      )}
+        </>
+      )}
+
+      {/* SCR-014: CREATE MAINTENANCE REQUEST MODAL */}
+      {showCreateModal && (
+        <CreateRequestModal
+          assets={assets}
+          initialAssetId={preselectedAssetId}
+          onClose={closeCreateModal}
+          onCreated={() => {
+            closeCreateModal()
+            setRequestsRefreshKey((k) => k + 1)
+            loadData()
+            handleTabChange('requests')
+            toast('Maintenance request submitted! Maintenance Managers have been notified.', 'ok')
           }}
         />
       )}

@@ -143,14 +143,14 @@ export default function Home() {
 
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <Link
-            to="/requests?action=new"
+            to="/breakdowns?tab=requests&action=new"
             className="bt p"
             style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
           >
             ⚡ Report Breakdown
           </Link>
           <Link
-            to="/requests"
+            to="/breakdowns?tab=requests"
             className="bt"
             style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
           >

@@ -52,7 +52,12 @@ function SeverityPill({ severity }) {
   )
 }
 
-export default function Requests() {
+export default function Requests({
+  embedded = false,
+  refreshTrigger = 0,
+  onCountsChange,
+  onRequestUpdated,
+}) {
   const { user, can } = useAuth()
   const toast = useToast()
   const navigate = useNavigate()
@@ -86,9 +91,14 @@ export default function Requests() {
         api.get('/api/assets').catch(() => []),
         api.get('/api/users').catch(() => []),
       ])
-      setRequests(reqRes || [])
+      const reqList = reqRes || []
+      setRequests(reqList)
       setAssets((assetRes || []).filter((a) => !a.tier || a.tier === 'asset' || a.tier === 'component' || a.tier === 'system'))
       setUsers(userRes || [])
+      onCountsChange?.({
+        pending: reqList.filter((r) => r.status === 'submitted').length,
+        total: reqList.length,
+      })
     } catch (err) {
       setError(err.message || 'Failed to load maintenance requests')
     } finally {
@@ -98,13 +108,13 @@ export default function Requests() {
 
   useEffect(() => {
     loadData()
-  }, [])
+  }, [refreshTrigger])
 
   useEffect(() => {
-    if (actionParam === 'new' || preselectedAssetId) {
+    if (!embedded && (actionParam === 'new' || preselectedAssetId)) {
       setShowCreateModal(true)
     }
-  }, [actionParam, preselectedAssetId])
+  }, [embedded, actionParam, preselectedAssetId])
 
   const pendingCount = requests.filter((r) => r.status === 'submitted').length
   const stoppedCount = requests.filter((r) => r.status === 'submitted' && r.machine_stopped).length
@@ -133,34 +143,36 @@ export default function Requests() {
   return (
     <div className="stack" style={{ maxWidth: '100%' }}>
       {/* Header */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px 16px',
-        }}
-      >
-        <div style={{ flex: '1 1 300px', minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
-            Operator Maintenance Requests
-          </h1>
+      {!embedded && (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '12px 16px',
+          }}
+        >
+          <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+            <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
+              Operator Maintenance Requests
+            </h1>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+            <Link to="/scan" className="bt">
+              📷 Scan QR Tag
+            </Link>
+            <button
+              type="button"
+              className="bt p"
+              onClick={() => setShowCreateModal(true)}
+              style={{ fontWeight: 600 }}
+            >
+              + Report Breakdown / Issue
+            </button>
+          </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
-          <Link to="/scan" className="bt">
-            📷 Scan QR Tag
-          </Link>
-          <button
-            type="button"
-            className="bt p"
-            onClick={() => setShowCreateModal(true)}
-            style={{ fontWeight: 600 }}
-          >
-            + Report Breakdown / Issue
-          </button>
-        </div>
-      </div>
+      )}
 
       {/* KPI Strip */}
       <div className="kpi-grid">
@@ -380,6 +392,7 @@ export default function Requests() {
           onConverted={(job) => {
             setSelectedRequest(null)
             loadData()
+            onRequestUpdated?.()
             toast(`Approved & converted to Work Order ${job.wo_number}`, 'ok')
             if (job?.id) {
               navigate(`/jobs/${job.id}`)
@@ -388,6 +401,7 @@ export default function Requests() {
           onRejected={() => {
             setSelectedRequest(null)
             loadData()
+            onRequestUpdated?.()
             toast('Maintenance request closed / rejected.', 'ok')
           }}
         />
@@ -399,7 +413,7 @@ export default function Requests() {
 /* ----------------------------------------------------
    SCR-014: CREATE MAINTENANCE REQUEST MODAL (2-Click Report)
 ---------------------------------------------------- */
-function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
+export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated }) {
   const [assetId, setAssetId] = useState(initialAssetId || (assets[0]?.id ? String(assets[0].id) : ''))
   const [category, setCategory] = useState('breakdown')
   const [customCategory, setCustomCategory] = useState('')

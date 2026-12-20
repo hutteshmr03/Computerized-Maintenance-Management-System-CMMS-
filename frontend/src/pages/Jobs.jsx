@@ -48,7 +48,7 @@ export default function Jobs() {
           <Link className="btn" to="/breakdowns">
             Breakdown &amp; RCA
           </Link>
-          <Link className="btn" to="/requests">
+          <Link className="btn" to="/breakdowns?tab=requests">
             Operator Requests{pendingReqCount > 0 ? ` (${pendingReqCount})` : ''}
           </Link>
           {can('job.create') && <Link className="btn primary" to="/jobs/new">New job</Link>}

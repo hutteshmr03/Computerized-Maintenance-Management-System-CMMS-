@@ -16,7 +16,6 @@ import Plans from './pages/Plans.jsx'
 import Jobs from './pages/Jobs.jsx'
 import JobNew from './pages/JobNew.jsx'
 import JobDetail from './pages/JobDetail.jsx'
-import Requests from './pages/Requests.jsx'
 import Breakdowns from './pages/Breakdowns.jsx'
 import Parts from './pages/Parts.jsx'
 import Procurement from './pages/Procurement.jsx'
@@ -216,10 +215,9 @@ const SIDEBAR_GROUPS = [
   {
     title: 'Maintenance Ops',
     items: [
-      { to: '/requests', label: 'Operator Requests', icon: 'requests', menuKeys: ['jobs', 'assets'] },
       { to: '/jobs', label: 'Work Orders', icon: 'jobs', menuKey: 'jobs' },
       { to: '/kanban', label: 'Kanban Board', icon: 'kanban', menuKey: 'jobs' },
-      { to: '/breakdowns', label: 'Breakdown & RCA', icon: 'breakdowns', menuKeys: ['jobs', 'reports'] },
+      { to: '/breakdowns', label: 'Breakdowns & Requests', icon: 'breakdowns', menuKeys: ['jobs', 'assets', 'reports'] },
       { to: '/plans', label: 'PM Plans & Calendar', icon: 'plans', menuKey: 'jobs' },
       { to: '/workforce', label: 'Workforce & Shifts', icon: 'workforce', menuKeys: ['jobs', 'users'] },
       { to: '/scan', label: 'Scan QR', icon: 'scan', menuKeys: ['assets', 'jobs'] },
@@ -706,7 +704,7 @@ export default function App() {
         <Route path="jobs" element={<Jobs />} />
         <Route path="jobs/new" element={<JobNew />} />
         <Route path="jobs/:id" element={<JobDetail />} />
-        <Route path="requests" element={<Requests />} />
+        <Route path="requests" element={<Breakdowns initialTab="requests" />} />
         <Route path="breakdowns" element={<Breakdowns />} />
         <Route path="parts" element={<Parts />} />
         <Route path="procurement" element={<Procurement />} />

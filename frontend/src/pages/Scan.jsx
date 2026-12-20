@@ -591,7 +591,7 @@ export default function Scan() {
           {/* Action buttons (min 48px height for glove-friendly use) */}
           <div className="row" style={{ gap: '10px', marginTop: '4px', flexWrap: 'wrap' }}>
             <Link
-              to={`/requests?asset_id=${assetContext.id}&action=new`}
+              to={`/breakdowns?tab=requests&asset_id=${assetContext.id}&action=new`}
               className="btn primary"
               style={{
                 flex: 1,
