@@ -70,9 +70,6 @@ export default function Workforce() {
           <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700 }}>
             Technician Shift &amp; Skill Allocation
           </h1>
-          <p className="muted" style={{ margin: '4px 0 0 0', fontSize: '12.5px' }}>
-            Technician skills &amp; certifications, factory shift schedules &amp; Work Order dispatch balancing (SCR-034 to SCR-036).
-          </p>
         </div>
 
         <div className="row" style={{ gap: '8px' }}>
@@ -111,13 +108,13 @@ export default function Workforce() {
       {/* Mode Tabs */}
       <div className="chips" role="tablist" aria-label="Workforce views" style={{ marginBottom: '2px' }}>
         <button type="button" className="chip" aria-pressed={tab === 'technicians'} onClick={() => setTab('technicians')}>
-          👷 Technician Master &amp; Skills (SCR-034)
+          Technician Master &amp; Skills (SCR-034)
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'shifts'} onClick={() => setTab('shifts')}>
-          🕒 Shift Management (SCR-036)
+          Shift Management (SCR-036)
         </button>
         <button type="button" className="chip" aria-pressed={tab === 'dispatch'} onClick={() => setTab('dispatch')}>
-          📋 Work Order Dispatch (SCR-035)
+          Work Order Dispatch (SCR-035)
         </button>
       </div>
 
