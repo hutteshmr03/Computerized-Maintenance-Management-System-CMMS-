@@ -201,7 +201,7 @@ export default function Procurement() {
                           </button>
                         )}
 
-                        {r.status === 'ordered' && can('procurement.manage') && (
+                        {r.status === 'ordered' && can('procurement.receive') && (
                           <button
                             type="button"
                             className="small ok"

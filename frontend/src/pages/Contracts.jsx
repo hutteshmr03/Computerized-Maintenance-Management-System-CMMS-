@@ -22,13 +22,21 @@ const STATUS_STYLE = {
 export default function Contracts() {
   const { user, can } = useAuth()
   const toast = useToast()
+  const canContractView = can('contract.view') || ['admin', 'super_admin'].includes(user?.role)
+  const canCostingView = can('report.view') || can('kpi.view') || ['admin', 'super_admin'].includes(user?.role)
   const canManageContract = can('contract.manage') || ['admin', 'super_admin', 'maintenance_manager'].includes(user?.role)
   const canManageVendor = ['admin', 'super_admin', 'maintenance_manager', 'purchase_manager', 'store_manager'].includes(user?.role)
   const canManageBudget = ['admin', 'super_admin', 'plant_head', 'maintenance_manager'].includes(user?.role)
 
-  const { data: contracts, loading, error, reload } = useLoad(() => api.get('/api/contracts'), [])
+  const { data: contracts, loading, error, reload } = useLoad(
+    () => (canContractView ? api.get('/api/contracts') : Promise.resolve([])),
+    []
+  )
   const { data: vendors, reload: reloadVendors } = useLoad(() => api.get('/api/vendors'), [])
-  const { data: costing, reload: reloadCosting } = useLoad(() => api.get('/api/costing/summary'), [])
+  const { data: costing, reload: reloadCosting } = useLoad(
+    () => (canCostingView ? api.get('/api/costing/summary') : Promise.resolve(null)),
+    []
+  )
   const { data: assets } = useLoad(() => api.get('/api/assets'), [])
 
   const [tab, setTab] = useState('amc') // amc | warranty | vendors | costing

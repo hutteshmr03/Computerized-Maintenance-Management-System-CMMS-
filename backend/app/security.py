@@ -235,15 +235,15 @@ def decode_token_user_id(token: str | None) -> int | None:
 PERMISSIONS = {
     "admin": {"*"},  # all permissions
     "super_admin": {"*"},  # backward compatibility alias
-    "plant_head": {"report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "downtime.view"},
-    "maintenance_manager": {"asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.decide", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "report.view", "audit.view", "user.view", "calibration.view"},
-    "maintenance_engineer": {"asset.view", "asset.details", "asset.transfer", "job.create", "job.send", "job.decide", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "calibration.view"},
-    "technician": {"job.create", "job.send", "job.work", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log"},
-    "store_manager": {"part.manage", "part.view", "procurement.manage"},
-    "production_manager": {"job.create", "job.send", "asset.view", "downtime.view", "plan.view"},
-    "purchase_manager": {"procurement.approve", "procurement.order"},
-    "quality_manager": {"calibration.view", "calibration.manage", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"},
-    "auditor": {"report.view", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view"},
+    "plant_head": {"report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view"},
+    "maintenance_manager": {"asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view"},
+    "maintenance_engineer": {"asset.view", "asset.details", "asset.transfer", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "calibration.view"},
+    "technician": {"job.create", "job.send", "job.work", "job.view", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log"},
+    "store_manager": {"part.manage", "part.view", "procurement.manage", "procurement.view", "procurement.receive"},
+    "production_manager": {"job.create", "job.send", "job.view", "asset.view", "downtime.view", "plan.view"},
+    "purchase_manager": {"procurement.view", "procurement.approve", "procurement.order", "contract.view"},
+    "quality_manager": {"calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"},
+    "auditor": {"report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view"},
 }
 
 MENUS = {
@@ -296,6 +296,7 @@ PRIVILEGE_GROUPS = {
         "procurement.manage",
         "procurement.approve",
         "procurement.order",
+        "procurement.receive",
     ],
     "Condition Monitoring & Readings": [
         "reading.view",
@@ -342,6 +343,7 @@ PRIVILEGE_ALIASES = {
     "pr.create": "procurement.manage",
     "pr.approve": "procurement.approve",
     "pr.order": "procurement.order",
+    "pr.receive": "procurement.receive",
     "calibration.log": "calibration.manage",
     "user.create": "user.manage",
     "user.edit": "user.manage",
@@ -358,12 +360,12 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "plant_head",
         "display_name": "Plant Head",
-        "privileges": ["report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "downtime.view"],
+        "privileges": ["report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view"],
     },
     {
         "name": "maintenance_manager",
         "display_name": "Maintenance Manager",
-        "privileges": ["asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "report.view", "audit.view", "user.view", "calibration.view"],
+        "privileges": ["asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view"],
     },
     {
         "name": "maintenance_engineer",
@@ -378,7 +380,7 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "store_manager",
         "display_name": "Store Manager",
-        "privileges": ["part.manage", "part.view", "procurement.manage", "procurement.view"],
+        "privileges": ["part.manage", "part.view", "procurement.manage", "procurement.view", "procurement.receive"],
     },
     {
         "name": "production_manager",
@@ -388,17 +390,17 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "purchase_manager",
         "display_name": "Purchase Manager",
-        "privileges": ["procurement.view", "procurement.approve", "procurement.order"],
+        "privileges": ["procurement.view", "procurement.approve", "procurement.order", "contract.view"],
     },
     {
         "name": "quality_manager",
         "display_name": "Quality Manager",
-        "privileges": ["calibration.view", "calibration.manage", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"],
+        "privileges": ["calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"],
     },
     {
         "name": "auditor",
         "display_name": "Auditor",
-        "privileges": ["report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view"],
+        "privileges": ["report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view"],
     },
 ]
 
@@ -665,6 +667,30 @@ def require(permission: str):
             if not has_alias:
                 raise HTTPException(403, f"Your role ({user.role}) is not allowed to perform action: {permission}.")
         return user
+    return checker
+
+
+def require_any(*permissions: str):
+    def checker(user: User = Depends(current_user), db: Session = Depends(get_db)) -> User:
+        if user.role == "super_admin":
+            return user
+        user_perms = None
+        from .models import CustomRole
+        cr = db.query(CustomRole).filter_by(name=user.role).first()
+        if cr is not None:
+            user_perms = set(cr.privileges or [])
+        if user_perms is None:
+            user_perms = PERMISSIONS.get(user.role, set())
+        if "*" in user_perms:
+            return user
+        for perm in permissions:
+            if perm in user_perms or any(
+                alias in user_perms
+                for alias, target in PRIVILEGE_ALIASES.items()
+                if target == perm
+            ):
+                return user
+        raise HTTPException(403, f"Your role ({user.role}) is not allowed to perform action: {' or '.join(permissions)}.")
     return checker
 
 

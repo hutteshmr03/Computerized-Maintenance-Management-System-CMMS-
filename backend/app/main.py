@@ -61,6 +61,7 @@ from .security import (
     password_needs_rehash,
     push_password_history,
     require,
+    require_any,
     require_tenant_org_id,
     resolve_create_org,
     resolve_create_site,
@@ -335,6 +336,8 @@ async def lifespan(_app):
             ))
             db.commit()
             logger.info("Bootstrapped initial production administrator email=%s org_id=%s", admin_email, org.id)
+
+        ensure_builtin_roles(db)
 
     ping_task = asyncio.create_task(keep_alive_task())
     scheduler_disabled = (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() == "1"
@@ -1867,13 +1870,24 @@ def list_users(
 ):
     stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/users")
+    user_perms = set(get_user_permissions(user, db))
+    can_view_full = user.role == "super_admin" or "*" in user_perms or "user.view" in user_perms
+    if can_view_full:
+        return [
+            {
+                "id": u.id,
+                "name": u.name,
+                "role": u.role,
+                "email": u.email,
+                "contractor_company": u.contractor_company,
+            }
+            for u in rows
+        ]
     return [
         {
             "id": u.id,
             "name": u.name,
             "role": u.role,
-            "email": u.email,
-            "contractor_company": u.contractor_company,
         }
         for u in rows
     ]
@@ -5107,7 +5121,7 @@ def list_purchase_requests(
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("procurement.view")),
 ):
     stmt = tenant_scope(select(m.PurchaseRequest), m.PurchaseRequest, user).order_by(m.PurchaseRequest.created_at.desc())
     reqs = paginate(stmt, db, response, limit, offset, endpoint="/api/procurement/requests")
@@ -5161,37 +5175,73 @@ def procurement_action(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
+    if action not in ("approve", "reject", "order", "receive"):
+        raise HTTPException(422, f"Unknown procurement action '{action}'.")
+
     pr = load_in_tenant(db, m.PurchaseRequest, pr_id, user)
 
-    user_perms = PERMISSIONS.get(user.role, set())
-    has_all = "*" in user_perms or user.role in ("admin", "super_admin")
+    user_perms = set(get_user_permissions(user, db))
+    has_all = "*" in user_perms or user.role == "super_admin"
 
     if action == "approve":
-        if not (has_all or "procurement.approve" in user_perms or "procurement.manage" in user_perms):
-            raise HTTPException(403, "Permission denied")
+        if not (has_all or "procurement.approve" in user_perms):
+            raise HTTPException(403, "Permission denied: procurement.approve required.")
+        if pr.status not in ("requested", "pending", "submitted"):
+            raise HTTPException(409, f"Cannot approve purchase request in status '{pr.status}'.")
+        if pr.requested_by == user.id and user.role not in ("admin", "super_admin"):
+            raise HTTPException(403, "Requester cannot approve their own purchase request.")
         pr.status = "approved"
         pr.approved_by = user.id
+        audit(db, user, "approve_pr", "purchase_request", pr.id, f"Approved {pr.pr_number}", organization_id=pr.organization_id)
         notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} approved", "/procurement", organization_id=pr.organization_id)
+    elif action == "reject":
+        if not (has_all or "procurement.approve" in user_perms):
+            raise HTTPException(403, "Permission denied: procurement.approve required.")
+        if pr.status not in ("requested", "pending", "submitted"):
+            raise HTTPException(409, f"Cannot reject purchase request in status '{pr.status}'.")
+        if pr.requested_by == user.id and user.role not in ("admin", "super_admin"):
+            raise HTTPException(403, "Requester cannot reject their own purchase request.")
+        pr.status = "rejected"
+        audit(db, user, "reject_pr", "purchase_request", pr.id, f"Rejected {pr.pr_number}", organization_id=pr.organization_id)
+        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected", "/procurement", organization_id=pr.organization_id)
     elif action == "order":
-        if not (has_all or "procurement.order" in user_perms or "procurement.manage" in user_perms):
-            raise HTTPException(403, "Permission denied")
+        if not (has_all or "procurement.order" in user_perms):
+            raise HTTPException(403, "Permission denied: procurement.order required.")
+        if pr.status != "approved":
+            raise HTTPException(409, f"Cannot order purchase request in status '{pr.status}'; must be 'approved'.")
         pr.status = "ordered"
         pr.ordered_at = utcnow()
+        audit(db, user, "order_pr", "purchase_request", pr.id, f"Ordered {pr.pr_number}", organization_id=pr.organization_id)
         notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} has been ordered", "/procurement", organization_id=pr.organization_id)
     elif action == "receive":
-        if not (has_all or "procurement.manage" in user_perms or "procurement.order" in user_perms):
-            raise HTTPException(403, "Permission denied")
-        pr.status = "received"
-        pr.received_at = utcnow()
+        if not (has_all or "procurement.receive" in user_perms):
+            raise HTTPException(403, "Permission denied: procurement.receive required.")
+        if pr.status != "ordered":
+            raise HTTPException(409, f"Cannot receive purchase request in status '{pr.status}'; must be 'ordered'.")
+        now = utcnow()
+        res = db.execute(
+            update(m.PurchaseRequest)
+            .where(m.PurchaseRequest.id == pr.id, m.PurchaseRequest.status == "ordered")
+            .values(status="received", received_at=now)
+        )
+        if res.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "Purchase request has already been received.")
+        db.expire(pr)
+        part_obj = db.get(m.SparePart, pr.part_id)
         wh_main = ensure_inventory_warehouses(db, organization_id=pr.organization_id, site_id=pr.site_id, create_if_missing=True)
-        stock_row = get_or_create_stock_row(db, wh_main.id, pr.part.id, pr.part.location_bin or "A-1", organization_id=pr.organization_id)
-        stock_row.on_hand += pr.qty
-        stock_row.updated_at = utcnow()
-        sync_part_total_stock(db, pr.part)
+        stock_row = get_or_create_stock_row(db, wh_main.id, part_obj.id, part_obj.location_bin or "A-1", organization_id=pr.organization_id)
+        db.execute(
+            update(m.InventoryStock)
+            .where(m.InventoryStock.id == stock_row.id)
+            .values(on_hand=m.InventoryStock.on_hand + pr.qty, updated_at=now)
+        )
+        db.refresh(stock_row)
+        sync_part_total_stock(db, part_obj)
         record_inventory_tx(
             db,
             "stock_in",
-            pr.part.id,
+            part_obj.id,
             wh_main.id,
             pr.qty,
             user.name,
@@ -5199,14 +5249,10 @@ def procurement_action(
             notes=f"Received via {pr.pr_number}",
             organization_id=pr.organization_id,
         )
-        audit(db, user, "receive_pr", "purchase_request", pr.id, f"Received {pr.qty} {pr.part.unit} of {pr.part.name}", organization_id=pr.organization_id)
-    elif action == "reject":
-        if not (has_all or "procurement.approve" in user_perms or "procurement.manage" in user_perms):
-            raise HTTPException(403, "Permission denied")
-        pr.status = "rejected"
-        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected", "/procurement", organization_id=pr.organization_id)
+        audit(db, user, "receive_pr", "purchase_request", pr.id, f"Received {pr.qty} {part_obj.unit} of {part_obj.name}", organization_id=pr.organization_id)
 
     db.commit()
+    db.refresh(pr)
     return {"id": pr.id, "status": pr.status}
 
 
@@ -5218,7 +5264,7 @@ def list_condition_readings(
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("reading.view")),
 ):
     stmt = tenant_scope(select(m.ConditionReading), m.ConditionReading, user).order_by(m.ConditionReading.recorded_at.desc())
     if asset_id:
@@ -6662,7 +6708,7 @@ def list_contracts(
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("contract.view")),
 ):
     ensure_vendors_seeded(db)
     db.commit()
@@ -6816,7 +6862,7 @@ def update_cost_centre(cc_id: int, body: dict, db: Session = Depends(get_db), us
 
 
 @app.get("/api/costing/summary")
-def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User = Depends(require_any("report.view", "kpi.view"))):
     """SCR-051 & SCR-052: Plant-wide and per-asset Maintenance Costing (Parts + Labour + Vendor + AMC) & Budgets."""
     jobs = db.scalars(
         tenant_scope(select(m.Job).options(joinedload(m.Job.asset), selectinload(m.Job.parts)), m.Job, user)
@@ -7190,6 +7236,18 @@ def admin_delete_user(
 
 # ---------------------------------------------------------------- CUSTOM ROLES MANAGEMENT (Admin)
 def ensure_builtin_roles(db: Session):
+    sync_privs = (
+        "plan.view",
+        "plan.manage",
+        "reading.view",
+        "reading.log",
+        "contract.view",
+        "procurement.view",
+        "procurement.receive",
+        "calibration.view",
+        "part.view",
+        "job.view",
+    )
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))
         if not existing:
@@ -7201,11 +7259,11 @@ def ensure_builtin_roles(db: Session):
                 created_at=utcnow(),
             )
             db.add(cr)
-        elif r["name"] in ("maintenance_manager", "maintenance_engineer", "technician"):
+        else:
             cur = list(existing.privileges or [])
             if "*" not in cur:
                 changed = False
-                for p in ("plan.view", "plan.manage", "reading.view", "reading.log"):
+                for p in sync_privs:
                     if p in r["privileges"] and p not in cur:
                         cur.append(p)
                         changed = True
@@ -7370,15 +7428,21 @@ def get_security_settings(db: Session = Depends(get_db), user: m.User = Depends(
         db.add(s)
         db.commit()
         db.refresh(s)
+    if user.role in ("admin", "super_admin"):
+        return {
+            "id": s.id,
+            "password_expiry_days": s.password_expiry_days,
+            "session_timeout_minutes": s.session_timeout_minutes,
+            "max_login_attempts": s.max_login_attempts,
+            "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
+            "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
+            "updated_by": s.updated_by,
+            "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+        }
     return {
-        "id": s.id,
-        "password_expiry_days": s.password_expiry_days,
         "session_timeout_minutes": s.session_timeout_minutes,
-        "max_login_attempts": s.max_login_attempts,
-        "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
-        "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
-        "updated_by": s.updated_by,
-        "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+        "password_expiry_days": s.password_expiry_days,
+        "password_min_length": 10,
     }
 
 
@@ -7444,15 +7508,21 @@ def update_security_settings(
     db.commit()
     invalidate_security_settings_cache()
     db.refresh(s)
+    if user.role in ("admin", "super_admin"):
+        return {
+            "id": s.id,
+            "password_expiry_days": s.password_expiry_days,
+            "session_timeout_minutes": s.session_timeout_minutes,
+            "max_login_attempts": s.max_login_attempts,
+            "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
+            "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
+            "updated_by": s.updated_by,
+            "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+        }
     return {
-        "id": s.id,
-        "password_expiry_days": s.password_expiry_days,
         "session_timeout_minutes": s.session_timeout_minutes,
-        "max_login_attempts": s.max_login_attempts,
-        "lockout_minutes": 30 if getattr(s, "lockout_minutes", None) is None else s.lockout_minutes,
-        "require_part11_esig": True if getattr(s, "require_part11_esig", None) is None else bool(s.require_part11_esig),
-        "updated_by": s.updated_by,
-        "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+        "password_expiry_days": s.password_expiry_days,
+        "password_min_length": 10,
     }
 
 
@@ -8105,7 +8175,7 @@ def list_calibrations(
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("calibration.view")),
 ):
     stmt = tenant_scope(select(m.Calibration), m.Calibration, user).order_by(m.Calibration.next_due_date.asc())
     if asset_id:
@@ -8210,7 +8280,7 @@ def update_calibration(
 def get_calibration(
     id: int,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("calibration.view")),
 ):
     cal = load_in_tenant(db, m.Calibration, id, user)
     return calibration_dict(cal)
