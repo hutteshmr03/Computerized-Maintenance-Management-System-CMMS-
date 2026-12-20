@@ -184,16 +184,6 @@ const UNIT_OPTIONS = [
   'Utilities',
 ]
 
-const DEPARTMENT_OPTIONS = [
-  'Machining',
-  'Assembly',
-  'Fabrication',
-  'Utilities',
-  'Packing',
-  'Quality',
-  'Maintenance',
-]
-
 function TrashIcon({ size = 15, color = 'currentColor' }) {
   return (
     <svg
@@ -1302,7 +1292,6 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
     (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
   )
   const [units, setUnits] = useState([])
-  const [departments, setDepartments] = useState([])
   const [password, setPassword] = useState('')
   const [status, setStatus] = useState('active')
 
@@ -1343,7 +1332,6 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
         role,
         locations,
         units,
-        departments,
         password,
         status,
       })
@@ -1476,15 +1464,6 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
             placeholder="Select applicable plant units..."
           />
 
-          {/* Row 6 (full width): Departments (Select Multiple) */}
-          <MultiSelect
-            label="Departments (Select Multiple)"
-            options={DEPARTMENT_OPTIONS}
-            selected={departments}
-            onChange={setDepartments}
-            placeholder="Select applicable departments..."
-          />
-
           {/* Row 6 (two columns side by side): Password * | Status */}
           <div className="row" style={{ gap: '12px', display: 'flex' }}>
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -1572,7 +1551,6 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
     (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
   )
   const [units, setUnits] = useState(Array.isArray(user.units) ? user.units : [])
-  const [departments, setDepartments] = useState(Array.isArray(user.departments) ? user.departments : [])
   const [phone, setPhone] = useState(user.phone || '')
   const [contractorCompany, setContractorCompany] = useState(user.contractor_company || '')
   const [status, setStatus] = useState(user.status || 'active')
@@ -1617,7 +1595,6 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
         role,
         locations,
         units,
-        departments,
         phone: phone.trim(),
         contractor_company: contractorCompany.trim(),
         status,
@@ -1786,15 +1763,6 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
             selected={units}
             onChange={setUnits}
             placeholder="Select applicable plant units..."
-          />
-
-          {/* Row 6: Departments (Select Multiple) */}
-          <MultiSelect
-            label="Assigned Departments (Select Multiple)"
-            options={DEPARTMENT_OPTIONS}
-            selected={departments}
-            onChange={setDepartments}
-            placeholder="Select applicable departments..."
           />
 
           {/* Row 7: Contractor / Vendor Company */}
