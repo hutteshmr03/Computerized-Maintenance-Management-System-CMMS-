@@ -155,23 +155,15 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
   const sum = data.summary || {}
 
   return (
-    <div className="stack" style={{ maxWidth: '100%' }}>
+    <div className="stack page-breakdowns">
       {/* Shared Header */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px 16px',
-        }}
-      >
-        <div style={{ flex: '1 1 280px', minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.2 }}>
+      <div className="bd-page-header">
+        <div className="bd-title-wrap">
+          <h1>
             Breakdowns &amp; Requests
           </h1>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+        <div className="bd-header-actions">
           <Link to="/scan" className="bt">
             📷 Scan QR Tag
           </Link>
@@ -179,7 +171,6 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
             type="button"
             className="bt p"
             onClick={() => setShowCreateModal(true)}
-            style={{ fontWeight: 600 }}
           >
             + Report Breakdown / Issue
           </button>
@@ -188,46 +179,19 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
 
       {/* Unified Tabs: Breakdown & RCA (Default) + Operator Requests */}
       <div
-        className="tb"
+        className="tb bd-tabs"
         role="tablist"
         aria-label="Breakdowns and Operator Requests sections"
-        style={{
-          gap: '8px',
-          borderBottom: '1px solid var(--bd)',
-          paddingBottom: '10px',
-          marginTop: '-2px',
-          marginBottom: 0,
-        }}
       >
         <button
           type="button"
           role="tab"
           aria-selected={activeTab === 'breakdowns'}
           onClick={() => handleTabChange('breakdowns')}
-          style={{
-            padding: '7px 16px',
-            borderRadius: '7px',
-            fontWeight: 600,
-            fontSize: '13px',
-            background: activeTab === 'breakdowns' ? 'var(--navy)' : 'var(--card)',
-            color: activeTab === 'breakdowns' ? '#ffffff' : 'var(--mu)',
-            border: `1px solid ${activeTab === 'breakdowns' ? 'var(--navy)' : 'var(--bd)'}`,
-            cursor: 'pointer',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-          }}
+          className={`bd-tab-btn ${activeTab === 'breakdowns' ? 'active' : ''}`}
         >
           <span>Breakdown &amp; RCA</span>
-          <span
-            style={{
-              fontSize: '11.5px',
-              padding: '1px 7px',
-              borderRadius: '999px',
-              background: activeTab === 'breakdowns' ? 'rgba(255,255,255,0.18)' : 'var(--surface-soft)',
-              color: activeTab === 'breakdowns' ? '#ffffff' : 'var(--tx)',
-            }}
-          >
+          <span className="bd-tab-count">
             {sum.total_breakdowns ?? (data.items || []).length}
           </span>
         </button>
@@ -237,44 +201,10 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
           role="tab"
           aria-selected={activeTab === 'requests'}
           onClick={() => handleTabChange('requests')}
-          style={{
-            padding: '7px 16px',
-            borderRadius: '7px',
-            fontWeight: 600,
-            fontSize: '13px',
-            background: activeTab === 'requests' ? 'var(--navy)' : 'var(--card)',
-            color: activeTab === 'requests' ? '#ffffff' : 'var(--mu)',
-            border: `1px solid ${activeTab === 'requests' ? 'var(--navy)' : 'var(--bd)'}`,
-            cursor: 'pointer',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-          }}
+          className={`bd-tab-btn ${activeTab === 'requests' ? 'active' : ''}`}
         >
           <span>Operator Requests</span>
-          <span
-            style={{
-              fontSize: '11.5px',
-              padding: '1px 7px',
-              borderRadius: '999px',
-              background:
-                reqCounts.pending > 0
-                  ? activeTab === 'requests'
-                    ? '#f59e0b'
-                    : 'var(--tint-amber-bg)'
-                  : activeTab === 'requests'
-                    ? 'rgba(255,255,255,0.18)'
-                    : 'var(--surface-soft)',
-              color:
-                reqCounts.pending > 0
-                  ? activeTab === 'requests'
-                    ? '#111827'
-                    : 'var(--tint-amber-text)'
-                  : activeTab === 'requests'
-                    ? '#ffffff'
-                    : 'var(--tx)',
-            }}
-          >
+          <span className={`bd-tab-count ${reqCounts.pending > 0 ? 'pending' : ''}`}>
             {reqCounts.pending > 0 ? `${reqCounts.pending} Pending` : reqCounts.total}
           </span>
         </button>
@@ -292,23 +222,23 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
       ) : (
         <>
       {/* KPI Strip */}
-      <div className="kpi-grid">
-        <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
+      <div className="kpi-grid bd-kpi-grid">
+        <div className="kp" style={{ borderTopColor: '#dc2626' }}>
           <span>Active Breakdowns</span>
           <b>{sum.active_breakdowns ?? 0}</b>
           <div className="small muted">Currently open repair events</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#d97706', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
+        <div className="kp" style={{ borderTopColor: '#d97706' }}>
           <span>Total Downtime Logged</span>
           <b>{sum.total_downtime_hours ?? 0} h</b>
           <div className="small muted">Cumulative production impact</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#2563eb', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
+        <div className="kp" style={{ borderTopColor: '#2563eb' }}>
           <span>Average MTTR</span>
           <b>{sum.avg_mttr_hours ?? 0} h</b>
           <div className="small muted">Mean Time To Repair (closed)</div>
         </div>
-        <div className="kp" style={{ borderTopColor: '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
+        <div className="kp" style={{ borderTopColor: '#059669' }}>
           <span>RCA Completion Rate</span>
           <b>{sum.rca_completed_pct ?? 100}%</b>
           <div className="small muted">Root cause &amp; corrective actions</div>
@@ -316,8 +246,8 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
       </div>
 
       {/* Filter Toolbar */}
-      <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: 0 }}>
-        <div className="chips" role="group" aria-label="Filter breakdowns" style={{ marginBottom: 0 }}>
+      <div className="tb bd-toolbar">
+        <div className="chips" role="group" aria-label="Filter breakdowns">
           {[
             ['all', 'All Breakdowns'],
             ['active', 'Active / Open'],
@@ -336,11 +266,11 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
           ))}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <div className="bd-toolbar-right">
           <select
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value)}
-            style={{ width: 'auto', minWidth: '155px' }}
+            className="bd-type-select"
           >
             <option value="all">All Downtime Types</option>
             <option value="unplanned">Unplanned Breakdown</option>
@@ -353,7 +283,7 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
             placeholder="Search WO #, machine, or fault..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            style={{ width: '215px', maxWidth: '100%' }}
+            className="bd-search-input"
           />
         </div>
       </div>
@@ -368,17 +298,26 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
             Adjust status/type filters or submit a new breakdown request.
           </Empty>
         ) : (
-          <div className="card table-wrap" style={{ padding: 0 }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <div className="card table-wrap bd-table-card">
+            <table className="bd-table">
+              <colgroup>
+                <col style={{ width: '12.5%' }} />
+                <col style={{ width: '18.5%' }} />
+                <col style={{ width: '19.5%' }} />
+                <col style={{ width: '15%' }} />
+                <col style={{ width: '10%' }} />
+                <col style={{ width: '13%' }} />
+                <col style={{ width: '11.5%' }} />
+              </colgroup>
               <thead>
                 <tr>
-                  <th style={{ padding: '12px 8px 12px 14px' }}>WO #</th>
-                  <th style={{ padding: '12px 8px' }}>Equipment &amp; Plant</th>
-                  <th style={{ padding: '12px 8px' }}>Fault &amp; Failure Mode</th>
-                  <th style={{ padding: '12px 8px' }}>Downtime &amp; Type</th>
-                  <th style={{ padding: '12px 8px' }}>MTTA / MTTR</th>
-                  <th style={{ padding: '12px 8px' }}>Status &amp; RCA</th>
-                  <th style={{ padding: '12px 14px 12px 8px', textAlign: 'right' }}>Actions</th>
+                  <th>WO #</th>
+                  <th>Equipment &amp; Plant</th>
+                  <th>Fault &amp; Failure Mode</th>
+                  <th>Downtime &amp; Type</th>
+                  <th>MTTA / MTTR</th>
+                  <th>Status &amp; RCA</th>
+                  <th className="bd-actions-col">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -386,88 +325,85 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
                   const dtStyle = DOWNTIME_TYPES[b.downtime_type] || DOWNTIME_TYPES.unplanned
                   return (
                     <tr key={b.id}>
-                      <td style={{ padding: '13px 8px 13px 14px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
-                        <Link to={`/jobs/${b.id}`} style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '13px' }}>
+                      <td className="bd-wo-cell">
+                        <Link to={`/jobs/${b.id}`} className="bd-wo-link">
                           {b.wo_number || `WO-${b.id}`}
                         </Link>
-                        <div className="small muted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                        <div className="small muted bd-wo-time">
                           {fmtDateTime(b.breakdown_start_at)}
                         </div>
                       </td>
 
-                      <td style={{ padding: '13px 8px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '135px', maxWidth: '185px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          <span style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: '12px' }}>{b.asset_code}</span>
+                      <td className="bd-equip-cell">
+                        <div className="bd-equip-top">
+                          <span className="bd-equip-code">{b.asset_code}</span>
                           <CriticalityBadge grade={b.asset_criticality} />
                         </div>
-                        <div style={{ fontWeight: 600, fontSize: '13px', lineHeight: 1.35, marginTop: '3px' }}>{b.asset_name}</div>
-                        <div className="small muted" style={{ fontSize: '11px', marginTop: '2px' }}>📍 {b.asset_location}</div>
+                        <div className="bd-equip-name">{b.asset_name}</div>
+                        <div className="small muted bd-equip-loc">📍 {b.asset_location}</div>
                       </td>
 
-                      <td style={{ padding: '13px 8px', whiteSpace: 'normal', verticalAlign: 'middle', minWidth: '145px', maxWidth: '215px' }}>
-                        <div style={{ fontWeight: 600, fontSize: '13px', lineHeight: 1.35 }}>{b.title}</div>
+                      <td className="bd-fault-cell">
+                        <div className="bd-fault-title">{b.title}</div>
                         {(b.failure_mode || b.breakdown_reason) && (
-                          <div className="small muted" style={{ fontSize: '11.5px', marginTop: '3px', lineHeight: 1.35 }}>
+                          <div className="small muted bd-fault-sub">
                             {b.failure_mode || b.breakdown_reason}
                           </div>
                         )}
                       </td>
 
-                      <td style={{ padding: '13px 8px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
-                        <div style={{ fontWeight: 700, fontSize: '13.5px', color: 'var(--tx)' }}>
+                      <td className="bd-downtime-cell">
+                        <div className="bd-downtime-val">
                           {fmtMinutes(b.downtime_minutes)}
-                          <span className="muted" style={{ fontWeight: 400, fontSize: '11px', marginLeft: '5px' }}>
+                          <span className="muted bd-downtime-hrs">
                             ({b.downtime_hours}h)
                           </span>
                         </div>
                         <span
-                          className="b"
+                          className="b bd-downtime-pill"
                           style={{
-                            marginTop: '3px',
                             background: dtStyle.bg,
                             color: dtStyle.color,
                             border: `1px solid ${dtStyle.border}`,
-                            fontSize: '10.5px',
                           }}
                         >
                           {dtStyle.label}
                         </span>
                       </td>
 
-                      <td style={{ padding: '13px 8px', whiteSpace: 'nowrap', fontSize: '12px', verticalAlign: 'middle' }}>
-                        <div>
-                          <span className="muted">MTTA:</span> <strong>{fmtMinutes(b.mtta_minutes)}</strong>
+                      <td className="bd-metrics-cell">
+                        <div className="bd-metric-row">
+                          <span className="muted bd-metric-label">MTTA:</span> <strong>{fmtMinutes(b.mtta_minutes)}</strong>
                         </div>
-                        <div style={{ marginTop: '2px' }}>
-                          <span className="muted">MTTR:</span> <strong>{fmtMinutes(b.mttr_minutes)}</strong>
+                        <div className="bd-metric-row">
+                          <span className="muted bd-metric-label">MTTR:</span> <strong>{fmtMinutes(b.mttr_minutes)}</strong>
                         </div>
                       </td>
 
-                      <td style={{ padding: '13px 8px', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
+                      <td className="bd-status-cell">
                         <StatusBadge status={b.status} />
-                        <div style={{ marginTop: '4px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                        <div className="bd-status-pills">
                           {b.rca_completed ? (
-                            <span className="b" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border)', fontSize: '10.5px' }}>
+                            <span className="b bd-status-pill" style={{ background: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border)' }}>
                               ✓ RCA Complete
                             </span>
                           ) : (
-                            <span className="b" style={{ background: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: '1px solid var(--tint-amber-border)', fontSize: '10.5px' }}>
+                            <span className="b bd-status-pill" style={{ background: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: '1px solid var(--tint-amber-border)' }}>
                               ⚠ RCA Pending
                             </span>
                           )}
                           {b.production_confirmed_by && (
-                            <span className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)', fontSize: '10.5px' }}>
+                            <span className="b bd-status-pill" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)' }}>
                               ✓ Restart Verified
                             </span>
                           )}
                         </div>
                       </td>
 
-                      <td style={{ padding: '13px 14px 13px 8px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
+                      <td className="bd-actions-cell">
                         <button
                           type="button"
-                          className={`bt ${!b.rca_completed && canEditRca ? 'p' : ''}`}
-                          style={{ fontSize: '11.5px', padding: '6px 10px' }}
+                          className={`bt bd-row-action-btn ${!b.rca_completed && canEditRca ? 'p' : ''}`}
                           onClick={() => setSelectedBreakdown(b)}
                         >
                           Details &amp; RCA

@@ -43,7 +43,7 @@ export default function AssetDetail() {
 
   if (!canViewDetails) {
     return (
-      <div className="stack">
+      <div className="stack page-asset-detail">
         <p className="small"><Link to="/assets">← Assets list</Link></p>
         <div className="note warn">
           Access restricted: your role does not include the <strong>View Asset Details</strong> privilege.
@@ -68,49 +68,40 @@ export default function AssetDetail() {
   }
 
   return (
-    <div className="stack" style={{ maxWidth: '100%' }}>
-      <p className="small">
+    <div className="stack page-asset-detail">
+      <p className="small ad-breadcrumb">
         <Link to="/assets">← Assets list</Link> | <Link to="/hierarchy">Asset tree hierarchy</Link>
       </p>
 
-      <div className="page-head" style={{ alignItems: 'center', gap: '24px', flexWrap: 'wrap' }}>
-        <div style={{ minWidth: 0 }}>
-          <div className="row" style={{ gap: '8px', marginBottom: '4px' }}>
+      <div className="page-head ad-header">
+        <div className="ad-identity">
+          <div className="row ad-badges-row">
             <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{a.code}</span>
             <span className="badge grey" style={{ textTransform: 'capitalize' }}>Tier: {a.tier || 'Asset'}</span>
             {a.criticality && <CriticalityBadge grade={a.criticality} />}
             {a.under_warranty && <span className="badge green">Warranty Active</span>}
           </div>
-          <h1 style={{ margin: 0 }}>{a.name}</h1>
-          <p className="lead" style={{ margin: '4px 0 0' }}>
+          <h1>{a.name}</h1>
+          <p className="lead">
             {a.utility_type || 'Industrial Equipment'} {(a.purchased_from || a.manufacturer) ? `• Vendor: ${a.purchased_from || a.manufacturer}` : ''} {a.serial_number ? `(S/N: ${a.serial_number})` : ''}
           </p>
         </div>
 
-        <div
-          className="qr-frame"
-          title={`Equipment QR Tag (${a.code})`}
-          style={{
-            background: '#ffffff',
-            padding: '6px',
-            borderRadius: '8px',
-            border: '1px solid var(--bd)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-            boxShadow: '0 2px 6px rgba(15, 23, 42, 0.06)',
-          }}
-        >
-          <QRCodeSVG value={scanUrl} size={74} level="M" />
-        </div>
+        <div className="ad-header-actions">
+          <div
+            className="qr-frame"
+            title={`Equipment QR Tag (${a.code})`}
+          >
+            <QRCodeSVG value={scanUrl} size={74} level="M" />
+          </div>
 
-        <div className="right row" style={{ gap: '8px', marginLeft: 'auto' }}>
-          {can('job.create') && (
-            <Link className="btn primary" to={`/jobs/new?asset_id=${a.id}`}>
-              + Raise Work Order
-            </Link>
-          )}
+          <div className="right row">
+            {can('job.create') && (
+              <Link className="btn primary" to={`/jobs/new?asset_id=${a.id}`}>
+                + Raise Work Order
+              </Link>
+            )}
+          </div>
         </div>
       </div>
 
@@ -121,10 +112,10 @@ export default function AssetDetail() {
       )}
 
       {/* Main Details */}
-      <section className="card">
+      <section className="card ad-spec-card">
         <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-              <h2 style={{ margin: 0 }}>Equipment Specification (ISO 55001)</h2>
+            <div className="ad-card-head">
+              <h2>Equipment Specification (ISO 55001)</h2>
               <span className="badge grey small">Technical Specs</span>
             </div>
             <dl className="facts">
@@ -222,7 +213,7 @@ export default function AssetDetail() {
       </div>
 
       {/* Tabs Section */}
-      <div style={{ marginTop: '1rem' }}>
+      <div className="ad-tabs-section">
         <div className="tabs" role="tablist">
           <button role="tab" aria-selected={tab === 'jobs'} onClick={() => setTab('jobs')}>
             Work Orders ({a.jobs?.length || 0})
@@ -257,9 +248,9 @@ export default function AssetDetail() {
 
         {/* Tab 2: Documents */}
         {tab === 'documents' && (
-          <div className="card stack" style={{ padding: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0 }}>Attached Manuals, CE Certificates & Schematics</h3>
+          <div className="card stack ad-tab-card">
+            <div className="ad-card-head">
+              <h3>Attached Manuals, CE Certificates & Schematics</h3>
               {can('asset.create') && (
                 <button className="small primary" onClick={() => setShowUploadDoc(true)}>
                   + Upload Document
@@ -314,9 +305,9 @@ export default function AssetDetail() {
 
         {/* Tab 3: Bill of Materials (BOM) */}
         {tab === 'bom' && (
-          <div className="card stack" style={{ padding: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0 }}>Asset Bill of Materials (BOM)</h3>
+          <div className="card stack ad-tab-card">
+            <div className="ad-card-head">
+              <h3>Asset Bill of Materials (BOM)</h3>
               {can('bom.manage') && (
                 <button className="small primary" onClick={() => setShowAddBom(true)}>
                   + Add Spare Part to BOM
@@ -366,7 +357,7 @@ export default function AssetDetail() {
 
         {/* Tab 4: Location History */}
         {tab === 'history' && (
-          <div className="card table-wrap" style={{ padding: 0 }}>
+          <div className="card table-wrap ad-tab-card ad-history-card">
             <table>
               <thead>
                 <tr>
