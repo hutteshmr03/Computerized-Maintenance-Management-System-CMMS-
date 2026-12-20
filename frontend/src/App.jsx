@@ -206,7 +206,7 @@ const SIDEBAR_GROUPS = [
   {
     title: 'Assets & Reliability',
     items: [
-      { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets' },
+      { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets', matchPrefixes: ['/assets', '/hierarchy'] },
       { to: '/transfers', label: 'Assets Transfer', icon: 'transfers', menuKey: 'transfers' },
       { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
       { to: '/documents', label: 'Documents & SOPs', icon: 'documents', menuKeys: ['assets', 'calibration', 'audit'] },
@@ -216,8 +216,8 @@ const SIDEBAR_GROUPS = [
     title: 'Maintenance Ops',
     items: [
       { to: '/jobs', label: 'Work Orders', icon: 'jobs', menuKey: 'jobs' },
-      { to: '/kanban', label: 'Kanban Board', icon: 'kanban', menuKey: 'jobs' },
-      { to: '/breakdowns', label: 'Breakdowns & Requests', icon: 'breakdowns', menuKeys: ['jobs', 'assets', 'reports'] },
+      { to: '/kanban', label: 'Kanban Board', icon: 'kanban', menuKey: 'jobs', matchPrefixes: ['/kanban', '/gantt'] },
+      { to: '/breakdowns', label: 'Breakdowns & Requests', icon: 'breakdowns', menuKeys: ['jobs', 'assets', 'reports'], matchPrefixes: ['/breakdowns', '/requests'] },
       { to: '/plans', label: 'PM Plans & Calendar', icon: 'plans', menuKey: 'jobs' },
       { to: '/workforce', label: 'Workforce & Shifts', icon: 'workforce', menuKeys: ['jobs', 'users'] },
       { to: '/scan', label: 'Scan QR', icon: 'scan', menuKeys: ['assets', 'jobs'] },
@@ -274,6 +274,7 @@ function Shell() {
   const [idleWarnOpen, setIdleWarnOpen] = useState(false)
   const [idleSecondsLeft, setIdleSecondsLeft] = useState(60)
   const userMenuRef = useRef(null)
+  const sidebarRef = useRef(null)
   const lastActivityMsRef = useRef(Date.now())
   const lastApiSyncMsRef = useRef(Date.now())
   const lastThrottleMsRef = useRef(0)
@@ -295,10 +296,14 @@ function Shell() {
     }
   }, [])
 
-  // Close mobile drawer & user menu on route change
+  // Close mobile drawer & user menu on route change, and keep active sidebar item visible
   useEffect(() => {
     setMobileOpen(false)
     setUserMenuOpen(false)
+    const raf = requestAnimationFrame(() => {
+      sidebarRef.current?.querySelector('.sidebar-link.active')?.scrollIntoView({ block: 'nearest' })
+    })
+    return () => cancelAnimationFrame(raf)
   }, [loc.pathname])
 
   // Close user menu on outside click
@@ -531,6 +536,7 @@ function Shell() {
 
         {/* INDUSTRIAL LEFT SIDEBAR */}
         <aside
+          ref={sidebarRef}
           className={`cmms-sidebar ${collapsed ? 'collapsed' : ''} ${mobileOpen ? 'mobile-open' : ''}`}
           aria-label="Main navigation"
         >
@@ -543,7 +549,14 @@ function Shell() {
                   to={item.to}
                   end={item.end}
                   title={collapsed ? item.label : undefined}
-                  className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
+                  className={({ isActive }) => {
+                    const matched =
+                      isActive ||
+                      (item.matchPrefixes || []).some(
+                        (p) => loc.pathname === p || loc.pathname.startsWith(`${p}/`)
+                      )
+                    return `sidebar-link ${matched ? 'active' : ''}`
+                  }}
                 >
                   <span className="sidebar-icon" aria-hidden="true"><NavIcon name={item.icon} /></span>
                   <span className="sidebar-label">{item.label}</span>
