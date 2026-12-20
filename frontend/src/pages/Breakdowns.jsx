@@ -183,9 +183,6 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
           >
             + Report Breakdown / Issue
           </button>
-          <Link to="/reports" className="bt">
-            📈 EN 13306 Analytics
-          </Link>
         </div>
       </div>
 
