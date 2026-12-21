@@ -188,19 +188,25 @@ export default function Workforce() {
                           </div>
                         </td>
                         <td style={{ minWidth: '190px' }}>
-                          <div style={{ fontWeight: 600, fontSize: '12.5px', marginBottom: '4px' }}>{t.primary_trade}</div>
+                          <div style={{ fontWeight: 600, fontSize: '12.5px', marginBottom: '4px' }}>
+                            {t.primary_trade ? t.primary_trade : <span className="muted">Not set</span>}
+                          </div>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                            {(t.skills || []).map((s) => (
-                              <span key={s} className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)', fontSize: '10.5px' }}>
-                                {s}
-                              </span>
-                            ))}
+                            {(t.skills || []).length === 0 ? (
+                              <span className="small muted">Not set</span>
+                            ) : (
+                              t.skills.map((s) => (
+                                <span key={s} className="b" style={{ background: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: '1px solid var(--tint-blue-border)', fontSize: '10.5px' }}>
+                                  {s}
+                                </span>
+                              ))
+                            )}
                           </div>
                         </td>
                         <td>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                             {(t.certifications || []).length === 0 ? (
-                              <span className="small muted">—</span>
+                              <span className="small muted">Not set</span>
                             ) : (
                               t.certifications.map((c) => (
                                 <span key={c} className="b" style={{ background: 'var(--tint-green-soft)', color: 'var(--tint-green-text)', border: '1px solid var(--tint-green-border-soft)', fontSize: '10.5px' }}>
@@ -211,8 +217,14 @@ export default function Workforce() {
                           </div>
                         </td>
                         <td style={{ fontSize: '12.5px' }}>
-                          <strong>{t.shift_code || '—'}</strong>
-                          <div className="small muted" style={{ fontSize: '11px' }}>{t.shift_name}</div>
+                          {t.shift_code ? (
+                            <>
+                              <strong>{t.shift_code}</strong>
+                              <div className="small muted" style={{ fontSize: '11px' }}>{t.shift_name}</div>
+                            </>
+                          ) : (
+                            <span className="small muted">Not set</span>
+                          )}
                         </td>
                         <td style={{ whiteSpace: 'nowrap', fontSize: '12px' }}>
                           <strong>{t.open_wo_count}</strong> open
@@ -223,7 +235,9 @@ export default function Workforce() {
                             {am.label}
                           </span>
                         </td>
-                        <td className="n">₹{t.hourly_rate}/h</td>
+                        <td className="n">
+                          {t.hourly_rate && Number(t.hourly_rate) > 0 ? `₹${t.hourly_rate}/h` : <span className="small muted">Not set</span>}
+                        </td>
                         <td style={{ textAlign: 'right' }}>
                           {canEditThis && (
                             <button
@@ -385,12 +399,12 @@ export default function Workforce() {
 }
 
 function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
-  const [trade, setTrade] = useState(tech.primary_trade || 'Mechanical')
+  const [trade, setTrade] = useState(tech.primary_trade || '')
   const [skillsText, setSkillsText] = useState((tech.skills || []).join(', '))
   const [certsText, setCertsText] = useState((tech.certifications || []).join(', '))
   const [shiftId, setShiftId] = useState(tech.shift_id ? String(tech.shift_id) : '')
   const [availability, setAvailability] = useState(tech.availability || 'available')
-  const [rate, setRate] = useState(String(tech.hourly_rate || 450))
+  const [rate, setRate] = useState(tech.hourly_rate && Number(tech.hourly_rate) > 0 ? String(tech.hourly_rate) : '')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
@@ -406,7 +420,7 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
             certifications: certsText.split(',').map((s) => s.trim()).filter(Boolean),
             shift_id: shiftId ? Number(shiftId) : null,
             availability,
-            hourly_rate: parseFloat(rate) || 450,
+            hourly_rate: rate === '' ? 0 : (parseFloat(rate) || 0),
           }
         : { availability }
       await api.put(`/api/technicians/${tech.user_id}`, payload)
@@ -451,6 +465,7 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
               <div className="field">
                 <label>Primary Trade</label>
                 <select value={trade} onChange={(e) => setTrade(e.target.value)}>
+                  <option value="">Not set</option>
                   {TRADES.map((tr) => (
                     <option key={tr} value={tr}>{tr}</option>
                   ))}
@@ -458,7 +473,7 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
               </div>
               <div className="field">
                 <label>Hourly Labour Rate (₹/h)</label>
-                <input type="number" min="0" value={rate} onChange={(e) => setRate(e.target.value)} />
+                <input type="number" min="0" placeholder="Not set" value={rate} onChange={(e) => setRate(e.target.value)} />
               </div>
             </div>
             <div className="field">
@@ -578,7 +593,7 @@ function DispatchModal({ job, onClose, onSaved }) {
           <select required value={userId} onChange={(e) => setUserId(e.target.value)}>
             {(candidates || []).map((t) => (
               <option key={t.user_id} value={t.user_id}>
-                {t.name} — {t.primary_trade} ({t.shift_code || 'No shift'} • {t.availability} • {t.open_wo_count} open)
+                {t.name} — {t.primary_trade || 'Not set'} ({t.shift_code || 'No shift'} • {t.availability} • {t.open_wo_count} open)
               </option>
             ))}
           </select>

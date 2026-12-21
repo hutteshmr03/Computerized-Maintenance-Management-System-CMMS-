@@ -3676,6 +3676,13 @@ ACTION_PERMS = {
 }
 
 
+def _load_assignable_user(db: Session, target_user_id: int, actor: m.User) -> m.User:
+    target = load_in_tenant(db, m.User, target_user_id, actor)
+    if (getattr(target, "status", None) or "active") == "inactive":
+        raise HTTPException(400, "Cannot assign work to an inactive user.")
+    return target
+
+
 @app.post("/api/jobs/{job_id}/action/{action}")
 def perform_job_action(
     job_id: int,
@@ -3705,7 +3712,7 @@ def perform_job_action(
         job.status = "planned"
         if "assigned_to" in body:
             if body["assigned_to"]:
-                load_in_tenant(db, m.User, int(body["assigned_to"]), user)
+                _load_assignable_user(db, int(body["assigned_to"]), user)
             job.assigned_to = body["assigned_to"]
         if "scheduled_start" in body and body["scheduled_start"]:
             start_str = body["scheduled_start"]
@@ -3728,11 +3735,11 @@ def perform_job_action(
         contractor_id = body.get("contractor_id")
         if assigned_to is not None:
             if assigned_to:
-                load_in_tenant(db, m.User, int(assigned_to), user)
+                _load_assignable_user(db, int(assigned_to), user)
             job.assigned_to = int(assigned_to) if assigned_to else None
         if contractor_id is not None:
             if contractor_id:
-                load_in_tenant(db, m.User, int(contractor_id), user)
+                _load_assignable_user(db, int(contractor_id), user)
             job.contractor_id = int(contractor_id) if contractor_id else None
 
         assignee_id = job.assigned_to or job.contractor_id
@@ -3921,11 +3928,11 @@ def assign_job_direct(
     contractor_id = body.get("contractor_id")
     if assigned_to is not None:
         if assigned_to:
-            load_in_tenant(db, m.User, int(assigned_to), user)
+            _load_assignable_user(db, int(assigned_to), user)
         job.assigned_to = int(assigned_to) if assigned_to else None
     if contractor_id is not None:
         if contractor_id:
-            load_in_tenant(db, m.User, int(contractor_id), user)
+            _load_assignable_user(db, int(contractor_id), user)
         job.contractor_id = int(contractor_id) if contractor_id else None
 
     assignee_id = job.assigned_to or job.contractor_id
@@ -3958,43 +3965,31 @@ def assign_job_direct(
 
 # ---------------------------------------------------------------- WORKFORCE, SHIFTS & SKILL ALLOCATION (SCR-034 to SCR-036)
 def ensure_workforce_seeded(db: Session):
-    """Guarantee default plant shifts and technician skill profiles exist for technical staff."""
+    """Lazily create blank workforce profiles for active technicians/engineers missing one."""
     created = False
-    first_shift = db.scalar(select(m.Shift).order_by(m.Shift.id.asc()))
-    if not first_shift:
-        shifts_seed = [
-            ("SHIFT-A", "Shift A — Morning (06:00–14:00)", "06:00", "14:00", "Anita Manager"),
-            ("SHIFT-B", "Shift B — Afternoon (14:00–22:00)", "14:00", "22:00", "Kiran Engineer"),
-            ("SHIFT-C", "Shift C — Night (22:00–06:00)", "22:00", "06:00", "Anita Manager"),
-            ("SHIFT-GEN", "General Shift (09:00–18:00)", "09:00", "18:00", "Anita Manager"),
-        ]
-        for scode, sname, stime, etime, sup in shifts_seed:
-            db.add(m.Shift(code=scode, name=sname, start_time=stime, end_time=etime, supervisor_name=sup, active=True))
-        db.flush()
-        first_shift = db.scalar(select(m.Shift).order_by(m.Shift.id.asc()))
-        created = True
-
     existing_uids = set(db.scalars(select(m.TechnicianProfile.user_id)).all())
     tech_users = db.scalars(
-        select(m.User).where(m.User.role.in_(("technician", "maintenance_engineer")))
+        select(m.User).where(
+            m.User.role.in_(("technician", "maintenance_engineer")),
+            func.coalesce(m.User.status, "active") != "inactive",
+        )
     ).all()
-    for idx, u in enumerate(tech_users, start=1):
+    for u in tech_users:
         if u.id not in existing_uids:
             is_eng = u.role == "maintenance_engineer"
             u_org = getattr(u, "organization_id", None) or 1
-            org_shift_id = first_shift.id if (first_shift and first_shift.organization_id == u_org) else None
             db.add(
                 m.TechnicianProfile(
                     organization_id=u_org,
                     site_id=getattr(u, "site_id", None),
                     user_id=u.id,
-                    employee_code=f"{'ENG' if is_eng else 'TECH'}-{idx:03d}",
-                    primary_trade="Electrical & PLC" if is_eng else "Mechanical",
-                    skills=["Electrical", "PLC/CNC", "Instrumentation"] if is_eng else ["Mechanical", "Hydraulics", "Pneumatics"],
-                    certifications=["High Voltage 415V", "LOTO Level 3"] if is_eng else ["LOTO Level 2"],
-                    shift_id=org_shift_id,
+                    employee_code=f"{'ENG' if is_eng else 'TECH'}-{u.id:03d}",
+                    primary_trade="",
+                    skills=[],
+                    certifications=[],
+                    shift_id=None,
                     availability="available",
-                    hourly_rate=750.0 if is_eng else 450.0,
+                    hourly_rate=0.0,
                     phone=u.phone or "",
                 )
             )
@@ -4011,11 +4006,18 @@ def list_shifts(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    ensure_workforce_seeded(db)
-    db.commit()
     stmt = tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code)
     shifts = paginate(stmt, db, response, limit, offset, endpoint="/api/shifts")
-    profiles = db.scalars(tenant_scope(select(m.TechnicianProfile), m.TechnicianProfile, user)).all()
+    profiles = db.scalars(
+        tenant_scope(
+            select(m.TechnicianProfile).options(joinedload(m.TechnicianProfile.user)),
+            m.TechnicianProfile,
+            user,
+        )
+    ).all()
+    active_profiles = [
+        p for p in profiles if p.user and (getattr(p.user, "status", None) or "active") != "inactive"
+    ]
     return [
         {
             "id": s.id,
@@ -4026,7 +4028,7 @@ def list_shifts(
             "site_id": s.site_id,
             "supervisor_name": s.supervisor_name,
             "active": s.active,
-            "technician_count": sum(1 for p in profiles if p.shift_id == s.id),
+            "technician_count": sum(1 for p in active_profiles if p.shift_id == s.id),
         }
         for s in shifts
     ]
@@ -4112,13 +4114,15 @@ def list_technicians(
 
     out = []
     for p in profiles:
-        if not p.user:
+        if not p.user or (getattr(p.user, "status", None) or "active") == "inactive":
             continue
         if shift_id and p.shift_id != shift_id:
             continue
         if availability and availability != "all" and p.availability != availability:
             continue
         skills_list = list(p.skills or [])
+        certs_list = list(p.certifications or [])
+        loto_certified = any("loto" in c.lower() for c in certs_list)
         if skill and not any(skill.lower() in s.lower() for s in skills_list + [p.primary_trade]):
             continue
 
@@ -4130,6 +4134,8 @@ def list_technicians(
             for s in skills_list + [p.primary_trade]:
                 if s and s.lower() in job_text:
                     match_score += 2
+            if getattr(target_job, "loto_required", False) and loto_certified:
+                match_score += 2
             if p.availability == "available":
                 match_score += 2
             match_score = max(0, match_score - open_count)
@@ -4143,7 +4149,8 @@ def list_technicians(
             "employee_code": p.employee_code,
             "primary_trade": p.primary_trade,
             "skills": skills_list,
-            "certifications": list(p.certifications or []),
+            "certifications": certs_list,
+            "loto_certified": loto_certified,
             "shift_id": p.shift_id,
             "shift_code": p.shift.code if p.shift else None,
             "shift_name": p.shift.name if p.shift else "Unassigned",
@@ -4197,7 +4204,14 @@ def update_technician_profile(
             organization_id=target_user.organization_id or resolve_create_org(user),
             site_id=target_user.site_id,
             user_id=user_id,
-            employee_code=f"TECH-{user_id:03d}",
+            employee_code=f"{'ENG' if target_user.role == 'maintenance_engineer' else 'TECH'}-{user_id:03d}",
+            primary_trade="",
+            skills=[],
+            certifications=[],
+            shift_id=None,
+            availability="available",
+            hourly_rate=0.0,
+            phone=target_user.phone or "",
         )
         db.add(prof)
         db.flush()
@@ -4273,7 +4287,7 @@ def assign_technician_to_job(
     if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
         raise HTTPException(403, "Not authorized to assign technicians.")
     job = load_in_tenant(db, m.Job, job_id, user)
-    tech_user = load_in_tenant(db, m.User, body.user_id, user)
+    tech_user = _load_assignable_user(db, body.user_id, user)
     if body.shift_id:
         load_in_tenant(db, m.Shift, body.shift_id, user)
 
@@ -7208,13 +7222,87 @@ def admin_delete_user(
 
     name = target.name
     email = target.email
+    uid = target.id
+
+    has_wo_history = bool(
+        db.scalar(select(m.Job.id).where(m.Job.created_by == uid).limit(1))
+        or db.scalar(
+            select(m.Job.id)
+            .where(
+                m.Job.status.in_(("completed", "closed")),
+                or_(m.Job.assigned_to == uid, m.Job.contractor_id == uid),
+            )
+            .limit(1)
+        )
+        or db.scalar(select(m.WorkOrderAssignment.id).where(m.WorkOrderAssignment.user_id == uid).limit(1))
+    )
+
+    if has_wo_history:
+        target.status = "inactive"
+        audit(
+            db,
+            user,
+            "archive_user",
+            "user",
+            target.id,
+            f"Deactivated user {name} ({email}) with historical work order records.",
+        )
+        db.commit()
+        return {
+            "message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history."
+        }
+
+    actor_names = {n for n in (target.name, getattr(target, "full_name", None), target.email) if n}
+    has_compliance_history = bool(
+        db.scalar(select(m.ElectronicSignature.id).where(m.ElectronicSignature.signer_user_id == uid).limit(1))
+        or (
+            actor_names
+            and db.scalar(
+                select(m.AuditLog.id)
+                .where(
+                    m.AuditLog.organization_id == target.organization_id,
+                    m.AuditLog.user_name.in_(list(actor_names)),
+                )
+                .limit(1)
+            )
+        )
+        or db.scalar(select(m.Transfer.id).where(or_(m.Transfer.requested_by == uid, m.Transfer.decided_by == uid)).limit(1))
+        or db.scalar(
+            select(m.PurchaseRequest.id)
+            .where(or_(m.PurchaseRequest.requested_by == uid, m.PurchaseRequest.approved_by == uid))
+            .limit(1)
+        )
+        or db.scalar(
+            select(m.MaintenanceRequest.id)
+            .where(or_(m.MaintenanceRequest.requested_by == uid, m.MaintenanceRequest.reviewed_by == uid))
+            .limit(1)
+        )
+    )
+
+    if has_compliance_history:
+        target.status = "inactive"
+        audit(
+            db,
+            user,
+            "archive_user",
+            "user",
+            target.id,
+            f"Deactivated user {name} ({email}) to preserve compliance and audit records.",
+        )
+        db.commit()
+        return {
+            "message": f"User '{name}' has compliance or audit records and has been deactivated/archived to preserve audit history."
+        }
 
     try:
-        # Clear non-critical assignments
-        db.execute(update(m.Job).where(m.Job.assigned_to == target.id).values(assigned_to=None))
-        db.execute(update(m.Job).where(m.Job.contractor_id == target.id).values(contractor_id=None))
-        db.execute(update(m.MaintenancePlan).where(m.MaintenancePlan.assigned_to == target.id).values(assigned_to=None))
-        db.execute(delete(m.Notification).where(m.Notification.user_id == target.id))
+        # Clear non-historical assignments & remove purely derived per-user rows
+        db.execute(update(m.Job).where(m.Job.assigned_to == uid).values(assigned_to=None))
+        db.execute(update(m.Job).where(m.Job.contractor_id == uid).values(contractor_id=None))
+        db.execute(update(m.MaintenancePlan).where(m.MaintenancePlan.assigned_to == uid).values(assigned_to=None))
+        db.execute(delete(m.TechnicianProfile).where(m.TechnicianProfile.user_id == uid))
+        db.execute(delete(m.Notification).where(m.Notification.user_id == uid))
+        db.execute(delete(m.IdempotencyKey).where(m.IdempotencyKey.user_id == uid))
+        db.execute(delete(m.PasswordHistory).where(m.PasswordHistory.user_id == uid))
 
         audit(db, user, "delete_user", "user", target.id, f"Deleted user account {name} ({email})")
         db.delete(target)
@@ -7222,16 +7310,8 @@ def admin_delete_user(
         return {"message": f"User '{name}' deleted successfully."}
     except Exception as e:
         db.rollback()
-        logger.warning("Hard delete blocked for user_id=%s, archiving instead: %s", user_id, e)
-        # If foreign key constraints prevent physical deletion due to historical work orders/audits,
-        # deactivate the user instead to maintain audit compliance.
-        target = db.get(m.User, user_id)
-        if target:
-            target.status = "inactive"
-            audit(db, user, "archive_user", "user", target.id, f"Deactivated user {name} ({email}) to preserve compliance history.")
-            db.commit()
-            return {"message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history."}
-        raise HTTPException(500, "Failed to delete user.")
+        logger.exception("Failed to delete user_id=%s: %s", user_id, e)
+        raise HTTPException(500, "Failed to delete user due to an unexpected database error.")
 
 
 # ---------------------------------------------------------------- CUSTOM ROLES MANAGEMENT (Admin)
