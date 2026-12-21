@@ -434,10 +434,10 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
 
   return (
     <Modal title={`Technician Profile: ${tech.name}`} onClose={onClose}>
-      <form onSubmit={handleSubmit} className="stack">
+      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <ErrorNote error={err} />
-        <div className="grid2">
-          <div className="field">
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Availability Status</label>
             <select value={availability} onChange={(e) => setAvailability(e.target.value)}>
               <option value="available">Available</option>
@@ -447,7 +447,7 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
             </select>
           </div>
           {canManage && (
-            <div className="field">
+            <div className="field" style={{ marginBottom: 0 }}>
               <label>Assigned Shift</label>
               <select value={shiftId} onChange={(e) => setShiftId(e.target.value)}>
                 <option value="">Unassigned</option>
@@ -461,8 +461,8 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
 
         {canManage && (
           <>
-            <div className="grid2">
-              <div className="field">
+            <div className="grid2" style={{ gap: '12px' }}>
+              <div className="field" style={{ marginBottom: 0 }}>
                 <label>Primary Trade</label>
                 <select value={trade} onChange={(e) => setTrade(e.target.value)}>
                   <option value="">Not set</option>
@@ -471,23 +471,23 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
                   ))}
                 </select>
               </div>
-              <div className="field">
+              <div className="field" style={{ marginBottom: 0 }}>
                 <label>Hourly Labour Rate (₹/h)</label>
                 <input type="number" min="0" placeholder="Not set" value={rate} onChange={(e) => setRate(e.target.value)} />
               </div>
             </div>
-            <div className="field">
+            <div className="field" style={{ marginBottom: 0 }}>
               <label>Skills</label>
               <input type="text" value={skillsText} onChange={(e) => setSkillsText(e.target.value)} />
             </div>
-            <div className="field">
+            <div className="field" style={{ marginBottom: 0 }}>
               <label>Safety Certifications</label>
               <input type="text" value={certsText} onChange={(e) => setCertsText(e.target.value)} />
             </div>
           </>
         )}
 
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Save Profile'}</button>
         </div>
@@ -517,31 +517,31 @@ function ShiftModal({ onClose, onSaved }) {
 
   return (
     <Modal title="Create Factory Shift (SCR-036)" onClose={onClose}>
-      <form onSubmit={handleSubmit} className="stack">
+      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <ErrorNote error={err} />
-        <div className="grid2">
-          <div className="field">
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Shift Code *</label>
             <input required placeholder="e.g. SHIFT-D" value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} />
           </div>
-          <div className="field">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Shift Name *</label>
             <input required placeholder="e.g. Weekend Maintenance Shift" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
           </div>
-          <div className="field">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Start Time *</label>
             <input required type="time" value={f.start_time} onChange={(e) => setF({ ...f, start_time: e.target.value })} />
           </div>
-          <div className="field">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>End Time *</label>
             <input required type="time" value={f.end_time} onChange={(e) => setF({ ...f, end_time: e.target.value })} />
           </div>
         </div>
-        <div className="field">
+        <div className="field" style={{ marginBottom: 0 }}>
           <label>Shift Supervisor</label>
           <input type="text" placeholder="e.g. Anita Manager" value={f.supervisor_name} onChange={(e) => setF({ ...f, supervisor_name: e.target.value })} />
         </div>
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Create Shift'}</button>
         </div>
@@ -584,11 +584,11 @@ function DispatchModal({ job, onClose, onSaved }) {
 
   return (
     <Modal title={`Assign Crew: ${job.wo_number || '#' + job.id}`} onClose={onClose}>
-      <form onSubmit={handleSubmit} className="stack">
+      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <ErrorNote error={err} />
         <div className="small muted">{job.title} &bull; {job.asset?.name}</div>
         {loading && <Loading />}
-        <div className="field">
+        <div className="field" style={{ marginBottom: 0 }}>
           <label>Recommended Technician (Ranked by Skill &amp; Availability)</label>
           <select required value={userId} onChange={(e) => setUserId(e.target.value)}>
             {(candidates || []).map((t) => (
@@ -598,8 +598,8 @@ function DispatchModal({ job, onClose, onSaved }) {
             ))}
           </select>
         </div>
-        <div className="grid2">
-          <div className="field">
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Role on Work Order</label>
             <select value={roleInJob} onChange={(e) => setRoleInJob(e.target.value)}>
               <option value="lead">Lead Technician</option>
@@ -607,12 +607,12 @@ function DispatchModal({ job, onClose, onSaved }) {
               <option value="inspector">Safety / QA Inspector</option>
             </select>
           </div>
-          <div className="field">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Dispatch Note</label>
             <input type="text" placeholder="e.g. Check hydraulic seal first" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </div>
         </div>
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving || !userId}>{saving ? 'Assigning…' : 'Assign & Notify'}</button>
         </div>
