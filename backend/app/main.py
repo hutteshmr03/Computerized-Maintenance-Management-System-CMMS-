@@ -1254,7 +1254,7 @@ def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
         menu.append("assets")
     if any(p.startswith("transfer.") for p in perms):
         menu.append("transfers")
-    if any(p.startswith("job.") or p.startswith("wo.") or p.startswith("pm.") or p.startswith("bd.") or p.startswith("plan.") for p in perms):
+    if any(p.startswith("job.") or p.startswith("wo.") or p.startswith("pm.") or p.startswith("bd.") or p.startswith("plan.") or p.startswith("workforce.") for p in perms):
         menu.append("jobs")
     if any(p.startswith("part.") for p in perms):
         menu.append("parts")
@@ -4045,9 +4045,7 @@ class ShiftIn(BaseModel):
 
 
 @app.post("/api/shifts", status_code=201)
-def create_shift(body: ShiftIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer"):
-        raise HTTPException(403, "Not authorized to manage plant shifts.")
+def create_shift(body: ShiftIn, db: Session = Depends(get_db), user: m.User = Depends(require("workforce.manage"))):
     code = body.code.strip().upper()
     if not code or not body.name.strip():
         raise HTTPException(422, "Shift code and name are required.")
@@ -4185,14 +4183,15 @@ def update_technician_profile(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    is_manager = user.role in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer")
+    user_perms = set(get_user_permissions(user, db))
+    is_manager = user.role == "super_admin" or "*" in user_perms or "workforce.manage" in user_perms
     is_self = user.id == user_id
     if not is_manager and not is_self:
         raise HTTPException(403, "Not authorized to edit technician profile.")
     if not is_manager and is_self and any(
         v is not None for v in (body.employee_code, body.primary_trade, body.skills, body.certifications, body.shift_id, body.hourly_rate)
     ):
-        raise HTTPException(403, "Technicians may only update their own availability or phone.")
+        raise HTTPException(403, "You may only update your own availability or phone.")
 
     target_user = load_in_tenant(db, m.User, user_id, user)
     if body.shift_id:
@@ -4281,11 +4280,9 @@ def assign_technician_to_job(
     job_id: int,
     body: AssignmentIn,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("workforce.dispatch")),
 ):
     """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
-        raise HTTPException(403, "Not authorized to assign technicians.")
     job = load_in_tenant(db, m.Job, job_id, user)
     tech_user = _load_assignable_user(db, body.user_id, user)
     if body.shift_id:
@@ -7327,6 +7324,8 @@ def ensure_builtin_roles(db: Session):
         "calibration.view",
         "part.view",
         "job.view",
+        "workforce.manage",
+        "workforce.dispatch",
     )
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))

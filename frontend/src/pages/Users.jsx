@@ -45,6 +45,10 @@ export const PRIVILEGE_GROUPS_FALLBACK = {
     "job.review",
     "job.close",
   ],
+  "Workforce & Shifts": [
+    "workforce.manage",
+    "workforce.dispatch",
+  ],
   "Preventive Maintenance (PM)": [
     "plan.view",
     "plan.manage",
@@ -105,6 +109,8 @@ export const PRIVILEGE_LABELS = {
   "job.loto_sign": "Sign Safety (LOTO) Permits",
   "job.review": "Review Completed Work",
   "job.close": "Close & Sign Off Work Orders",
+  "workforce.manage": "Manage Technician Profiles & Shifts",
+  "workforce.dispatch": "Dispatch Work Orders to Technicians",
   "plan.view": "View PM Plans",
   "plan.manage": "Create & Edit PM Plans",
   "part.view": "View Spare Parts & Stock",
@@ -149,6 +155,8 @@ export const PRIVILEGE_DESCRIPTIONS = {
   "job.loto_sign": "Sign Lockout/Tagout (LOTO) safety permits",
   "job.review": "Review completed maintenance work",
   "job.close": "Sign off and close work orders",
+  "workforce.manage": "Edit technician profiles, skills, rates & factory shifts",
+  "workforce.dispatch": "Assign and dispatch work orders to technicians",
   "plan.view": "View preventive maintenance plans",
   "plan.manage": "Create & configure PM trigger rules",
   "part.view": "View spare parts stock & bin locations",

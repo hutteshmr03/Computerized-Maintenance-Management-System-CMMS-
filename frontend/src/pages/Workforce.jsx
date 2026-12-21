@@ -14,9 +14,10 @@ const AVAIL_META = {
 const TRADES = ['Mechanical', 'Electrical & PLC', 'Hydraulics', 'Instrumentation', 'Welding', 'HVAC', 'Multi-Skill']
 
 export default function Workforce() {
-  const { user } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
-  const canManage = ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer'].includes(user?.role)
+  const canManage = can('workforce.manage')
+  const canDispatch = can('workforce.dispatch')
 
   const { data: techs, error, loading, reload } = useLoad(() => api.get('/api/technicians'), [])
   const { data: shifts, reload: reloadShifts } = useLoad(() => api.get('/api/shifts'), [])
@@ -336,7 +337,7 @@ export default function Workforce() {
                       )}
                     </td>
                     <td style={{ textAlign: 'right' }}>
-                      {canManage && (
+                      {canDispatch && (
                         <button
                           type="button"
                           className="bt p"
