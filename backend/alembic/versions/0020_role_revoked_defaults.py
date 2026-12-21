@@ -1,6 +1,6 @@
 """Add revoked_defaults JSON column to custom_roles so Admin edits persist.
 
-Revision ID: 0020_custom_role_revoked_defaults
+Revision ID: 0020_role_revoked_defaults
 Revises: 0019_asset_details_privilege
 Create Date: 2026-12-21 15:00:00.000000
 
@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0020_custom_role_revoked_defaults"
+revision = "0020_role_revoked_defaults"
 down_revision = "0019_asset_details_privilege"
 branch_labels = None
 depends_on = None
