@@ -189,6 +189,11 @@ for (const cfg of MATRIX) {
 
         // Check Breakdowns modal fixed-grid responsiveness and table card fit when visiting /breakdowns
         if (route === '/breakdowns') {
+          const bdTab = page.getByRole('tab', { name: /breakdown/i }).first()
+          if (await bdTab.count()) {
+            await bdTab.click()
+            await waitForPageSettled(page)
+          }
           if (cfg.width >= 1024) {
             await assertBreakdownsTableFits(page, `${acc.role} @ ${cfg.width}x${cfg.height} (${cfg.colorScheme})`)
           }
@@ -281,7 +286,7 @@ for (const colorScheme of ['light', 'dark']) {
 
     for (const width of [1536, 1366, 1280, 1180, 1024]) {
       await page.setViewportSize({ width, height: 850 })
-      await page.goto('/breakdowns', { waitUntil: 'networkidle' })
+      await page.goto('/breakdowns?tab=breakdowns', { waitUntil: 'networkidle' })
       await waitForPageSettled(page)
       await assertBreakdownsTableFits(page, `${width}px (${colorScheme})`)
       const docOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)

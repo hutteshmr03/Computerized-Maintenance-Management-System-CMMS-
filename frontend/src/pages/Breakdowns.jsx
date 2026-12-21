@@ -36,7 +36,7 @@ function toDatetimeLocal(isoStr) {
   return clean.slice(0, 16)
 }
 
-export default function Breakdowns({ initialTab = 'breakdowns' }) {
+export default function Breakdowns({ initialTab = 'requests' }) {
   const { user } = useAuth()
   const toast = useToast()
   const [params, setParams] = useSearchParams()
@@ -46,11 +46,11 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
   const actionParam = params.get('action') || ''
   const tabParam = params.get('tab') || ''
 
-  const [activeTab, setActiveTab] = useState(() =>
-    initialTab === 'requests' || tabParam === 'requests' || actionParam === 'new' || preselectedAssetId
-      ? 'requests'
-      : 'breakdowns'
-  )
+  const [activeTab, setActiveTab] = useState(() => {
+    if (tabParam === 'requests' || actionParam === 'new' || preselectedAssetId) return 'requests'
+    if (tabParam === 'breakdowns') return 'breakdowns'
+    return initialTab === 'breakdowns' ? 'breakdowns' : 'requests'
+  })
 
   const [data, setData] = useState({ summary: {}, items: [] })
   const [failureCodes, setFailureCodes] = useState([])
@@ -73,7 +73,7 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
     } else if (tabParam === 'breakdowns') {
       setActiveTab('breakdowns')
     } else {
-      setActiveTab(initialTab === 'requests' ? 'requests' : 'breakdowns')
+      setActiveTab(initialTab === 'breakdowns' ? 'breakdowns' : 'requests')
     }
   }, [initialTab, tabParam, actionParam, preselectedAssetId])
 
@@ -121,8 +121,8 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
     const nextParams = new URLSearchParams(params)
     nextParams.delete('action')
     nextParams.delete('asset_id')
-    if (nextTab === 'requests') {
-      nextParams.set('tab', 'requests')
+    if (nextTab === 'breakdowns') {
+      nextParams.set('tab', 'breakdowns')
     } else {
       nextParams.delete('tab')
     }
@@ -177,25 +177,12 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
         </div>
       </div>
 
-      {/* Unified Tabs: Breakdown & RCA (Default) + Operator Requests */}
+      {/* Unified Tabs: Operator Requests (Default) + Breakdown & RCA */}
       <div
         className="tb bd-tabs"
         role="tablist"
         aria-label="Breakdowns and Operator Requests sections"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'breakdowns'}
-          onClick={() => handleTabChange('breakdowns')}
-          className={`bd-tab-btn ${activeTab === 'breakdowns' ? 'active' : ''}`}
-        >
-          <span>Breakdown &amp; RCA</span>
-          <span className="bd-tab-count">
-            {sum.total_breakdowns ?? (data.items || []).length}
-          </span>
-        </button>
-
         <button
           type="button"
           role="tab"
@@ -206,6 +193,19 @@ export default function Breakdowns({ initialTab = 'breakdowns' }) {
           <span>Operator Requests</span>
           <span className={`bd-tab-count ${reqCounts.pending > 0 ? 'pending' : ''}`}>
             {reqCounts.pending > 0 ? `${reqCounts.pending} Pending` : reqCounts.total}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'breakdowns'}
+          onClick={() => handleTabChange('breakdowns')}
+          className={`bd-tab-btn ${activeTab === 'breakdowns' ? 'active' : ''}`}
+        >
+          <span>Breakdown &amp; RCA</span>
+          <span className="bd-tab-count">
+            {sum.total_breakdowns ?? (data.items || []).length}
           </span>
         </button>
       </div>
