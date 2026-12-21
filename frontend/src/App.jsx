@@ -220,7 +220,6 @@ const SIDEBAR_GROUPS = [
       { to: '/breakdowns', label: 'Breakdowns & Requests', icon: 'breakdowns', menuKeys: ['jobs', 'assets', 'reports'], matchPrefixes: ['/breakdowns', '/requests'] },
       { to: '/plans', label: 'PM Plans & Calendar', icon: 'plans', menuKey: 'jobs' },
       { to: '/workforce', label: 'Workforce & Shifts', icon: 'workforce', menuKeys: ['jobs', 'users'] },
-      { to: '/scan', label: 'Scan QR', icon: 'scan', menuKeys: ['assets', 'jobs'] },
     ],
   },
   {
