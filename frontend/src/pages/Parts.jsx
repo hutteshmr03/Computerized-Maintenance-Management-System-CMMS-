@@ -851,9 +851,9 @@ export default function Parts() {
       {/* INTER-WAREHOUSE STOCK TRANSFER MODAL */}
       {transferModal && (
         <Modal title="Transfer Spare Parts Between Warehouses" onClose={() => setTransferModal(false)}>
-          <form onSubmit={handleTransfer} className="stack">
+          <form onSubmit={handleTransfer} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <ErrorNote error={err} />
-            <div className="field">
+            <div className="field" style={{ marginBottom: 0 }}>
               <label>Spare Part *</label>
               <select required value={tf.part_id} onChange={(e) => setTf({ ...tf, part_id: e.target.value })}>
                 {allParts.map((p) => (
@@ -861,8 +861,8 @@ export default function Parts() {
                 ))}
               </select>
             </div>
-            <div className="grid2">
-              <div className="field">
+            <div className="grid2" style={{ gap: '12px' }}>
+              <div className="field" style={{ marginBottom: 0 }}>
                 <label>From Warehouse *</label>
                 <select required value={tf.from_warehouse_id} onChange={(e) => setTf({ ...tf, from_warehouse_id: e.target.value })}>
                   {allWarehouses.map((w) => (
@@ -870,7 +870,7 @@ export default function Parts() {
                   ))}
                 </select>
               </div>
-              <div className="field">
+              <div className="field" style={{ marginBottom: 0 }}>
                 <label>To Warehouse *</label>
                 <select required value={tf.to_warehouse_id} onChange={(e) => setTf({ ...tf, to_warehouse_id: e.target.value })}>
                   {allWarehouses.map((w) => (
@@ -878,20 +878,16 @@ export default function Parts() {
                   ))}
                 </select>
               </div>
-              <div className="field">
-                <label>Quantity to Transfer *</label>
-                <input type="number" min="1" required value={tf.qty} onChange={(e) => setTf({ ...tf, qty: e.target.value })} />
-              </div>
-              <div className="field">
-                <label>Destination Bin Code</label>
-                <input type="text" value={tf.bin_code} onChange={(e) => setTf({ ...tf, bin_code: e.target.value })} />
-              </div>
             </div>
-            <div className="field">
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label>Quantity to Transfer *</label>
+              <input type="number" min="1" required value={tf.qty} onChange={(e) => setTf({ ...tf, qty: e.target.value })} />
+            </div>
+            <div className="field" style={{ marginBottom: 0 }}>
               <label>Transfer Note</label>
               <input type="text" placeholder="e.g. Shift stock to Plant B" value={tf.notes} onChange={(e) => setTf({ ...tf, notes: e.target.value })} />
             </div>
-            <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
               <button type="button" className="bt" onClick={() => setTransferModal(false)}>Cancel</button>
               <button type="submit" className="bt p">Execute Transfer</button>
             </div>
