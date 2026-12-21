@@ -209,7 +209,7 @@ const SIDEBAR_GROUPS = [
       { to: '/assets', label: 'Assets', icon: 'assets', menuKey: 'assets', matchPrefixes: ['/assets', '/hierarchy'] },
       { to: '/transfers', label: 'Assets Transfer', icon: 'transfers', menuKey: 'transfers' },
       { to: '/calibration', label: 'Calibration', icon: 'calibration', menuKey: 'calibration' },
-      { to: '/documents', label: 'Documents & SOPs', icon: 'documents', menuKeys: ['assets', 'calibration', 'audit'] },
+      { to: '/documents', label: 'Documents & SOPs', icon: 'documents', requiredPerms: ['doc.view', 'doc.manage', 'sop.approve'] },
     ],
   },
   {

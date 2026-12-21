@@ -235,15 +235,15 @@ def decode_token_user_id(token: str | None) -> int | None:
 PERMISSIONS = {
     "admin": {"*"},  # all permissions
     "super_admin": {"*"},  # backward compatibility alias
-    "plant_head": {"report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view", "workforce.dispatch"},
-    "maintenance_manager": {"asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view", "workforce.manage", "workforce.dispatch"},
-    "maintenance_engineer": {"asset.view", "asset.details", "asset.transfer", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "calibration.view", "workforce.dispatch"},
-    "technician": {"job.create", "job.send", "job.work", "job.view", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log"},
+    "plant_head": {"report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view", "workforce.dispatch", "doc.view", "sop.approve"},
+    "maintenance_manager": {"asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view", "workforce.manage", "workforce.dispatch", "doc.view", "doc.manage", "sop.approve"},
+    "maintenance_engineer": {"asset.view", "asset.details", "asset.transfer", "job.create", "job.send", "job.decide", "job.view", "job.work", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "calibration.view", "workforce.dispatch", "doc.view", "doc.manage"},
+    "technician": {"job.create", "job.send", "job.work", "job.view", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log", "doc.view"},
     "store_manager": {"part.manage", "part.view", "procurement.manage", "procurement.view", "procurement.receive"},
-    "production_manager": {"job.create", "job.send", "job.view", "asset.view", "downtime.view", "plan.view"},
+    "production_manager": {"job.create", "job.send", "job.view", "asset.view", "downtime.view", "plan.view", "doc.view"},
     "purchase_manager": {"procurement.view", "procurement.approve", "procurement.order", "contract.view"},
-    "quality_manager": {"calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"},
-    "auditor": {"report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view"},
+    "quality_manager": {"calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view", "doc.view", "doc.manage", "sop.approve"},
+    "auditor": {"report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view", "doc.view"},
 }
 
 MENUS = {
@@ -310,6 +310,11 @@ PRIVILEGE_GROUPS = {
         "calibration.view",
         "calibration.manage",
     ],
+    "Documents & SOPs": [
+        "doc.view",
+        "doc.manage",
+        "sop.approve",
+    ],
     "Service Contracts & SLAs": [
         "contract.view",
         "contract.manage",
@@ -364,22 +369,22 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "plant_head",
         "display_name": "Plant Head",
-        "privileges": ["report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view", "workforce.dispatch"],
+        "privileges": ["report.view", "kpi.view", "oee.view", "asset.view", "asset.details", "job.view", "plan.view", "audit.view", "calibration.view", "contract.view", "downtime.view", "workforce.dispatch", "doc.view", "sop.approve"],
     },
     {
         "name": "maintenance_manager",
         "display_name": "Maintenance Manager",
-        "privileges": ["asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view", "workforce.manage", "workforce.dispatch"],
+        "privileges": ["asset.create", "asset.view", "asset.details", "asset.transfer", "transfer.decide", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "contract.view", "report.view", "audit.view", "user.view", "calibration.view", "workforce.manage", "workforce.dispatch", "doc.view", "doc.manage", "sop.approve"],
     },
     {
         "name": "maintenance_engineer",
         "display_name": "Maintenance Engineer",
-        "privileges": ["asset.transfer", "asset.view", "asset.details", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "calibration.view", "workforce.dispatch"],
+        "privileges": ["asset.transfer", "asset.view", "asset.details", "job.create", "job.send", "job.approve", "job.work", "job.view", "plan.view", "plan.manage", "reading.view", "reading.log", "part.manage", "part.view", "calibration.view", "workforce.dispatch", "doc.view", "doc.manage"],
     },
     {
         "name": "technician",
         "display_name": "Technician",
-        "privileges": ["job.create", "job.send", "job.work", "job.view", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log"],
+        "privileges": ["job.create", "job.send", "job.work", "job.view", "asset.view", "asset.details", "plan.view", "reading.view", "reading.log", "doc.view"],
     },
     {
         "name": "store_manager",
@@ -389,7 +394,7 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "production_manager",
         "display_name": "Production Manager",
-        "privileges": ["job.create", "job.send", "job.view", "asset.view", "downtime.view", "plan.view"],
+        "privileges": ["job.create", "job.send", "job.view", "asset.view", "downtime.view", "plan.view", "doc.view"],
     },
     {
         "name": "purchase_manager",
@@ -399,12 +404,12 @@ DEFAULT_BUILTIN_ROLES = [
     {
         "name": "quality_manager",
         "display_name": "Quality Manager",
-        "privileges": ["calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view"],
+        "privileges": ["calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "plan.view", "doc.view", "doc.manage", "sop.approve"],
     },
     {
         "name": "auditor",
         "display_name": "Auditor",
-        "privileges": ["report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view"],
+        "privileges": ["report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view", "doc.view"],
     },
 ]
 

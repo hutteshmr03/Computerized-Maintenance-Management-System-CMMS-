@@ -1266,6 +1266,8 @@ def get_user_menu(u: m.User, db: Session | None = None) -> list[str]:
         menu.append("audit")
     if any(p.startswith("calibration.") for p in perms):
         menu.append("calibration")
+    if any(p.startswith("doc.") or p.startswith("sop.") for p in perms):
+        menu.append("documents")
     if any(p.startswith("user.") for p in perms):
         menu.append("users")
     if u.role == "admin" and "user.manage" in perms:
@@ -6062,7 +6064,7 @@ def sensor_alert_action(
 
 # ---------------------------------------------------------------- DOCUMENT MANAGEMENT (Version History)
 @app.get("/api/assets/{asset_id}/documents")
-def list_asset_documents(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_asset_documents(asset_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("doc.view"))):
     load_in_tenant(db, m.Asset, asset_id, user)
     docs = db.scalars(tenant_scope(select(m.AssetDocument).where(m.AssetDocument.asset_id == asset_id), m.AssetDocument, user).order_by(m.AssetDocument.uploaded_at.desc())).all()
     return [
@@ -6237,7 +6239,7 @@ def list_all_documents(
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("doc.view")),
 ):
     """SCR-053: Plant-wide Document Register across all equipment manuals, certificates, and schematics."""
     ensure_sops_seeded(db)
@@ -6314,7 +6316,7 @@ def upload_central_document(
     user: m.User = Depends(current_user),
 ):
     perms = get_user_permissions(user, db)
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager") and "doc.manage" not in perms and "*" not in perms:
+    if "doc.manage" not in perms and "*" not in perms:
         raise HTTPException(403, "Not authorized to upload controlled documents.")
     asset = load_in_tenant(db, m.Asset, asset_id, user)
 
@@ -6345,7 +6347,7 @@ def list_sops(
     category: str = "",
     asset_id: int | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("doc.view")),
 ):
     """SCR-054: List Standard Operating Procedures (SOPs)."""
     ensure_sops_seeded(db)
@@ -6397,7 +6399,8 @@ class SOPIn(BaseModel):
 
 @app.post("/api/sops", status_code=201)
 def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager"):
+    perms = get_user_permissions(user, db)
+    if "doc.manage" not in perms and "*" not in perms:
         raise HTTPException(403, "Not authorized to author SOPs.")
     code = body.sop_code.strip().upper()
     if not code or not body.title.strip():
@@ -6436,7 +6439,7 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
 
 
 @app.get("/api/sops/{sop_id}/versions")
-def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("doc.view"))):
     """Return immutable revision history snapshots for a controlled SOP."""
     sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
     rows = db.scalars(
@@ -6477,11 +6480,12 @@ def sop_workflow_action(
     user: m.User = Depends(current_user),
 ):
     sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
+    perms = get_user_permissions(user, db)
     now = utcnow()
     esig = None
     if action == "approve":
-        if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager", "plant_head"):
-            raise HTTPException(403, "Only Maintenance Manager, Quality Manager, Plant Head, or Admin can approve SOPs.")
+        if "sop.approve" not in perms and "*" not in perms:
+            raise HTTPException(403, "Not authorized to approve SOPs.")
         esig = verify_and_record_esig(
             db,
             user,
@@ -6497,7 +6501,7 @@ def sop_workflow_action(
         sop.approved_at = now
         _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
     elif action == "revise":
-        if user.role not in ("admin", "super_admin", "maintenance_manager", "maintenance_engineer", "quality_manager"):
+        if "doc.manage" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to revise SOPs.")
         existing_cur = db.scalar(
             select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
@@ -6516,7 +6520,7 @@ def sop_workflow_action(
         sop.approved_at = None
         _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
     elif action == "archive":
-        if user.role not in ("admin", "super_admin", "maintenance_manager", "quality_manager"):
+        if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to archive SOPs.")
         sop.status = "archived"
         _snapshot_sop_version(db, sop, change_notes=f"Archived v{sop.version} by {user.name}")
@@ -7326,6 +7330,9 @@ def ensure_builtin_roles(db: Session):
         "job.view",
         "workforce.manage",
         "workforce.dispatch",
+        "doc.view",
+        "doc.manage",
+        "sop.approve",
     )
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))

@@ -36,10 +36,10 @@ function fmtSize(bytes) {
 }
 
 export default function Documents() {
-  const { user } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
-  const canUpload = ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer', 'quality_manager'].includes(user?.role)
-  const canApproveSop = ['admin', 'super_admin', 'maintenance_manager', 'quality_manager', 'plant_head'].includes(user?.role)
+  const canUpload = can('doc.manage')
+  const canApproveSop = can('sop.approve')
 
   const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
   const { data: sops, reload: reloadSops } = useLoad(() => api.get('/api/sops'), [])

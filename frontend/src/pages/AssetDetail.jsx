@@ -251,7 +251,7 @@ export default function AssetDetail() {
           <div className="card stack ad-tab-card">
             <div className="ad-card-head">
               <h3>Attached Manuals, CE Certificates & Schematics</h3>
-              {can('asset.create') && (
+              {can('doc.manage') && (
                 <button className="small primary" onClick={() => setShowUploadDoc(true)}>
                   + Upload Document
                 </button>

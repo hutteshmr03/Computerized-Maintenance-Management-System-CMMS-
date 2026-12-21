@@ -1,0 +1,264 @@
+"""Tests for granular doc.view, doc.manage, and sop.approve RBAC permissions."""
+import uuid
+
+from sqlalchemy import select
+
+from conftest import login
+from app import models as m
+from app.db import SessionLocal
+from app.main import ensure_builtin_roles
+from app.security import hash_password
+
+PDF_BYTES = b"%PDF-1.4\n%Document RBAC test payload\n"
+
+
+def _make_asset(client, headers, prefix: str) -> int:
+    loc_id = client.get("/api/locations", headers=headers).json()[0]["id"]
+    assets = client.get("/api/assets", headers=headers).json()
+    parent_id = next((a["id"] for a in assets if a.get("tier") == "system"), None)
+    tag = uuid.uuid4().hex[:6]
+    payload = {"name": f"{prefix} Asset {tag}", "location_id": loc_id, "criticality": "B"}
+    if parent_id:
+        payload["parent_id"] = parent_id
+    res = client.post("/api/assets", headers=headers, json=payload)
+    assert res.status_code == 201, res.text
+    return res.json()["id"]
+
+
+def test_document_sop_privileges_in_editor_and_builtin_defaults(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    priv_res = client.get("/api/roles/privileges", headers=admin)
+    assert priv_res.status_code == 200, priv_res.text
+    privs = priv_res.json()
+    assert "Documents & SOPs" in privs
+    assert privs["Documents & SOPs"] == ["doc.view", "doc.manage", "sop.approve"]
+
+    roles = {r["name"]: set(r["privileges"]) for r in client.get("/api/roles", headers=admin).json()}
+    for rname in ("maintenance_manager", "quality_manager"):
+        assert {"doc.view", "doc.manage", "sop.approve"}.issubset(roles[rname])
+    assert {"doc.view", "doc.manage"}.issubset(roles["maintenance_engineer"])
+    assert "sop.approve" not in roles["maintenance_engineer"]
+    assert {"doc.view", "sop.approve"}.issubset(roles["plant_head"])
+    assert "doc.manage" not in roles["plant_head"]
+    for rname in ("technician", "production_manager", "auditor"):
+        assert "doc.view" in roles[rname]
+        assert "doc.manage" not in roles[rname]
+        assert "sop.approve" not in roles[rname]
+    for rname in ("store_manager", "purchase_manager"):
+        assert "doc.view" not in roles[rname]
+        assert "doc.manage" not in roles[rname]
+        assert "sop.approve" not in roles[rname]
+
+
+def test_document_sop_builtin_roles_behavior(client):
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    engineer = login(client, "engineer@cmms.test", "Engineer@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    plant_head = login(client, "planthead@cmms.test", "PlantHead@123")
+    quality = login(client, "quality@cmms.test", "Quality@123")
+    store = login(client, "store@cmms.test", "Store@123")
+    purchase = login(client, "purchase@cmms.test", "Purchase@123")
+
+    asset_id = _make_asset(client, manager, "DocPerms")
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # Store & Purchase managers cannot view documents/SOPs by default
+    for hdr in (store, purchase):
+        assert client.get("/api/documents", headers=hdr).status_code == 403
+        assert client.get("/api/sops", headers=hdr).status_code == 403
+        assert client.get(f"/api/assets/{asset_id}/documents", headers=hdr).status_code == 403
+
+    # Technician can view documents/SOPs/versions, cannot upload/author/approve/revise
+    assert client.get("/api/documents", headers=tech).status_code == 200
+    assert client.get(f"/api/assets/{asset_id}/documents", headers=tech).status_code == 200
+    sops_list = client.get("/api/sops", headers=tech)
+    assert sops_list.status_code == 200
+    seed_sop_id = sops_list.json()[0]["id"]
+    assert client.get(f"/api/sops/{seed_sop_id}/versions", headers=tech).status_code == 200
+    assert (
+        client.post(
+            "/api/documents",
+            headers=tech,
+            data={"asset_id": str(asset_id), "title": "Tech Blocked"},
+            files={"file": ("t.pdf", PDF_BYTES, "application/pdf")},
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/sops", headers=tech, json={"sop_code": f"SOP-T-{tag}", "title": "Blocked"}).status_code == 403
+
+    # Engineer: can upload + author + revise, cannot approve or archive
+    up_eng = client.post(
+        "/api/documents",
+        headers=engineer,
+        data={"asset_id": str(asset_id), "title": f"Eng Manual {tag}", "doc_type": "manual"},
+        files={"file": ("eng.pdf", PDF_BYTES, "application/pdf")},
+    )
+    assert up_eng.status_code == 201, up_eng.text
+    sop_eng = client.post(
+        "/api/sops",
+        headers=engineer,
+        json={"sop_code": f"SOP-E-{tag}", "title": f"Eng SOP {tag}", "asset_id": asset_id},
+    )
+    assert sop_eng.status_code == 201, sop_eng.text
+    sop_id = sop_eng.json()["id"]
+    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={"signature_password": "Engineer@123"}).status_code == 403
+    assert client.post(f"/api/sops/{sop_id}/action/archive", headers=engineer, json={}).status_code == 403
+
+    # Plant head: can view + approve SOP, cannot upload doc or author/revise SOP
+    assert client.get("/api/documents", headers=plant_head).status_code == 200
+    assert (
+        client.post(
+            "/api/documents",
+            headers=plant_head,
+            data={"asset_id": str(asset_id), "title": "PH Blocked"},
+            files={"file": ("ph.pdf", PDF_BYTES, "application/pdf")},
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/sops", headers=plant_head, json={"sop_code": f"SOP-PH-{tag}", "title": "PH Blocked"}).status_code == 403
+    app_ph = client.post(
+        f"/api/sops/{sop_id}/action/approve",
+        headers=plant_head,
+        json={"signature_password": "PlantHead@123", "signature_meaning": "Plant Head SOP sign-off"},
+    )
+    assert app_ph.status_code == 200, app_ph.text
+    assert client.post(f"/api/sops/{sop_id}/action/revise", headers=plant_head, json={}).status_code == 403
+
+    # Engineer revises approved SOP -> draft
+    assert client.post(f"/api/sops/{sop_id}/action/revise", headers=engineer, json={}).status_code == 200
+
+    # Quality manager can upload, approve, and archive
+    up_qa = client.post(
+        f"/api/assets/{asset_id}/documents",
+        headers=quality,
+        data={"title": f"QA Cert {tag}", "doc_type": "ce_certificate"},
+        files={"file": ("qa.pdf", PDF_BYTES, "application/pdf")},
+    )
+    assert up_qa.status_code == 201, up_qa.text
+    assert (
+        client.post(
+            f"/api/sops/{sop_id}/action/approve",
+            headers=quality,
+            json={"signature_password": "Quality@123", "signature_meaning": "QA SOP sign-off"},
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/sops/{sop_id}/action/archive", headers=quality, json={}).status_code == 200
+
+
+def test_document_sop_custom_roles_and_live_role_editor_toggle(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    tag = uuid.uuid4().hex[:6].upper()
+    asset_id = _make_asset(client, admin, f"CustomDoc-{tag}")
+
+    r_view_name = f"doc_viewer_{tag.lower()}"
+    r_mgr_name = f"doc_author_{tag.lower()}"
+    r_view = client.post("/api/roles", headers=admin, json={"name": r_view_name, "display_name": "Doc Viewer", "privileges": ["doc.view"]})
+    r_mgr = client.post("/api/roles", headers=admin, json={"name": r_mgr_name, "display_name": "Doc Author", "privileges": ["doc.view", "doc.manage"]})
+    assert r_view.status_code == 201 and r_mgr.status_code == 201
+    r_view_id = r_view.json()["id"]
+
+    u_view_email = f"{r_view_name}@cmms.test"
+    u_mgr_email = f"{r_mgr_name}@cmms.test"
+    with SessionLocal() as db:
+        for em, rn in ((u_view_email, r_view_name), (u_mgr_email, r_mgr_name)):
+            db.add(
+                m.User(
+                    name=rn,
+                    full_name=rn,
+                    username=rn,
+                    email=em,
+                    password_hash=hash_password("CustomDocPass@123"),
+                    role=rn,
+                    organization_id=1,
+                    site_id=1,
+                    status="active",
+                )
+            )
+        db.commit()
+
+    hdr_view = login(client, u_view_email, "CustomDocPass@123")
+    hdr_mgr = login(client, u_mgr_email, "CustomDocPass@123")
+
+    assert "documents" in client.get("/api/me", headers=hdr_view).json()["menu"]
+    assert client.get("/api/documents", headers=hdr_view).status_code == 200
+    assert client.get("/api/sops", headers=hdr_view).status_code == 200
+    assert (
+        client.post(
+            "/api/documents",
+            headers=hdr_view,
+            data={"asset_id": str(asset_id), "title": "Blocked Upload"},
+            files={"file": ("v.pdf", PDF_BYTES, "application/pdf")},
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/sops", headers=hdr_view, json={"sop_code": f"SOP-CV-{tag}", "title": "Blocked SOP"}).status_code == 403
+
+    # doc.view + doc.manage: can upload and author SOP, cannot approve
+    assert (
+        client.post(
+            "/api/documents",
+            headers=hdr_mgr,
+            data={"asset_id": str(asset_id), "title": f"Author Doc {tag}"},
+            files={"file": ("a.pdf", PDF_BYTES, "application/pdf")},
+        ).status_code
+        == 201
+    )
+    sop_res = client.post("/api/sops", headers=hdr_mgr, json={"sop_code": f"SOP-CM-{tag}", "title": f"Author SOP {tag}"})
+    assert sop_res.status_code == 201
+    sop_id = sop_res.json()["id"]
+    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=hdr_mgr, json={"signature_password": "CustomDocPass@123"}).status_code == 403
+
+    # Toggling checkboxes in Role Editor immediately grants doc.manage + sop.approve and can revoke doc.view
+    assert client.put(f"/api/roles/{r_view_id}", headers=admin, json={"privileges": ["doc.view", "doc.manage", "sop.approve"]}).status_code == 200
+    assert (
+        client.post(
+            "/api/documents",
+            headers=hdr_view,
+            data={"asset_id": str(asset_id), "title": f"Toggled Upload {tag}"},
+            files={"file": ("tg.pdf", PDF_BYTES, "application/pdf")},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/api/sops/{sop_id}/action/approve",
+            headers=hdr_view,
+            json={"signature_password": "CustomDocPass@123", "signature_meaning": "Toggled Approver"},
+        ).status_code
+        == 200
+    )
+
+    assert client.put(f"/api/roles/{r_view_id}", headers=admin, json={"privileges": []}).status_code == 200
+    assert client.get("/api/documents", headers=hdr_view).status_code == 403
+    assert client.get("/api/sops", headers=hdr_view).status_code == 403
+
+
+def test_existing_db_builtin_roles_sync_doc_sop_permissions(client):
+    with SessionLocal() as db:
+        for role_name in ("maintenance_manager", "maintenance_engineer", "plant_head", "technician", "quality_manager"):
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == role_name))
+            assert row is not None
+            row.privileges = [
+                p for p in (row.privileges or []) if p not in ("doc.view", "doc.manage", "sop.approve")
+            ]
+        db.commit()
+
+        ensure_builtin_roles(db)
+
+        mgr = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "maintenance_manager"))
+        eng = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "maintenance_engineer"))
+        ph = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "plant_head"))
+        tech = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "technician"))
+        qa = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "quality_manager"))
+        store = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "store_manager"))
+
+        assert {"doc.view", "doc.manage", "sop.approve"}.issubset(set(mgr.privileges or []))
+        assert {"doc.view", "doc.manage"}.issubset(set(eng.privileges or []))
+        assert "sop.approve" not in (eng.privileges or [])
+        assert {"doc.view", "sop.approve"}.issubset(set(ph.privileges or []))
+        assert "doc.manage" not in (ph.privileges or [])
+        assert "doc.view" in (tech.privileges or [])
+        assert "doc.manage" not in (tech.privileges or [])
+        assert {"doc.view", "doc.manage", "sop.approve"}.issubset(set(qa.privileges or []))
+        assert "doc.view" not in (store.privileges or [])
