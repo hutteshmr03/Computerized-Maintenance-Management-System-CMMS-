@@ -190,7 +190,7 @@ export default function Calibration() {
   const dueSoonCount = (calibrations || []).filter((c) => c.due_soon || c.overdue).length
 
   return (
-    <div>
+    <div className="page-calibration">
       <div className="page-head">
         <div>
           <h1>Calibration Management</h1>
@@ -210,16 +210,16 @@ export default function Calibration() {
       </div>
 
       {/* Filter Toolbar */}
-      <div className="card tb" style={{ marginBottom: '14px', alignItems: 'center', gap: '16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <label htmlFor="filter-asset" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', whiteSpace: 'nowrap' }}>
+      <div className="card tb cal-toolbar">
+        <div className="cal-filter-group">
+          <label htmlFor="filter-asset" className="cal-filter-label">
             Filter by Asset:
           </label>
           <select
             id="filter-asset"
             value={selectedAsset}
             onChange={(e) => setSelectedAsset(e.target.value)}
-            style={{ width: 'auto', minWidth: '220px' }}
+            className="cal-asset-select"
           >
             <option value="">All Assets ({assets?.length || 0})</option>
             {(assets || []).map((a) => (
@@ -230,12 +230,11 @@ export default function Calibration() {
           </select>
         </div>
 
-        <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', gap: '6px', fontSize: '13px', margin: 0 }}>
+        <label className="cal-due-toggle">
           <input
             type="checkbox"
             checked={filterDueSoon}
             onChange={(e) => setFilterDueSoon(e.target.checked)}
-            style={{ width: 'auto', minHeight: 0, margin: 0 }}
           />
           <span>
             Show only due within 30 days
@@ -260,18 +259,28 @@ export default function Calibration() {
       )}
 
       {filtered.length > 0 && (
-        <div className="card table-wrap" style={{ padding: 0 }}>
-          <table style={{ width: '100%', minWidth: '100%', borderCollapse: 'collapse', tableLayout: 'auto' }}>
+        <div className="card table-wrap cal-table-card">
+          <table className="cal-table">
+            <colgroup>
+              <col />
+              <col />
+              <col />
+              <col />
+              <col />
+              <col />
+              <col />
+              <col />
+            </colgroup>
             <thead>
               <tr>
-                <th style={{ minWidth: 160 }}>Asset</th>
-                <th style={{ whiteSpace: 'nowrap', width: 110 }}>Last Calibrated</th>
-                <th style={{ whiteSpace: 'nowrap', width: 130 }}>Next Due</th>
-                <th style={{ whiteSpace: 'nowrap', width: 120 }}>Certificate No.</th>
-                <th style={{ minWidth: 130, maxWidth: 160 }}>Standard Used</th>
-                <th style={{ width: 90, textAlign: 'center' }}>Result</th>
-                <th style={{ minWidth: 130, maxWidth: 170 }}>Calibrated By</th>
-                <th style={{ minWidth: 200, maxWidth: 280 }}>Notes</th>
+                <th>Asset</th>
+                <th>Last Calibrated</th>
+                <th>Next Due</th>
+                <th>Certificate No.</th>
+                <th>Standard Used</th>
+                <th className="cal-result-col">Result</th>
+                <th>Calibrated By</th>
+                <th>Notes</th>
               </tr>
             </thead>
             <tbody>
@@ -282,36 +291,36 @@ export default function Calibration() {
                     key={c.id}
                     className={isDueSoon ? 'row-due-soon' : ''}
                   >
-                    <td style={{ minWidth: 160, whiteSpace: 'normal' }}>
-                      <Link to={`/assets/${c.asset_id}`} style={{ fontWeight: 600 }}>
+                    <td className="cal-asset-cell">
+                      <Link to={`/assets/${c.asset_id}`} className="cal-asset-link">
                         {c.asset_name}
                       </Link>
-                      <span className="muted small" style={{ marginLeft: '6px' }}>
-                        ({c.asset_code})
-                      </span>
+                      <div className="muted small cal-asset-code">
+                        {c.asset_code}
+                      </div>
                     </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>{fmtDate(c.last_calibrated_date)}</td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <span style={{ fontWeight: isDueSoon ? 600 : 'normal' }}>
+                    <td className="cal-date-cell">{fmtDate(c.last_calibrated_date)}</td>
+                    <td className="cal-due-cell">
+                      <div style={{ fontWeight: isDueSoon ? 600 : 'normal' }}>
                         {fmtDate(c.next_due_date)}
-                      </span>
+                      </div>
                       {c.overdue ? (
-                        <span className="badge red small" style={{ marginLeft: '6px' }}>
+                        <span className="badge red small cal-due-badge">
                           Overdue
                         </span>
                       ) : c.due_soon ? (
-                        <span className="badge amber small" style={{ marginLeft: '6px' }}>
+                        <span className="badge amber small cal-due-badge">
                           Due soon
                         </span>
                       ) : null}
                     </td>
-                    <td style={{ fontFamily: 'monospace', fontSize: '0.88rem', whiteSpace: 'nowrap' }}>
+                    <td className="cal-cert-cell">
                       {c.certificate_number}
                     </td>
-                    <td className="muted small" style={{ minWidth: 130, maxWidth: 160, whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                    <td className="muted small cal-text-cell">
                       {c.standard_used || '—'}
                     </td>
-                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                    <td className="cal-result-col">
                       {c.result === 'pass' && (
                         <span className="badge green small">Pass</span>
                       )}
@@ -325,10 +334,10 @@ export default function Calibration() {
                         <span className="badge grey small">{c.result}</span>
                       )}
                     </td>
-                    <td className="muted small" style={{ minWidth: 130, maxWidth: 170, whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                    <td className="muted small cal-text-cell">
                       {c.calibrated_by}
                     </td>
-                    <td className="muted small" style={{ minWidth: 200, maxWidth: 280, whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.35 }}>
+                    <td className="muted small cal-notes-cell">
                       {c.notes || '—'}
                     </td>
                   </tr>
