@@ -228,7 +228,7 @@ const SIDEBAR_GROUPS = [
     items: [
       { to: '/parts', label: 'Spare Parts & Stores', icon: 'parts', menuKey: 'parts' },
       { to: '/procurement', label: 'Procurement', icon: 'procurement', menuKey: 'procurement' },
-      { to: '/contracts', label: 'Vendors, AMC & Costing', icon: 'contracts', menuKeys: ['procurement', 'reports', 'assets'] },
+      { to: '/contracts', label: 'Vendors, AMC & Costing', icon: 'contracts', requiredPerms: ['contract.view', 'report.view', 'kpi.view', 'contract.manage'] },
     ],
   },
   {
@@ -257,7 +257,7 @@ const ROLE_LABELS = {
 }
 
 function Shell() {
-  const { user, ready, logout, setUser } = useAuth()
+  const { user, ready, logout, can, setUser } = useAuth()
   const loc = useLocation()
   const navigate = useNavigate()
   const toast = useToast()
@@ -435,12 +435,16 @@ function Shell() {
   const userMenus = new Set(user.menu || [])
   const visibleGroups = SIDEBAR_GROUPS.map((g) => ({
     ...g,
-    items: g.items.filter(
-      (item) =>
+    items: g.items.filter((item) => {
+      if (item.requiredPerms) {
+        return item.requiredPerms.some((p) => can(p))
+      }
+      return (
         item.always ||
         (item.menuKey && userMenus.has(item.menuKey)) ||
         (item.menuKeys && item.menuKeys.some((k) => userMenus.has(k)))
-    ),
+      )
+    }),
   })).filter((g) => g.items.length > 0)
 
   const handleToggleSidebar = () => {
