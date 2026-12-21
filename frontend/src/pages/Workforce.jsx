@@ -18,6 +18,7 @@ export default function Workforce() {
   const toast = useToast()
   const canManage = can('workforce.manage')
   const canDispatch = can('workforce.dispatch')
+  const canViewAllWorkforce = canManage || canDispatch
 
   const { data: techs, error, loading, reload } = useLoad(() => api.get('/api/technicians'), [])
   const { data: shifts, reload: reloadShifts } = useLoad(() => api.get('/api/shifts'), [])
@@ -39,12 +40,19 @@ export default function Workforce() {
     reloadJobs()
   }
 
-  const allTechs = techs || []
-  const allShifts = shifts || []
-  const openJobs = (jobs || []).filter((j) => ['created', 'planned', 'sent_for_approval', 'approved', 'in_progress'].includes(j.status))
+  const allTechs = canViewAllWorkforce ? (techs || []) : (techs || []).filter((t) => t.user_id === user?.id)
+  const myShiftIds = new Set(allTechs.map((t) => t.shift_id).filter(Boolean))
+  const allShifts = canViewAllWorkforce ? (shifts || []) : (shifts || []).filter((s) => myShiftIds.has(s.id))
+  const openJobs = (jobs || []).filter(
+    (j) =>
+      ['created', 'planned', 'sent_for_approval', 'approved', 'in_progress'].includes(j.status) &&
+      (canViewAllWorkforce || j.assigned_to === user?.id || (j.assignments || []).some((a) => a.user_id === user?.id))
+  )
 
   const availableCount = allTechs.filter((t) => t.availability === 'available').length
-  const totalOpenAssigned = allTechs.reduce((s, t) => s + (t.open_wo_count || 0), 0)
+  const totalOpenAssigned = canViewAllWorkforce
+    ? allTechs.reduce((s, t) => s + (t.open_wo_count || 0), 0)
+    : openJobs.length
 
   const filteredTechs = allTechs.filter((t) => {
     const q = searchTerm.trim().toLowerCase()
@@ -102,7 +110,9 @@ export default function Workforce() {
         <div className="kp" style={{ borderTopColor: '#d97706' }}>
           <span>Active WO Workload</span>
           <b>{totalOpenAssigned}</b>
-          <div className="small muted">{openJobs.filter((j) => !j.assigned_to).length} unassigned open job(s)</div>
+          <div className="small muted">
+            {canViewAllWorkforce ? `${openJobs.filter((j) => !j.assigned_to).length} unassigned open job(s)` : 'Assigned to you'}
+          </div>
         </div>
       </div>
 
@@ -263,36 +273,40 @@ export default function Workforce() {
 
       {/* TAB 2: SHIFT MANAGEMENT (SCR-036) */}
       {tab === 'shifts' && (
-        <div className="card table-wrap" style={{ padding: 0 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Shift Code</th>
-                <th>Shift Name</th>
-                <th>Timing</th>
-                <th>Supervisor</th>
-                <th className="n">Assigned Technicians</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {allShifts.map((s) => (
-                <tr key={s.id}>
-                  <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{s.code}</td>
-                  <td><strong>{s.name}</strong></td>
-                  <td style={{ fontFamily: 'monospace' }}>{s.start_time} – {s.end_time}</td>
-                  <td>{s.supervisor_name || '—'}</td>
-                  <td className="n"><strong>{s.technician_count}</strong></td>
-                  <td>
-                    <span className="b" style={{ background: s.active ? 'var(--tint-green-bg)' : 'var(--surface-soft)', color: s.active ? 'var(--tint-green-text)' : 'var(--mu)' }}>
-                      {s.active ? 'Active' : 'Inactive'}
-                    </span>
-                  </td>
+        allShifts.length === 0 ? (
+          <Empty title="No shift assigned">No shift is currently assigned to your profile.</Empty>
+        ) : (
+          <div className="card table-wrap" style={{ padding: 0 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Shift Code</th>
+                  <th>Shift Name</th>
+                  <th>Timing</th>
+                  <th>Supervisor</th>
+                  <th className="n">Assigned Technicians</th>
+                  <th>Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {allShifts.map((s) => (
+                  <tr key={s.id}>
+                    <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{s.code}</td>
+                    <td><strong>{s.name}</strong></td>
+                    <td style={{ fontFamily: 'monospace' }}>{s.start_time} – {s.end_time}</td>
+                    <td>{s.supervisor_name || '—'}</td>
+                    <td className="n"><strong>{s.technician_count}</strong></td>
+                    <td>
+                      <span className="b" style={{ background: s.active ? 'var(--tint-green-bg)' : 'var(--surface-soft)', color: s.active ? 'var(--tint-green-text)' : 'var(--mu)' }}>
+                        {s.active ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
       )}
 
       {/* TAB 3: WORK ORDER DISPATCH & BALANCING (SCR-035) */}

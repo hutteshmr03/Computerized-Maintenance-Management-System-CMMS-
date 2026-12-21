@@ -4020,6 +4020,11 @@ def list_shifts(
     active_profiles = [
         p for p in profiles if p.user and (getattr(p.user, "status", None) or "active") != "inactive"
     ]
+    perms = set(get_user_permissions(user, db))
+    can_view_all = user.role == "super_admin" or "*" in perms or "workforce.manage" in perms or "workforce.dispatch" in perms
+    if not can_view_all:
+        my_shift_ids = {p.shift_id for p in active_profiles if p.user_id == user.id and p.shift_id}
+        shifts = [s for s in shifts if s.id in my_shift_ids]
     return [
         {
             "id": s.id,
@@ -4030,7 +4035,11 @@ def list_shifts(
             "site_id": s.site_id,
             "supervisor_name": s.supervisor_name,
             "active": s.active,
-            "technician_count": sum(1 for p in active_profiles if p.shift_id == s.id),
+            "technician_count": (
+                sum(1 for p in active_profiles if p.shift_id == s.id)
+                if can_view_all
+                else sum(1 for p in active_profiles if p.user_id == user.id and p.shift_id == s.id)
+            ),
         }
         for s in shifts
     ]
@@ -4112,9 +4121,14 @@ def list_technicians(
     closed_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(("completed", "closed"))), m.Job, user)).all()
     job_text = f"{target_job.title} {target_job.description} {target_job.asset.category if target_job.asset else ''}".lower() if target_job else ""
 
+    perms = set(get_user_permissions(user, db))
+    can_view_all = user.role == "super_admin" or "*" in perms or "workforce.manage" in perms or "workforce.dispatch" in perms
+
     out = []
     for p in profiles:
         if not p.user or (getattr(p.user, "status", None) or "active") == "inactive":
+            continue
+        if not can_view_all and p.user_id != user.id:
             continue
         if shift_id and p.shift_id != shift_id:
             continue

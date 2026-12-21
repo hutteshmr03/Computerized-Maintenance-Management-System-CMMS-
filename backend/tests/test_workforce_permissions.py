@@ -187,3 +187,28 @@ def test_existing_db_builtin_roles_sync_workforce_permissions(client):
         assert "workforce.manage" not in (ph.privileges or [])
         assert "workforce.manage" not in (tech.privileges or [])
         assert "workforce.dispatch" not in (tech.privileges or [])
+
+
+def test_technician_workforce_lists_only_own_profile_and_shift(client):
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    manager = login(client, "manager@cmms.test", "Manager@123")
+
+    # Manager sees multiple workforce profiles and shifts
+    mgr_techs = client.get("/api/technicians", headers=manager).json()
+    mgr_shifts = client.get("/api/shifts", headers=manager).json()
+    assert len(mgr_techs) >= 2
+    assert len(mgr_shifts) >= 2
+
+    # Technician sees ONLY their own profile and their own assigned shift
+    tech_me = client.get("/api/me", headers=tech).json()
+    own_techs = client.get("/api/technicians", headers=tech).json()
+    assert len(own_techs) == 1
+    assert own_techs[0]["user_id"] == tech_me["id"]
+
+    own_shifts = client.get("/api/shifts", headers=tech).json()
+    if own_techs[0]["shift_id"]:
+        assert [s["id"] for s in own_shifts] == [own_techs[0]["shift_id"]]
+        assert own_shifts[0]["technician_count"] == 1
+    else:
+        assert own_shifts == []
+
