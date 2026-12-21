@@ -483,17 +483,17 @@ function UploadDocModal({ assets, onClose, onSaved }) {
 
   return (
     <Modal title="Upload Controlled Document (SCR-053)" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
+      <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <ErrorNote error={err} />
-        <div className="field">
+        <div className="field" style={{ marginBottom: 0 }}>
           <label>Equipment *</label>
           <select required value={assetId} onChange={(e) => setAssetId(e.target.value)}>
             {assets.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
           </select>
         </div>
-        <div className="grid2">
-          <div className="field"><label>Document Title *</label><input required placeholder="e.g. Hydraulic Circuit Diagram" value={title} onChange={(e) => setTitle(e.target.value)} /></div>
-          <div className="field">
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}><label>Document Title *</label><input required placeholder="e.g. Hydraulic Circuit Diagram" value={title} onChange={(e) => setTitle(e.target.value)} /></div>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Document Type</label>
             <select value={docType} onChange={(e) => setDocType(e.target.value)}>
               <option value="manual">Equipment Manual</option>
@@ -503,11 +503,11 @@ function UploadDocModal({ assets, onClose, onSaved }) {
               <option value="report">Inspection Report</option>
             </select>
           </div>
-          <div className="field"><label>Version</label><input value={version} onChange={(e) => setVersion(e.target.value)} /></div>
-          <div className="field"><label>File *</label><input required type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} /></div>
+          <div className="field" style={{ marginBottom: 0 }}><label>Version</label><input value={version} onChange={(e) => setVersion(e.target.value)} /></div>
+          <div className="field" style={{ marginBottom: 0 }}><label>File *</label><input required type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} /></div>
         </div>
-        <div className="field"><label>Notes</label><input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Revision notes or standard ref..." /></div>
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
+        <div className="field" style={{ marginBottom: 0 }}><label>Notes</label><input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Revision notes or standard ref..." /></div>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving}>{saving ? 'Uploading…' : 'Upload Document'}</button>
         </div>
@@ -546,15 +546,15 @@ function CreateSopModal({ assets, onClose, onSaved }) {
 
   return (
     <Modal title="Author Standard Operating Procedure (SCR-054)" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
+      <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <ErrorNote error={err} />
-        <div className="grid2">
-          <div className="field"><label>SOP Code *</label><input required placeholder="e.g. SOP-HYD-004" value={f.sop_code} onChange={(e) => setF({ ...f, sop_code: e.target.value })} /></div>
-          <div className="field"><label>Version</label><input value={f.version} onChange={(e) => setF({ ...f, version: e.target.value })} /></div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}><label>SOP Code *</label><input required placeholder="e.g. SOP-HYD-004" value={f.sop_code} onChange={(e) => setF({ ...f, sop_code: e.target.value })} /></div>
+          <div className="field" style={{ marginBottom: 0 }}><label>Version</label><input value={f.version} onChange={(e) => setF({ ...f, version: e.target.value })} /></div>
         </div>
-        <div className="field"><label>SOP Title *</label><input required placeholder="e.g. Hydraulic Press Seal Replacement SOP" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} /></div>
-        <div className="grid2">
-          <div className="field">
+        <div className="field" style={{ marginBottom: 0 }}><label>SOP Title *</label><input required placeholder="e.g. Hydraulic Press Seal Replacement SOP" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} /></div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Category</label>
             <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
               <option value="Maintenance">Maintenance</option>
@@ -564,7 +564,7 @@ function CreateSopModal({ assets, onClose, onSaved }) {
               <option value="Emergency">Emergency</option>
             </select>
           </div>
-          <div className="field">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Linked Equipment (Optional)</label>
             <select value={f.asset_id} onChange={(e) => setF({ ...f, asset_id: e.target.value })}>
               <option value="">Plant-Wide Standard</option>
@@ -572,9 +572,9 @@ function CreateSopModal({ assets, onClose, onSaved }) {
             </select>
           </div>
         </div>
-        <div className="field"><label>Safety / PPE Precautions</label><input value={f.safety_precautions} onChange={(e) => setF({ ...f, safety_precautions: e.target.value })} placeholder="e.g. Wear arc-flash PPE & lock out 415V breaker" /></div>
-        <div className="field"><label>Procedure Steps (One step per line)</label><textarea rows="4" value={f.stepsText} onChange={(e) => setF({ ...f, stepsText: e.target.value })} placeholder="Step 1: Isolate power&#10;Step 2: Depressurize line&#10;Step 3: Replace seal" /></div>
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
+        <div className="field" style={{ marginBottom: 0 }}><label>Safety / PPE Precautions</label><input value={f.safety_precautions} onChange={(e) => setF({ ...f, safety_precautions: e.target.value })} placeholder="e.g. Wear arc-flash PPE & lock out 415V breaker" /></div>
+        <div className="field" style={{ marginBottom: 0 }}><label>Procedure Steps (One step per line)</label><textarea rows="4" value={f.stepsText} onChange={(e) => setF({ ...f, stepsText: e.target.value })} placeholder="Step 1: Isolate power&#10;Step 2: Depressurize line&#10;Step 3: Replace seal" /></div>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
           <button type="button" className="bt" onClick={onClose}>Cancel</button>
           <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Save Draft SOP'}</button>
         </div>
