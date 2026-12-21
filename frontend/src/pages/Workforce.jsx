@@ -462,11 +462,11 @@ function TechEditModal({ tech, shifts, canManage, onClose, onSaved }) {
               </div>
             </div>
             <div className="field">
-              <label>Skills (comma-separated)</label>
+              <label>Skills</label>
               <input type="text" value={skillsText} onChange={(e) => setSkillsText(e.target.value)} />
             </div>
             <div className="field">
-              <label>Safety Certifications (comma-separated)</label>
+              <label>Safety Certifications</label>
               <input type="text" value={certsText} onChange={(e) => setCertsText(e.target.value)} />
             </div>
           </>
