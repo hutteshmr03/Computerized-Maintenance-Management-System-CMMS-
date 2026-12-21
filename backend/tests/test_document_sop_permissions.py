@@ -262,3 +262,44 @@ def test_existing_db_builtin_roles_sync_doc_sop_permissions(client):
         assert "doc.manage" not in (tech.privileges or [])
         assert {"doc.view", "doc.manage", "sop.approve"}.issubset(set(qa.privileges or []))
         assert "doc.view" not in (store.privileges or [])
+
+
+def test_unchecking_builtin_role_doc_view_persists_across_roles_reload_and_restart(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    tech_role = next(r for r in client.get("/api/roles", headers=admin).json() if r["name"] == "technician")
+    orig_privs = list(tech_role["privileges"])
+    assert "doc.view" in orig_privs
+
+    reduced_privs = [p for p in orig_privs if p != "doc.view"]
+    try:
+        upd = client.put(f"/api/roles/{tech_role['id']}", headers=admin, json={"privileges": reduced_privs})
+        assert upd.status_code == 200, upd.text
+        assert "doc.view" not in upd.json()["privileges"]
+
+        # Refreshing /api/roles (which calls ensure_builtin_roles) must NOT re-add doc.view
+        reloaded = next(r for r in client.get("/api/roles", headers=admin).json() if r["name"] == "technician")
+        assert reloaded["privileges"] == reduced_privs
+
+        # Explicit startup sync must ALSO respect the Admin revocation
+        with SessionLocal() as db:
+            ensure_builtin_roles(db)
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "technician"))
+            assert "doc.view" not in (row.privileges or [])
+            assert "doc.view" in (row.revoked_defaults or [])
+
+        # Technician user immediately loses access to /api/documents, /api/sops, and doc.view permission
+        tech = login(client, "tech@cmms.test", "Tech@123")
+        me = client.get("/api/me", headers=tech).json()
+        assert "doc.view" not in me["permissions"]
+        assert client.get("/api/documents", headers=tech).status_code == 403
+        assert client.get("/api/sops", headers=tech).status_code == 403
+
+        # Re-checking doc.view in Role Editor restores access cleanly
+        restored = client.put(f"/api/roles/{tech_role['id']}", headers=admin, json={"privileges": orig_privs})
+        assert restored.status_code == 200
+        assert "doc.view" in restored.json()["privileges"]
+        assert client.get("/api/documents", headers=tech).status_code == 200
+        assert client.get("/api/sops", headers=tech).status_code == 200
+    finally:
+        client.put(f"/api/roles/{tech_role['id']}", headers=admin, json={"privileges": orig_privs})
+

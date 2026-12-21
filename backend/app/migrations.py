@@ -89,6 +89,15 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("require_part11_esig", "BOOLEAN DEFAULT 1" if dialect != "postgresql" else "BOOLEAN DEFAULT TRUE"),
         ])
 
+        add_missing_columns("custom_roles", [
+            ("revoked_defaults", json_type),
+        ])
+        if "custom_roles" in existing_tables:
+            try:
+                conn.exec_driver_sql("UPDATE custom_roles SET revoked_defaults = '[]' WHERE revoked_defaults IS NULL")
+            except Exception as ex:
+                _logger.warning("Failed backfilling custom_roles.revoked_defaults: %s", ex)
+
         if "users" in existing_tables:
             from .db import utcnow
             now_val = utcnow()

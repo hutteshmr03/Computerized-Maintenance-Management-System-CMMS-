@@ -7341,16 +7341,18 @@ def ensure_builtin_roles(db: Session):
                 name=r["name"],
                 display_name=r["display_name"],
                 privileges=r["privileges"],
+                revoked_defaults=[],
                 created_by="System Built-in",
                 created_at=utcnow(),
             )
             db.add(cr)
         else:
             cur = list(existing.privileges or [])
+            revoked = set(getattr(existing, "revoked_defaults", None) or [])
             if "*" not in cur:
                 changed = False
                 for p in sync_privs:
-                    if p in r["privileges"] and p not in cur:
+                    if p in r["privileges"] and p not in cur and p not in revoked:
                         cur.append(p)
                         changed = True
                 if changed:
@@ -7447,6 +7449,10 @@ def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(g
     if body.display_name:
         role.display_name = body.display_name.strip()
     role.privileges = body.privileges
+    default_privs = next((r["privileges"] for r in DEFAULT_BUILTIN_ROLES if r["name"] == role.name), None)
+    if default_privs is not None:
+        chosen = set(body.privileges or [])
+        role.revoked_defaults = [p for p in default_privs if p != "*" and p not in chosen]
     audit(db, user, "update_role", "custom_role", role.id, f"Updated privileges for {role.name}")
     db.commit()
     db.refresh(role)
