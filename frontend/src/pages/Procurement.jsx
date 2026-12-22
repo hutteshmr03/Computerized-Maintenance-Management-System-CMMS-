@@ -16,16 +16,22 @@ export default function Procurement() {
   const { can } = useAuth()
   const toast = useToast()
   const { data: requests, loading, error, reload } = useLoad(() => api.get('/api/procurement/requests'))
-  const { data: parts } = useLoad(() => api.get('/api/parts'))
+  const canViewParts = can('part.view') || can('part.manage')
+  const canCreatePr = can('procurement.manage')
+  const { data: parts } = useLoad(
+    () => (canViewParts || canCreatePr ? api.get('/api/parts') : Promise.resolve([])),
+    [canViewParts, canCreatePr]
+  )
   const [showAddModal, setShowAddModal] = useState(false)
   const [preselectedPartId, setPreselectedPartId] = useState('')
   const [filterStatus, setFilterStatus] = useState('')
+  const [rejectingPr, setRejectingPr] = useState(null)
 
   const lowStockParts = (parts || []).filter((p) => p.low)
 
-  const handleAction = async (prId, action) => {
+  const handleAction = async (prId, action, payload = undefined) => {
     try {
-      await api.post(`/api/procurement/requests/${prId}/action/${action}`)
+      await api.post(`/api/procurement/requests/${prId}/action/${action}`, payload)
       toast(`Purchase request updated (${action}).`, 'ok')
       reload()
     } catch (err) {
@@ -52,14 +58,16 @@ export default function Procurement() {
           </p>
         </div>
         <div className="row" style={{ gap: '8px' }}>
-          {can('procurement.manage') && (
+          {canCreatePr && (
             <button className="bt p" onClick={() => { setPreselectedPartId(''); setShowAddModal(true) }}>
               + Create Purchase Request
             </button>
           )}
-          <Link to="/parts" className="bt">
-            Parts Inventory
-          </Link>
+          {canViewParts && (
+            <Link to="/parts" className="bt">
+              Parts Inventory
+            </Link>
+          )}
         </div>
       </div>
 
@@ -81,18 +89,20 @@ export default function Procurement() {
               <strong style={{ color: 'var(--amb)' }}>⚠️ {lowStockParts.length} Parts Below Reorder Level</strong>
               <div className="small muted">Stock levels have dropped below safe minimum thresholds.</div>
             </div>
-            <div className="row" style={{ gap: '8px' }}>
-              {lowStockParts.slice(0, 3).map((p) => (
-                <button
-                  key={p.id}
-                  className="bt small"
-                  onClick={() => openNewPrForPart(p.id)}
-                  style={{ backgroundColor: 'var(--card)', borderColor: 'var(--amb)' }}
-                >
-                  Order {p.name} ({p.order_qty} {p.unit})
-                </button>
-              ))}
-            </div>
+            {canCreatePr && (
+              <div className="row" style={{ gap: '8px' }}>
+                {lowStockParts.slice(0, 3).map((p) => (
+                  <button
+                    key={p.id}
+                    className="bt small"
+                    onClick={() => openNewPrForPart(p.id)}
+                    style={{ backgroundColor: 'var(--card)', borderColor: 'var(--amb)' }}
+                  >
+                    Order {p.name} ({p.order_qty} {p.unit})
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -105,6 +115,7 @@ export default function Procurement() {
           <option value="approved">Approved</option>
           <option value="ordered">Ordered from Vendor</option>
           <option value="received">Received in Warehouse</option>
+          <option value="rejected">Rejected</option>
         </select>
         <div className="small muted right" style={{ marginLeft: 'auto' }}>
           Showing {filteredRequests.length} purchase requests
@@ -170,25 +181,42 @@ export default function Procurement() {
                             ? 'blue'
                             : r.status === 'approved'
                             ? 'amber'
+                            : r.status === 'rejected'
+                            ? 'red'
                             : 'grey'
                         }`}
                         style={{ textTransform: 'capitalize' }}
                       >
                         {r.status}
                       </span>
+                      {r.status === 'rejected' && r.rejection_reason && (
+                        <div className="small" style={{ color: 'var(--bad, #b91c1c)', marginTop: '4px' }}>
+                          Reason: {r.rejection_reason}
+                        </div>
+                      )}
                     </td>
 
                     <td style={{ padding: '12px', textAlign: 'right' }}>
                       <div className="row" style={{ justifyContent: 'flex-end', gap: '6px' }}>
                         {r.status === 'requested' && can('procurement.approve') && (
-                          <button
-                            type="button"
-                            className="small ok"
-                            style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
-                            onClick={() => handleAction(r.id, 'approve')}
-                          >
-                            ✓ Approve
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="small ok"
+                              style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
+                              onClick={() => handleAction(r.id, 'approve')}
+                            >
+                              ✓ Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="small bad"
+                              style={{ backgroundColor: 'var(--bad, #dc2626)', color: '#fff' }}
+                              onClick={() => setRejectingPr(r)}
+                            >
+                              ✕ Reject
+                            </button>
+                          </>
                         )}
 
                         {r.status === 'approved' && can('procurement.order') && (
@@ -216,6 +244,11 @@ export default function Procurement() {
                         {r.status === 'received' && (
                           <span className="small muted">Stock Replenished</span>
                         )}
+                        {r.status === 'rejected' && (
+                          <span className="small" style={{ color: 'var(--bad, #b91c1c)', fontWeight: 600 }}>
+                            Rejected{r.approved_by ? ` by ${r.approved_by}` : ''}
+                          </span>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -238,7 +271,58 @@ export default function Procurement() {
           }}
         />
       )}
+
+      {rejectingPr && (
+        <RejectPRModal
+          pr={rejectingPr}
+          onClose={() => setRejectingPr(null)}
+          onConfirm={async (reason) => {
+            await handleAction(rejectingPr.id, 'reject', { reason })
+            setRejectingPr(null)
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+function RejectPRModal({ pr, onClose, onConfirm }) {
+  const [reason, setReason] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      await onConfirm(reason)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title={`Reject Purchase Request — ${pr.pr_number}`} onClose={onClose}>
+      <form onSubmit={handleSubmit} className="stack">
+        <div className="small muted">
+          Part: <strong>{pr.part?.name}</strong> ({pr.qty} pcs)
+        </div>
+        <div>
+          <label>Rejection Reason (Optional)</label>
+          <textarea
+            rows="3"
+            placeholder="e.g. Budget hold, alternate vendor required, excess stock..."
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+          />
+        </div>
+        <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt" style={{ backgroundColor: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }} disabled={saving}>
+            {saving ? 'Rejecting…' : 'Confirm Reject'}
+          </button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 

@@ -5161,6 +5161,7 @@ def list_purchase_requests(
             "estimated_cost": r.estimated_cost,
             "vendor": r.vendor,
             "status": r.status,
+            "rejection_reason": getattr(r, "rejection_reason", "") or "",
             "requested_by": user_name(db, r.requested_by),
             "approved_by": user_name(db, r.approved_by),
             "created_at": r.created_at.isoformat(),
@@ -5204,6 +5205,7 @@ def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.U
 def procurement_action(
     pr_id: int,
     action: str,
+    body: dict | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
@@ -5233,9 +5235,12 @@ def procurement_action(
             raise HTTPException(409, f"Cannot reject purchase request in status '{pr.status}'.")
         if pr.requested_by == user.id and user.role not in ("admin", "super_admin"):
             raise HTTPException(403, "Requester cannot reject their own purchase request.")
+        reason = ((body or {}).get("reason") or "").strip()[:300]
         pr.status = "rejected"
-        audit(db, user, "reject_pr", "purchase_request", pr.id, f"Rejected {pr.pr_number}", organization_id=pr.organization_id)
-        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected", "/procurement", organization_id=pr.organization_id)
+        pr.approved_by = user.id
+        pr.rejection_reason = reason
+        audit(db, user, "reject_pr", "purchase_request", pr.id, f"Rejected {pr.pr_number}" + (f": {reason}" if reason else ""), organization_id=pr.organization_id)
+        notify(db, [pr.requested_by], f"Purchase Request {pr.pr_number} was rejected" + (f" ({reason})" if reason else ""), "/procurement", organization_id=pr.organization_id)
     elif action == "order":
         if not (has_all or "procurement.order" in user_perms):
             raise HTTPException(403, "Permission denied: procurement.order required.")

@@ -135,7 +135,17 @@ def test_procurement_separation_of_duties_and_atomic_receive(client):
     assert client.post(f"/api/procurement/requests/{adm_pr['id']}/action/approve", headers=admin, json={}).status_code == 200
 
     rej_pr = client.post("/api/procurement/requests", headers=store, json={"part_id": part_id, "qty": 1}).json()
-    assert client.post(f"/api/procurement/requests/{rej_pr['id']}/action/reject", headers=purchase, json={}).status_code == 200
+    rej_res = client.post(
+        f"/api/procurement/requests/{rej_pr['id']}/action/reject",
+        headers=purchase,
+        json={"reason": "Use approved alternate vendor"},
+    )
+    assert rej_res.status_code == 200
+    store_prs = client.get("/api/procurement/requests", headers=store).json()
+    store_rej = next(r for r in store_prs if r["id"] == rej_pr["id"])
+    assert store_rej["status"] == "rejected"
+    assert store_rej["rejection_reason"] == "Use approved alternate vendor"
+    assert store_rej["approved_by"]
     assert client.post(f"/api/procurement/requests/{rej_pr['id']}/action/order", headers=purchase, json={}).status_code == 409
 
 
