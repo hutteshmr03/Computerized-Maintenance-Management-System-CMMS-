@@ -38,10 +38,16 @@ def test_procurement_separation_of_duties_and_atomic_receive(client):
     ).json()
     part_id = part["id"]
 
-    # Purchase requests must reject zero, negative, or non-integer quantities
-    for bad_qty in (0, -1, -5, "abc"):
+    # Purchase requests must reject non-whole-number, boolean, empty, null, zero, or negative quantities
+    for bad_qty in (1.5, "1.5", True, False, "abc", "", None, 0, -1, -5):
         bad_pr = client.post("/api/procurement/requests", headers=store, json={"part_id": part_id, "qty": bad_qty})
-        assert bad_pr.status_code == 422, f"Expected 422 for qty={bad_qty}, got {bad_pr.status_code}: {bad_pr.text}"
+        assert bad_pr.status_code == 422, f"Expected 422 for qty={bad_qty!r}, got {bad_pr.status_code}: {bad_pr.text}"
+        assert bad_pr.json().get("detail") == "Quantity must be a whole number of at least 1"
+
+    # Whole-number string ("2") is accepted cleanly
+    str_pr = client.post("/api/procurement/requests", headers=store, json={"part_id": part_id, "qty": "2"})
+    assert str_pr.status_code == 201, str_pr.text
+    client.post(f"/api/procurement/requests/{str_pr.json()['id']}/action/reject", headers=purchase, json={})
 
     # Store manager creates PR for qty=5
     pr_res = client.post("/api/procurement/requests", headers=store, json={"part_id": part_id, "qty": 5})

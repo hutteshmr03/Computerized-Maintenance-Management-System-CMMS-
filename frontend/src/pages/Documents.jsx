@@ -40,10 +40,12 @@ export default function Documents() {
   const toast = useToast()
   const canUpload = can('doc.manage')
   const canApproveSop = can('sop.approve')
+  const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase()
   const isSelfAuthored = (s) => {
-    if (!s || ['admin', 'super_admin'].includes(user?.role)) return false
+    if (!s) return false
     if (s.author_id != null && user?.id != null) return s.author_id === user.id
-    return Boolean(s.author_name && user?.name && s.author_name.trim().toLowerCase() === user.name.trim().toLowerCase())
+    const aNorm = norm(s.author_name)
+    return Boolean(aNorm && (aNorm === norm(user?.name) || aNorm === norm(user?.full_name)))
   }
 
   const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
