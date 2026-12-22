@@ -87,7 +87,15 @@ export default function Documents() {
         setViewSop(null)
       }
     } catch (e) {
-      toast(e.message || 'Failed to update SOP', 'bad')
+      if (e?.status === 404) {
+        toast('This SOP is no longer on the server. Refreshing list…', 'bad')
+        setApproveSopTarget(null)
+        setRejectSopTarget(null)
+        setViewSop(null)
+        reloadAll()
+      } else {
+        toast(e.message || 'Failed to update SOP', 'bad')
+      }
       throw e
     }
   }
@@ -517,12 +525,16 @@ export default function Documents() {
 function RejectSopModal({ sop, onClose, onConfirm }) {
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
 
   const submit = async (e) => {
     e.preventDefault()
     setSaving(true)
+    setErr('')
     try {
       await onConfirm(reason)
+    } catch (ex) {
+      setErr(ex.message || 'Failed to reject SOP')
     } finally {
       setSaving(false)
     }
@@ -531,6 +543,7 @@ function RejectSopModal({ sop, onClose, onConfirm }) {
   return (
     <Modal title={`Reject SOP — ${sop.sop_code}`} onClose={onClose}>
       <form onSubmit={submit} className="stack" style={{ gap: '12px' }}>
+        <ErrorNote error={err} />
         <div className="small muted">
           {sop.title} (v{sop.version || '1.0'})
         </div>
