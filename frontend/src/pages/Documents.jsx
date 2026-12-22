@@ -40,6 +40,11 @@ export default function Documents() {
   const toast = useToast()
   const canUpload = can('doc.manage')
   const canApproveSop = can('sop.approve')
+  const isSelfAuthored = (s) => {
+    if (!s || ['admin', 'super_admin'].includes(user?.role)) return false
+    if (s.author_id != null && user?.id != null) return s.author_id === user.id
+    return Boolean(s.author_name && user?.name && s.author_name.trim().toLowerCase() === user.name.trim().toLowerCase())
+  }
 
   const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
   const { data: sops, reload: reloadSops } = useLoad(() => api.get('/api/sops'), [])
@@ -325,10 +330,15 @@ export default function Documents() {
                           <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
                             View Steps
                           </button>
-                          {canApproveSop && s.status === 'draft' && (
+                          {canApproveSop && s.status === 'draft' && !isSelfAuthored(s) && (
                             <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'approve')}>
                               Approve
                             </button>
+                          )}
+                          {canApproveSop && s.status === 'draft' && isSelfAuthored(s) && (
+                            <span className="small muted" title="Another authorized approver must sign off">
+                              Peer approval req.
+                            </span>
                           )}
                           {canUpload && s.status === 'approved' && (
                             <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'revise')}>
@@ -414,10 +424,15 @@ export default function Documents() {
               </div>
             )}
             <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
-              {canApproveSop && viewSop.status === 'draft' && (
+              {canApproveSop && viewSop.status === 'draft' && !isSelfAuthored(viewSop) && (
                 <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
                   Approve &amp; Publish SOP
                 </button>
+              )}
+              {canApproveSop && viewSop.status === 'draft' && isSelfAuthored(viewSop) && (
+                <span className="small muted" style={{ alignSelf: 'center' }}>
+                  Another authorized approver must approve this SOP.
+                </span>
               )}
               <button type="button" className="bt" onClick={() => setViewSop(null)}>Close</button>
             </div>

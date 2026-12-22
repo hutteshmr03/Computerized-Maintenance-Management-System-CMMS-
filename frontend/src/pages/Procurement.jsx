@@ -252,12 +252,17 @@ function CreatePRModal({ initialPartId, parts, onClose, onAdded }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    const parsedQty = parseInt(qty, 10)
+    if (!Number.isFinite(parsedQty) || parsedQty < 1) {
+      setErr('Quantity must be at least 1.')
+      return
+    }
     setSaving(true)
     setErr('')
     try {
       await api.post('/api/procurement/requests', {
         part_id: parseInt(partId, 10),
-        qty: parseInt(qty, 10),
+        qty: parsedQty,
       })
       onAdded()
     } catch (e) {

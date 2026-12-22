@@ -195,6 +195,7 @@ class SOPDocument(Base):
     safety_precautions: Mapped[str] = mapped_column(Text, default="")
     procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(20), default="draft")  # draft | approved | archived
+    author_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
     approved_by: Mapped[str] = mapped_column(String(100), default="")
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

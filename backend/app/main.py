@@ -5171,8 +5171,13 @@ def list_purchase_requests(
 
 @app.post("/api/procurement/requests", status_code=201)
 def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("procurement.manage"))):
-    part_id = int(body["part_id"])
-    qty = int(body["qty"])
+    try:
+        part_id = int(body["part_id"])
+        qty = int(body["qty"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(422, "Valid part_id and positive integer qty are required.")
+    if qty <= 0:
+        raise HTTPException(422, "Purchase request quantity must be at least 1.")
     part = load_in_tenant(db, m.SparePart, part_id, user)
     org_id = resolve_create_org(user, parent_org_id=part.organization_id)
 
@@ -6389,6 +6394,7 @@ def list_sops(
             "safety_precautions": s.safety_precautions,
             "procedure_steps": list(s.procedure_steps or []),
             "status": s.status,
+            "author_id": s.author_id,
             "author_name": s.author_name,
             "approved_by": s.approved_by,
             "approved_at": s.approved_at.isoformat() if s.approved_at else None,
@@ -6441,6 +6447,7 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
         safety_precautions=body.safety_precautions.strip(),
         procedure_steps=[st.strip() for st in body.procedure_steps if st.strip()],
         status="draft",
+        author_id=user.id,
         author_name=user.name,
         review_due_date=body.review_due_date or (date.today() + timedelta(days=180)),
     )
@@ -6500,6 +6507,13 @@ def sop_workflow_action(
     if action == "approve":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to approve SOPs.")
+        author_id = getattr(sop, "author_id", None)
+        is_self_author = (
+            (author_id is not None and author_id == user.id)
+            or (author_id is None and (sop.author_name or "").strip().lower() == (user.name or "").strip().lower())
+        )
+        if is_self_author and user.role not in ("admin", "super_admin"):
+            raise HTTPException(403, "You cannot approve an SOP that you authored or revised. Another authorized approver must sign off.")
         esig = verify_and_record_esig(
             db,
             user,
@@ -6530,6 +6544,8 @@ def sop_workflow_action(
             logger.warning("Could not parse SOP version '%s', appending .1: %s", sop.version, exc)
             sop.version = f"{sop.version}.1"
         sop.status = "draft"
+        sop.author_id = user.id
+        sop.author_name = user.name
         sop.approved_by = ""
         sop.approved_at = None
         _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")

@@ -303,3 +303,71 @@ def test_unchecking_builtin_role_doc_view_persists_across_roles_reload_and_resta
     finally:
         client.put(f"/api/roles/{tech_role['id']}", headers=admin, json={"privileges": orig_privs})
 
+
+def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    quality = login(client, "quality@cmms.test", "Quality@123")
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    plant_head = login(client, "planthead@cmms.test", "PlantHead@123")
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # Quality Manager authors an SOP -> cannot approve their own SOP (403)
+    qa_sop = client.post(
+        "/api/sops",
+        headers=quality,
+        json={"sop_code": f"SOP-QA-{tag}", "title": f"QA Self-Approval Check {tag}"},
+    )
+    assert qa_sop.status_code == 201, qa_sop.text
+    qa_sid = qa_sop.json()["id"]
+    self_app = client.post(
+        f"/api/sops/{qa_sid}/action/approve",
+        headers=quality,
+        json={"signature_password": "Quality@123", "signature_meaning": "Self approval blocked"},
+    )
+    assert self_app.status_code == 403, self_app.text
+
+    # Maintenance Manager (different approver) approves v1.0 -> 200
+    peer_app = client.post(
+        f"/api/sops/{qa_sid}/action/approve",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "Independent peer approval"},
+    )
+    assert peer_app.status_code == 200, peer_app.text
+
+    # Maintenance Manager revises v1.0 -> v1.1 draft -> now Maintenance Manager cannot self-approve v1.1, Plant Head can
+    rev = client.post(f"/api/sops/{qa_sid}/action/revise", headers=manager, json={})
+    assert rev.status_code == 200, rev.text
+    assert (
+        client.post(
+            f"/api/sops/{qa_sid}/action/approve",
+            headers=manager,
+            json={"signature_password": "Manager@123", "signature_meaning": "Self revise approval blocked"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/sops/{qa_sid}/action/approve",
+            headers=plant_head,
+            json={"signature_password": "PlantHead@123", "signature_meaning": "Independent Plant Head approval"},
+        ).status_code
+        == 200
+    )
+
+    # Admin retains override ability in single-admin setups
+    adm_sop = client.post(
+        "/api/sops",
+        headers=admin,
+        json={"sop_code": f"SOP-ADM-{tag}", "title": f"Admin Override SOP {tag}"},
+    )
+    assert adm_sop.status_code == 201
+    assert (
+        client.post(
+            f"/api/sops/{adm_sop.json()['id']}/action/approve",
+            headers=admin,
+            json={"signature_password": "SuperAdmin@123", "signature_meaning": "Admin release"},
+        ).status_code
+        == 200
+    )
+
+

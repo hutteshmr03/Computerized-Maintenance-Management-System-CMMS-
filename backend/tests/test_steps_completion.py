@@ -458,12 +458,22 @@ def test_per_tenant_sensor_and_sop_codes_isolated(client, superadmin):
             role="maintenance_manager",
             status="active",
         )
-        db.add_all([u1, u2])
+        e1 = m.User(
+            organization_id=o1.id,
+            site_id=s1.id,
+            name="Eng One",
+            email="eng1@codes.test",
+            password_hash=hash_password("CodePass@123"),
+            role="maintenance_engineer",
+            status="active",
+        )
+        db.add_all([u1, u2, e1])
         db.commit()
         a1_id, a2_id = a1.id, a2.id
 
     h1 = login(client, "mgr1@codes.test", "CodePass@123")
     h2 = login(client, "mgr2@codes.test", "CodePass@123")
+    he1 = login(client, "eng1@codes.test", "CodePass@123")
 
     # Both orgs register the identical sensor_code SNS-SHARED-99
     c1 = client.post(
@@ -497,7 +507,7 @@ def test_per_tenant_sensor_and_sop_codes_isolated(client, superadmin):
     assert len(alerts2) == 1 and alerts2[0]["asset_id"] == a2_id and alerts2[0]["severity"] == "warning"
 
     # Both orgs create the exact same SOP code SOP-SHARED-01
-    s1_res = client.post("/api/sops", headers=h1, json={"sop_code": "SOP-SHARED-01", "title": "Org1 SOP", "asset_id": a1_id})
+    s1_res = client.post("/api/sops", headers=he1, json={"sop_code": "SOP-SHARED-01", "title": "Org1 SOP", "asset_id": a1_id})
     s2_res = client.post("/api/sops", headers=h2, json={"sop_code": "SOP-SHARED-01", "title": "Org2 SOP", "asset_id": a2_id})
     assert s1_res.status_code == 201, s1_res.text
     assert s2_res.status_code == 201, s2_res.text

@@ -92,6 +92,9 @@ def _run_schema_self_heal_with_engine(target_engine):
         add_missing_columns("custom_roles", [
             ("revoked_defaults", json_type),
         ])
+        add_missing_columns("sop_documents", [
+            ("author_id", "INTEGER"),
+        ])
         if "custom_roles" in existing_tables:
             try:
                 conn.exec_driver_sql("UPDATE custom_roles SET revoked_defaults = '[]' WHERE revoked_defaults IS NULL")
