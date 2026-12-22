@@ -8,7 +8,7 @@ const TONE = { pending: 'amber', approved: 'green', rejected: 'red' }
 const LABEL = { pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' }
 
 export default function Transfers() {
-  const { can } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
   const canRequest = can('asset.transfer')
   const canDetails = can('asset.details')
@@ -119,7 +119,7 @@ export default function Transfers() {
                   <td>{t.requested_by}<div className="small muted">{fmtDateTime(t.created_at)}</div></td>
                   <td><Pill tone={TONE[t.status]}>{LABEL[t.status]}</Pill>{t.reason && <div className="small muted">{t.reason}</div>}</td>
                   <td>
-                    {t.status === 'pending' && can('transfer.decide') && (
+                    {t.status === 'pending' && can('transfer.decide') && t.requested_by_id !== user?.id && (
                       <div className="row" style={{ flexWrap: 'nowrap' }}>
                         <button className="primary" onClick={() => decide(t, 'approve')}>Approve</button>
                         <button className="danger" onClick={() => setRejecting(t)}>Reject</button>
