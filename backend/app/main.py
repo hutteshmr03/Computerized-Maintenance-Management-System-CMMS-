@@ -1408,6 +1408,9 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
             elif job.status == "rejected":
                 acts.append("revise")
 
+    if "approve" in acts and job.created_by == user.id and role not in ("admin", "super_admin"):
+        acts = [a for a in acts if a != "approve"]
+
     return acts
 
 
@@ -1490,6 +1493,7 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "warranty": job.warranty_at_creation,
         "sla_breached": job.sla_breached,
         "created_by": user_name(db, job.created_by),
+        "created_by_id": job.created_by,
         "assigned_to": job.assigned_to,
         "assigned_to_name": user_name(db, job.assigned_to),
         "contractor_id": job.contractor_id,
@@ -3395,7 +3399,7 @@ def list_jobs(
 @app.get("/api/jobs/kanban")
 def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """Kanban board categorized by work order lifecycle columns."""
-    columns = ["created", "planned", "approved", "in_progress", "review", "closed"]
+    columns = ["created", "planned", "sent_for_approval", "approved", "in_progress", "review", "closed"]
     board = {col: [] for col in columns}
 
     stmt = tenant_scope(
@@ -3413,7 +3417,14 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
         stmt = stmt.where(m.Job.contractor_id == user.id)
 
     for j in db.scalars(stmt).unique():
-        col = j.status if j.status in board else "created"
+        if j.status in ("completed", "closed"):
+            col = "closed"
+        elif j.status in board:
+            col = j.status
+        elif j.status in ("rejected", "cancelled"):
+            continue
+        else:
+            col = "created"
         board[col].append(job_dict(db, j, user))
     return board
 
@@ -3699,6 +3710,9 @@ def perform_job_action(
     user_perms = set(get_user_permissions(user, db))
     if req_perms and not any(p in user_perms for p in req_perms) and "*" not in user_perms and user.role != "super_admin":
         raise HTTPException(403, f"Your role ({user.role}) is not allowed to '{action}' jobs.")
+
+    if action == "approve" and job.created_by == user.id and user.role not in ("admin", "super_admin"):
+        raise HTTPException(403, "You cannot approve a work order that you created. Another authorized approver must approve it.")
 
     allowed = job_actions(job, user, db)
     if action not in allowed and "*" not in user_perms and user.role != "super_admin":

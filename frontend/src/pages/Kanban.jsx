@@ -23,7 +23,7 @@ const COLUMNS = [
 ]
 
 export default function Kanban() {
-  const { can } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
   const { data: board, loading, error, reload } = useLoad(() => api.get('/api/jobs/kanban'))
   const [searchTerm, setSearchTerm] = useState('')
@@ -47,11 +47,13 @@ export default function Kanban() {
     for (const col of COLUMNS) {
       const list = board[col.id] || (col.id === 'closed' ? board['completed'] || [] : [])
       res[col.id] = list.filter((j) => {
+        const qLower = searchTerm.toLowerCase()
+        const assetText = typeof j.asset === 'string' ? j.asset : `${j.asset?.name || ''} ${j.asset?.code || ''}`
         const matchesSearch =
           !searchTerm ||
-          j.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-          (j.wo_number && j.wo_number.toLowerCase().includes(searchTerm.toLowerCase())) ||
-          (j.asset && j.asset.toLowerCase().includes(searchTerm.toLowerCase()))
+          (j.title || '').toLowerCase().includes(qLower) ||
+          (j.wo_number && j.wo_number.toLowerCase().includes(qLower)) ||
+          assetText.toLowerCase().includes(qLower)
 
         const matchesDin = !dinFilter || j.din_type === dinFilter
         const matchesPri = !priorityFilter || j.priority === priorityFilter
@@ -261,14 +263,20 @@ export default function Kanban() {
 
                       {job.status === 'sent_for_approval' && can('job.approve') && (
                         <>
-                          <button
-                            type="button"
-                            className="small ok"
-                            style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
-                            onClick={() => handleAction(job, 'approve')}
-                          >
-                            ✓ Approve
-                          </button>
+                          {(job.created_by_id !== user?.id || ['admin', 'super_admin'].includes(user?.role)) ? (
+                            <button
+                              type="button"
+                              className="small ok"
+                              style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
+                              onClick={() => handleAction(job, 'approve')}
+                            >
+                              ✓ Approve
+                            </button>
+                          ) : (
+                            <span className="small muted" style={{ alignSelf: 'center' }} title="Another authorized approver must approve this work order">
+                              Peer approval req.
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="small bad"

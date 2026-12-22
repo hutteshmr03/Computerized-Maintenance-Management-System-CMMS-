@@ -868,6 +868,7 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
     store = login(client, "store@cmms.test", "Store@123")
     manager = login(client, "manager@cmms.test", "Manager@123")
     tech = login(client, "tech@cmms.test", "Tech@123")
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
     auditor = login(client, "auditor@cmms.test", "Audit@123")
 
     # 1. Warehouses list + RBAC create warehouse
@@ -938,7 +939,7 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
         json={"title": "Pump Seal Replacement MWH", "asset_id": asset["id"], "type": "repair", "priority": "high"},
     ).json()
     assert client.post(f"/api/jobs/{job['id']}/action/send", headers=manager, json={}).status_code == 200
-    assert client.post(f"/api/jobs/{job['id']}/action/approve", headers=manager, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job['id']}/action/approve", headers=admin, json={}).status_code == 200
     assert client.post(f"/api/jobs/{job['id']}/action/start", headers=tech, json={}).status_code == 200
 
     res_add = client.post(

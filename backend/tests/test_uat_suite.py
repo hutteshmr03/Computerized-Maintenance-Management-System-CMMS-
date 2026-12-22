@@ -231,7 +231,7 @@ def test_tc_008_stock_below_minimum_triggers_low_stock_alert(client, admin, stor
         json={"type": "repair", "asset_id": asset["id"], "title": "Spindle bearing swap", "priority": "high"},
     ).json()
     jid = job["id"]
-    _advance_job_to_in_progress(client, manager, manager, job)
+    _advance_job_to_in_progress(client, manager, admin, job)
     assert client.post(f"/api/jobs/{jid}/parts", headers=manager, json={"part_id": part["id"], "qty": 3}).status_code == 201
     client.put(
         f"/api/jobs/{jid}/work",
@@ -397,7 +397,7 @@ def test_tc_014_close_work_order_preserves_closure_and_audit_history(client, adm
     ).json()
     jid = job["id"]
 
-    _advance_job_to_in_progress(client, manager, manager, job)
+    _advance_job_to_in_progress(client, manager, admin, job)
     client.put(
         f"/api/jobs/{jid}/work",
         headers=manager,

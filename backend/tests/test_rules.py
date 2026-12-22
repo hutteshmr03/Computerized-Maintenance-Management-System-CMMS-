@@ -198,3 +198,55 @@ def test_dashboard_shape_per_role(client, manager, tech, ceo):
     assert "pending_approvals" in client.get("/api/dashboard", headers=manager).json()
     assert "my_tasks" in client.get("/api/dashboard", headers=tech).json()
     assert "kpis" in client.get("/api/dashboard", headers=ceo).json()
+
+
+def test_kanban_columns_and_wo_self_approval_blocked(client, admin, manager, engineer, tech):
+    # 1. Maintenance Engineer creates & sends a WO -> cannot self-approve (403); Manager can approve (200)
+    a1 = new_asset(client, admin, "Kanban Pending Asset")
+    j1 = new_job(client, engineer, a1["id"]).json()
+    assert client.post(f"/api/jobs/{j1['id']}/action/send", headers=engineer, json={}).status_code == 200
+
+    # Pending approval job appears under sent_for_approval (NOT created), and approve is hidden for creator
+    j1_eng = client.get(f"/api/jobs/{j1['id']}", headers=engineer).json()
+    assert "approve" not in j1_eng["actions"]
+    assert client.post(f"/api/jobs/{j1['id']}/action/approve", headers=engineer, json={}).status_code == 403
+
+    board = client.get("/api/jobs/kanban", headers=manager).json()
+    assert any(x["id"] == j1["id"] for x in board["sent_for_approval"])
+    assert all(x["id"] != j1["id"] for x in board["created"])
+
+    assert client.post(f"/api/jobs/{j1['id']}/action/approve", headers=manager, json={}).status_code == 200
+
+    # 2. Completed WO appears under closed (NOT created), and rejected WO is excluded from created
+    a2 = new_asset(client, admin, "Kanban Closed Asset")
+    j2 = new_job(client, tech, a2["id"]).json()
+    client.post(f"/api/jobs/{j2['id']}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{j2['id']}/action/approve", headers=manager, json={})
+    client.post(f"/api/jobs/{j2['id']}/action/start", headers=tech, json={})
+    client.put(f"/api/jobs/{j2['id']}/work", headers=tech, json={"breakdown_reason": "Belt worn", "action_taken": "Replaced"})
+    assert (
+        client.post(
+            f"/api/jobs/{j2['id']}/action/close",
+            headers=tech,
+            json={"signature_password": "Tech@123", "signature_meaning": "Kanban close test"},
+        ).status_code
+        == 200
+    )
+
+    a3 = new_asset(client, admin, "Kanban Rejected Asset")
+    j3 = new_job(client, tech, a3["id"]).json()
+    client.post(f"/api/jobs/{j3['id']}/action/send", headers=tech, json={})
+    assert client.post(f"/api/jobs/{j3['id']}/action/reject", headers=manager, json={"reason": "Invalid scope"}).status_code == 200
+
+    board_after = client.get("/api/jobs/kanban", headers=manager).json()
+    assert any(x["id"] == j2["id"] for x in board_after["closed"])
+    assert all(x["id"] != j2["id"] for x in board_after["created"])
+    assert all(x["id"] != j3["id"] for x in board_after["created"])
+
+    # 3. Maintenance Manager cannot self-approve their own WO either -> 403; Engineer can approve -> 200
+    a4 = new_asset(client, admin, "Manager Self-Approve Block")
+    j4 = new_job(client, manager, a4["id"]).json()
+    client.post(f"/api/jobs/{j4['id']}/action/send", headers=manager, json={})
+    assert client.post(f"/api/jobs/{j4['id']}/action/approve", headers=manager, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{j4['id']}/action/approve", headers=engineer, json={}).status_code == 200
+
