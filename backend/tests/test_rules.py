@@ -286,3 +286,90 @@ def test_loto_sign_permission_enabled_for_tech_engineer_manager_and_enforced(cli
     assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
 
 
+def test_assign_does_not_approve_and_separation_of_duties(client, admin, manager, engineer, tech, production):
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    manager_id = client.get("/api/me", headers=manager).json()["id"]
+
+    # 1. Dispatch leaves status unchanged for created, planned, and sent_for_approval
+    a1 = new_asset(client, admin, "Dispatch Created Machine")
+    j_created = new_job(client, tech, a1["id"]).json()
+    r1 = client.post(f"/api/jobs/{j_created['id']}/assignments", headers=manager, json={"user_id": tech_id, "role_in_job": "lead"})
+    assert r1.status_code == 201
+    assert r1.json()["status"] == "created"
+    assert r1.json()["assigned_to"] == tech_id
+    assert r1.json()["assigned_by_id"] == manager_id
+
+    # Start on a not-yet-approved job is refused
+    assert client.post(f"/api/jobs/{j_created['id']}/action/start", headers=tech, json={}).status_code == 409
+
+    # Send for approval -> assigner (manager) and creator (tech) cannot approve (403); a different Engineer can (200)
+    assert client.post(f"/api/jobs/{j_created['id']}/action/send", headers=tech, json={}).status_code == 200
+    assert "approve" not in client.get(f"/api/jobs/{j_created['id']}", headers=manager).json()["actions"]
+    r_app_mgr = client.post(f"/api/jobs/{j_created['id']}/action/approve", headers=manager, json={})
+    assert r_app_mgr.status_code == 403
+    assert "Another authorized approver must approve this work order." in r_app_mgr.json()["detail"]
+
+    assert client.post(f"/api/jobs/{j_created['id']}/action/approve", headers=tech, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{j_created['id']}/action/approve", headers=engineer, json={}).status_code == 200
+
+    # Planned stays planned after dispatch
+    a2 = new_asset(client, admin, "Dispatch Planned Machine")
+    j_planned = new_job(client, tech, a2["id"]).json()
+    assert client.post(f"/api/jobs/{j_planned['id']}/action/plan", headers=admin, json={}).json()["status"] == "planned"
+    r2 = client.post(f"/api/jobs/{j_planned['id']}/assignments", headers=engineer, json={"user_id": tech_id, "role_in_job": "lead"})
+    assert r2.status_code == 201
+    assert r2.json()["status"] == "planned"
+
+    # Sent_for_approval stays sent_for_approval after dispatch, and Admin (no exemption) cannot approve own created or assigned WO
+    a3 = new_asset(client, admin, "Dispatch Sent & Admin Rule Machine")
+    j_admin = new_job(client, admin, a3["id"]).json()
+    assert client.post(f"/api/jobs/{j_admin['id']}/action/send", headers=admin, json={}).status_code == 200
+    assert "approve" not in client.get(f"/api/jobs/{j_admin['id']}", headers=admin).json()["actions"]
+    r_adm_self = client.post(f"/api/jobs/{j_admin['id']}/action/approve", headers=admin, json={})
+    assert r_adm_self.status_code == 403
+    assert "Another authorized approver must approve this work order." in r_adm_self.json()["detail"]
+
+    r3 = client.post(f"/api/jobs/{j_admin['id']}/assignments", headers=engineer, json={"user_id": tech_id, "role_in_job": "lead"})
+    assert r3.status_code == 201
+    assert r3.json()["status"] == "sent_for_approval"
+    assert client.post(f"/api/jobs/{j_admin['id']}/action/approve", headers=engineer, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{j_admin['id']}/action/approve", headers=manager, json={}).status_code == 200
+
+    # Admin also cannot approve a job if Admin performed the assignment (even when created by Tech)
+    a4 = new_asset(client, admin, "Admin Assigner Block Machine")
+    j_adm_assign = new_job(client, tech, a4["id"]).json()
+    assert client.post(f"/api/jobs/{j_adm_assign['id']}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{j_adm_assign['id']}/assignments", headers=admin, json={"user_id": tech_id, "role_in_job": "lead"}).status_code == 201
+    assert "approve" not in client.get(f"/api/jobs/{j_adm_assign['id']}", headers=admin).json()["actions"]
+    assert client.post(f"/api/jobs/{j_adm_assign['id']}/action/approve", headers=admin, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{j_adm_assign['id']}/action/approve", headers=manager, json={}).status_code == 200
+
+    # 2. Convert with technician gives status created; LOTO start blocked unsigned (400), allowed after sign (200)
+    a5 = new_asset(client, admin, "Convert Status & LOTO Machine")
+    req = client.post(
+        "/api/requests",
+        headers=production,
+        json={"asset_id": a5["id"], "title": "Press safety switch fault", "category": "electrical", "severity": "critical", "machine_stopped": True},
+    )
+    assert req.status_code == 201
+    conv = client.post(
+        f"/api/requests/{req.json()['id']}/convert",
+        headers=manager,
+        json={"priority": "critical", "assigned_to": tech_id, "loto_required": True},
+    )
+    assert conv.status_code == 200
+    conv_job = conv.json()["job"]
+    assert conv_job["status"] == "created"
+    assert conv_job["assigned_to"] == tech_id
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/start", headers=tech, json={}).status_code == 409
+
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/approve", headers=manager, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/approve", headers=engineer, json={}).status_code == 200
+
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/start", headers=tech, json={}).status_code == 400
+    assert client.post(f"/api/jobs/{conv_job['id']}/loto/sign", headers=tech, json={"signature_password": "Tech@123", "signature_meaning": "LOTO isolated"}).status_code == 200
+    assert client.post(f"/api/jobs/{conv_job['id']}/action/start", headers=tech, json={}).status_code == 200
+
+
+

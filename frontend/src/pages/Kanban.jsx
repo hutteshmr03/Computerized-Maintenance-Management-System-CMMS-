@@ -263,7 +263,7 @@ export default function Kanban() {
 
                       {job.status === 'sent_for_approval' && can('job.approve') && (
                         <>
-                          {(job.created_by_id !== user?.id || ['admin', 'super_admin'].includes(user?.role)) ? (
+                          {(job.created_by_id !== user?.id && job.assigned_by_id !== user?.id) ? (
                             <button
                               type="button"
                               className="small ok"

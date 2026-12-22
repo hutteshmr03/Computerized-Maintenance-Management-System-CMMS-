@@ -582,7 +582,8 @@ def test_operator_maintenance_request_portal_lifecycle(client, superadmin, manag
     conv_data = convert_res.json()
     assert conv_data["request"]["status"] == "converted"
     assert conv_data["request"]["converted_job_id"] == conv_data["job"]["id"]
-    assert conv_data["job"]["status"] == "approved"
+    assert conv_data["job"]["status"] == "created"
+    assert conv_data["job"]["assigned_to"] == tech_user["id"]
     assert conv_data["job"]["loto_required"] is True
     assert len(conv_data["job"]["photos"]) >= 1
 
