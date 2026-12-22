@@ -620,6 +620,7 @@ class Job(Base):
 
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    assigned_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     warranty_at_creation: Mapped[bool] = mapped_column(Boolean, default=False)
     sla_breached: Mapped[bool] = mapped_column(Boolean, default=False)
 

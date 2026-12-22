@@ -1897,12 +1897,12 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
             acts += ["close", "revise"]
         elif job.status == "rejected":
             acts += ["revise"]
-        if "approve" in acts and job.created_by == user.id and role not in ("admin", "super_admin"):
+        if "approve" in acts and (job.created_by == user.id or getattr(job, "assigned_by_id", None) == user.id):
             acts = [a for a in acts if a != "approve"]
         return acts
 
     # Maintenance Engineer
-    if role == "maintenance_engineer":
+    elif role == "maintenance_engineer":
         if job.status in ("created", "planned"):
             acts += ["plan", "send", "edit"]
         elif job.status == "sent_for_approval":
@@ -1933,7 +1933,7 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
             acts += ["send", "edit"]
 
     # Dynamic custom roles and customized Admin with assigned work order privileges
-    if not acts and (role != "admin" or "*" not in perms_set):
+    if not acts and role not in ("super_admin", "maintenance_manager", "maintenance_engineer", "technician", "production_manager") and (role != "admin" or "*" not in perms_set):
         job_perm_keys = ("*", "job.work", "job.create", "job.plan", "job.send", "job.approve", "job.decide", "job.start", "job.review", "job.close")
         if any(p in perms_set for p in job_perm_keys):
             if job.status == "created":
@@ -1974,7 +1974,7 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
         if "cancel" not in acts:
             acts.append("cancel")
 
-    if "approve" in acts and job.created_by == user.id and role not in ("admin", "super_admin"):
+    if "approve" in acts and (job.created_by == user.id or getattr(job, "assigned_by_id", None) == user.id):
         acts = [a for a in acts if a != "approve"]
 
     return acts
@@ -2062,6 +2062,7 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "created_by_id": job.created_by,
         "assigned_to": job.assigned_to,
         "assigned_to_name": user_name(db, job.assigned_to),
+        "assigned_by_id": getattr(job, "assigned_by_id", None),
         "contractor_id": job.contractor_id,
         "contractor_name": user_name(db, job.contractor_id),
         "created_at": job.created_at.isoformat(),
@@ -4310,8 +4311,8 @@ def perform_job_action(
     if req_perms and not any(p in user_perms for p in req_perms) and "*" not in user_perms and user.role != "super_admin":
         raise HTTPException(403, f"Your role ({user.role}) is not allowed to '{action}' jobs.")
 
-    if action == "approve" and job.created_by == user.id and user.role not in ("admin", "super_admin"):
-        raise HTTPException(403, "You cannot approve a work order that you created. Another authorized approver must approve it.")
+    if action == "approve" and (job.created_by == user.id or getattr(job, "assigned_by_id", None) == user.id):
+        raise HTTPException(403, "Another authorized approver must approve this work order.")
 
     if action == "cancel":
         has_approve = "job.approve" in user_perms or "job.decide" in user_perms or "*" in user_perms or user.role == "super_admin"
@@ -4366,6 +4367,7 @@ def perform_job_action(
 
         assignee_id = job.assigned_to or job.contractor_id
         if assignee_id:
+            job.assigned_by_id = user.id
             assignee = db.get(m.User, assignee_id)
             assignee_name = assignee.name if assignee else "user"
             notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
@@ -4629,6 +4631,7 @@ def assign_job_direct(
 
     assignee_id = job.assigned_to or job.contractor_id
     if assignee_id:
+        job.assigned_by_id = user.id
         assignee = db.get(m.User, assignee_id)
         assignee_name = assignee.name if assignee else "user"
         if job.assigned_to:
@@ -5026,8 +5029,7 @@ def assign_technician_to_job(
 
     if body.role_in_job == "lead" or not job.assigned_to:
         job.assigned_to = body.user_id
-    if job.status in ("created", "planned"):
-        job.status = "approved"
+    job.assigned_by_id = user.id
 
     notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
     audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}", organization_id=job.organization_id)
@@ -9738,12 +9740,13 @@ def convert_request_to_job(
             title=req.title,
             description=desc,
             priority=prio,
-            status="approved" if body.assigned_to else "created",
+            status="created",
             estimated_hours=body.estimated_hours or 2.0,
             due_date=body.due_date,
             cost_centre_id=asset.cost_centre_id,
             created_by=req.requested_by or user.id,
             assigned_to=body.assigned_to or user.id,
+            assigned_by_id=user.id if body.assigned_to else None,
             loto_required=loto_req,
             warranty_at_creation=asset.under_warranty,
             breakdown_start_at=req.reported_down_at or req.created_at or utcnow(),
