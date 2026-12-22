@@ -6403,6 +6403,8 @@ def list_sops(
             "author_name": s.author_name,
             "approved_by": s.approved_by,
             "approved_at": s.approved_at.isoformat() if s.approved_at else None,
+            "rejected_by": getattr(s, "rejected_by", "") or "",
+            "rejection_reason": getattr(s, "rejection_reason", "") or "",
             "review_due_date": s.review_due_date.isoformat() if s.review_due_date else None,
             "updated_at": s.updated_at.isoformat() if s.updated_at else None,
         }
@@ -6532,7 +6534,25 @@ def sop_workflow_action(
         sop.status = "approved"
         sop.approved_by = user.name
         sop.approved_at = now
+        sop.rejected_by = ""
+        sop.rejection_reason = ""
         _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
+        if getattr(sop, "author_id", None) and sop.author_id != user.id:
+            notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was approved by {user.name}", "/documents", organization_id=sop.organization_id)
+    elif action == "reject":
+        if "sop.approve" not in perms and "*" not in perms:
+            raise HTTPException(403, "Not authorized to reject SOPs.")
+        if sop.status != "draft":
+            raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
+        reason = ((body or {}).get("reason") or "").strip()[:300]
+        sop.status = "rejected"
+        sop.approved_by = ""
+        sop.approved_at = None
+        sop.rejected_by = user.name
+        sop.rejection_reason = reason
+        _snapshot_sop_version(db, sop, change_notes=f"Rejected v{sop.version} by {user.name}" + (f": {reason}" if reason else ""))
+        if getattr(sop, "author_id", None) and sop.author_id != user.id:
+            notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was rejected by {user.name}" + (f" ({reason})" if reason else ""), "/documents", organization_id=sop.organization_id)
     elif action == "revise":
         if "doc.manage" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to revise SOPs.")
@@ -6553,6 +6573,8 @@ def sop_workflow_action(
         sop.author_name = user.name
         sop.approved_by = ""
         sop.approved_at = None
+        sop.rejected_by = ""
+        sop.rejection_reason = ""
         _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
     elif action == "archive":
         if "sop.approve" not in perms and "*" not in perms:
@@ -6560,7 +6582,7 @@ def sop_workflow_action(
         sop.status = "archived"
         _snapshot_sop_version(db, sop, change_notes=f"Archived v{sop.version} by {user.name}")
     else:
-        raise HTTPException(422, "Invalid SOP action. Use approve, revise, or archive.")
+        raise HTTPException(422, "Invalid SOP action. Use approve, reject, revise, or archive.")
 
     sop.updated_at = now
     audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})", organization_id=sop.organization_id)
@@ -6571,6 +6593,8 @@ def sop_workflow_action(
         "status": sop.status,
         "version": sop.version,
         "approved_by": sop.approved_by,
+        "rejected_by": getattr(sop, "rejected_by", "") or "",
+        "rejection_reason": getattr(sop, "rejection_reason", "") or "",
         "electronic_signature": {
             "id": esig.id,
             "signer_name": esig.signer_name,

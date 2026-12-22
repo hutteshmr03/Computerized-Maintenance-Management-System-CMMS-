@@ -25,6 +25,7 @@ const DOC_TYPES = {
 const SOP_STATUS = {
   approved: { label: 'Approved', bg: 'var(--tint-green-bg)', color: 'var(--tint-green-text)', border: 'var(--tint-green-border)' },
   draft: { label: 'Draft / Review', bg: 'var(--tint-amber-bg)', color: 'var(--tint-amber-text)', border: 'var(--tint-amber-border)' },
+  rejected: { label: 'Rejected', bg: 'var(--tint-red-bg, #fee2e2)', color: 'var(--tint-red-text, #b91c1c)', border: 'var(--tint-red-border, #fca5a5)' },
   archived: { label: 'Archived', bg: 'var(--surface-soft)', color: 'var(--mu)', border: 'var(--border-subtle)' },
 }
 
@@ -61,6 +62,7 @@ export default function Documents() {
   const [sopVersions, setSopVersions] = useState([])
   const [approveSopTarget, setApproveSopTarget] = useState(null)
   const [approvingSop, setApprovingSop] = useState(false)
+  const [rejectSopTarget, setRejectSopTarget] = useState(null)
 
   useEffect(() => {
     if (!viewSop?.id) {
@@ -276,6 +278,7 @@ export default function Documents() {
                 ['all', 'All SOPs'],
                 ['approved', 'Approved'],
                 ['draft', 'Draft / Review'],
+                ['rejected', 'Rejected'],
                 ['archived', 'Archived'],
               ].map(([k, label]) => (
                 <button key={k} type="button" className="chip" aria-pressed={sopStatusFilter === k} onClick={() => setSopStatusFilter(k)}>
@@ -325,22 +328,43 @@ export default function Documents() {
                           <span className="b" style={{ background: sm.bg, color: sm.color, border: `1px solid ${sm.border}`, fontSize: '11px' }}>
                             {sm.label}
                           </span>
+                          {s.status === 'approved' && s.approved_by && (
+                            <div className="small muted" style={{ marginTop: '3px' }}>
+                              By {s.approved_by}
+                            </div>
+                          )}
+                          {s.status === 'rejected' && (
+                            <div className="small" style={{ color: 'var(--tint-red-text, #b91c1c)', marginTop: '3px' }}>
+                              {s.rejected_by ? `By ${s.rejected_by}` : 'Rejected'}
+                              {s.rejection_reason ? ` — ${s.rejection_reason}` : ''}
+                            </div>
+                          )}
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
                             View Steps
                           </button>
                           {canApproveSop && s.status === 'draft' && !isSelfAuthored(s) && (
-                            <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'approve')}>
-                              Approve
-                            </button>
+                            <>
+                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve')}>
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                className="bt"
+                                style={{ fontSize: '11.5px', padding: '4px 10px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
+                                onClick={() => setRejectSopTarget(s)}
+                              >
+                                Reject
+                              </button>
+                            </>
                           )}
                           {canApproveSop && s.status === 'draft' && isSelfAuthored(s) && (
                             <span className="small muted" title="Another authorized approver must sign off">
                               Peer approval req.
                             </span>
                           )}
-                          {canUpload && s.status === 'approved' && (
+                          {canUpload && (s.status === 'approved' || s.status === 'rejected') && (
                             <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'revise')}>
                               New Rev
                             </button>
@@ -385,7 +409,16 @@ export default function Documents() {
           <div className="stack" style={{ gap: '12px' }}>
             <div style={{ background: 'var(--subtle)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
               <div><strong>Category:</strong> {viewSop.category} &bull; <strong>Scope:</strong> {viewSop.asset_name}</div>
-              <div><strong>Author:</strong> {viewSop.author_name} {viewSop.approved_by ? `• Approved by ${viewSop.approved_by}` : ''}</div>
+              <div>
+                <strong>Author:</strong> {viewSop.author_name}{' '}
+                {viewSop.approved_by ? `• Approved by ${viewSop.approved_by}` : ''}
+                {viewSop.status === 'rejected' && viewSop.rejected_by ? `• Rejected by ${viewSop.rejected_by}` : ''}
+              </div>
+              {viewSop.status === 'rejected' && viewSop.rejection_reason && (
+                <div style={{ marginTop: '4px', color: 'var(--tint-red-text, #b91c1c)' }}>
+                  <strong>Rejection Reason:</strong> {viewSop.rejection_reason}
+                </div>
+              )}
             </div>
             {viewSop.purpose && (
               <div>
@@ -425,9 +458,19 @@ export default function Documents() {
             )}
             <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
               {canApproveSop && viewSop.status === 'draft' && !isSelfAuthored(viewSop) && (
-                <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
-                  Approve &amp; Publish SOP
-                </button>
+                <>
+                  <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
+                    Approve &amp; Publish SOP
+                  </button>
+                  <button
+                    type="button"
+                    className="bt"
+                    style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
+                    onClick={() => setRejectSopTarget(viewSop)}
+                  >
+                    Reject SOP
+                  </button>
+                </>
               )}
               {canApproveSop && viewSop.status === 'draft' && isSelfAuthored(viewSop) && (
                 <span className="small muted" style={{ alignSelf: 'center' }}>
@@ -457,7 +500,57 @@ export default function Documents() {
           onClose={() => setApproveSopTarget(null)}
         />
       )}
+      {rejectSopTarget && (
+        <RejectSopModal
+          sop={rejectSopTarget}
+          onClose={() => setRejectSopTarget(null)}
+          onConfirm={async (reason) => {
+            await executeSopAction(rejectSopTarget.id, 'reject', { reason })
+            setRejectSopTarget(null)
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+function RejectSopModal({ sop, onClose, onConfirm }) {
+  const [reason, setReason] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      await onConfirm(reason)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title={`Reject SOP — ${sop.sop_code}`} onClose={onClose}>
+      <form onSubmit={submit} className="stack" style={{ gap: '12px' }}>
+        <div className="small muted">
+          {sop.title} (v{sop.version || '1.0'})
+        </div>
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>Rejection Reason (Optional)</label>
+          <textarea
+            rows="3"
+            placeholder="e.g. Missing LOTO isolation step, update safety precautions..."
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+          />
+        </div>
+        <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt" style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }} disabled={saving}>
+            {saving ? 'Rejecting…' : 'Confirm Reject'}
+          </button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 

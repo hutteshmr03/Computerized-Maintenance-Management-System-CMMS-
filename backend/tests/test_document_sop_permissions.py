@@ -371,3 +371,53 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
     )
 
 
+def test_sop_reject_workflow_visible_to_other_users_and_revisable(client):
+    engineer = login(client, "engineer@cmms.test", "Engineer@123")
+    plant_head = login(client, "planthead@cmms.test", "PlantHead@123")
+    tech = login(client, "tech@cmms.test", "Tech@123")
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # Engineer authors a draft SOP
+    created = client.post(
+        "/api/sops",
+        headers=engineer,
+        json={"sop_code": f"SOP-REJ-{tag}", "title": f"Reject Flow SOP {tag}"},
+    )
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+
+    # Non-approver (Engineer / Technician) cannot reject -> 403
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=engineer, json={"reason": "Nope"}).status_code == 403
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=tech, json={"reason": "Nope"}).status_code == 403
+
+    # Plant Head rejects the draft SOP with a reason -> 200
+    rej = client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=plant_head,
+        json={"reason": "Add LOTO step before restart"},
+    )
+    assert rej.status_code == 200, rej.text
+    assert rej.json()["status"] == "rejected"
+    assert rej.json()["rejected_by"] == "Ravi Plant Head"
+    assert rej.json()["rejection_reason"] == "Add LOTO step before restart"
+
+    # Rejecting an already-rejected SOP -> 409
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=plant_head, json={}).status_code == 409
+
+    # Other users (Engineer, Technician) see rejected status, reviewer, and reason in /api/sops
+    for hdr in (engineer, tech):
+        row = next(s for s in client.get("/api/sops", headers=hdr).json() if s["id"] == sid)
+        assert row["status"] == "rejected"
+        assert row["rejected_by"] == "Ravi Plant Head"
+        assert row["rejection_reason"] == "Add LOTO step before restart"
+
+    # Engineer revises rejected SOP -> returns to draft v1.1 and clears rejection fields
+    rev = client.post(f"/api/sops/{sid}/action/revise", headers=engineer, json={})
+    assert rev.status_code == 200, rev.text
+    assert rev.json()["status"] == "draft"
+    assert rev.json()["version"] == "1.1"
+    assert rev.json()["rejected_by"] == ""
+    assert rev.json()["rejection_reason"] == ""
+
+
+
