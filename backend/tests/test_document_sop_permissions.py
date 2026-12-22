@@ -354,18 +354,58 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
         == 200
     )
 
-    # Admin retains override ability in single-admin setups
+    # Admin is ALSO blocked from approving an SOP they authored (no admin exemption)
     adm_sop = client.post(
         "/api/sops",
         headers=admin,
-        json={"sop_code": f"SOP-ADM-{tag}", "title": f"Admin Override SOP {tag}"},
+        json={"sop_code": f"SOP-ADM-{tag}", "title": f"Admin Self-Approve Blocked {tag}"},
     )
     assert adm_sop.status_code == 201
+    adm_sid = adm_sop.json()["id"]
+    adm_self = client.post(
+        f"/api/sops/{adm_sid}/action/approve",
+        headers=admin,
+        json={"signature_password": "SuperAdmin@123", "signature_meaning": "Admin self release"},
+    )
+    assert adm_self.status_code == 403, adm_self.text
+    assert "You cannot approve an SOP that you authored or revised" in adm_self.json()["detail"]
+
+    # Another authorized approver (e.g. Quality Manager) can approve Admin's SOP
     assert (
         client.post(
-            f"/api/sops/{adm_sop.json()['id']}/action/approve",
-            headers=admin,
-            json={"signature_password": "SuperAdmin@123", "signature_meaning": "Admin release"},
+            f"/api/sops/{adm_sid}/action/approve",
+            headers=quality,
+            json={"signature_password": "Quality@123", "signature_meaning": "Independent approval of Admin SOP"},
+        ).status_code
+        == 200
+    )
+
+    # Legacy SOP with author_id=NULL blocks approval when normalized author_name matches approver
+    with SessionLocal() as db:
+        legacy_sop = m.SOPDocument(
+            organization_id=1,
+            site_id=1,
+            sop_code=f"SOP-LEG-{tag}",
+            title=f"Legacy SOP {tag}",
+            status="draft",
+            author_id=None,
+            author_name="  anita   MANAGER ",
+        )
+        db.add(legacy_sop)
+        db.commit()
+        leg_sid = legacy_sop.id
+
+    leg_self = client.post(
+        f"/api/sops/{leg_sid}/action/approve",
+        headers=manager,
+        json={"signature_password": "Manager@123", "signature_meaning": "Legacy self approve"},
+    )
+    assert leg_self.status_code == 403, leg_self.text
+    assert (
+        client.post(
+            f"/api/sops/{leg_sid}/action/approve",
+            headers=plant_head,
+            json={"signature_password": "PlantHead@123", "signature_meaning": "Independent approval of legacy SOP"},
         ).status_code
         == 200
     )

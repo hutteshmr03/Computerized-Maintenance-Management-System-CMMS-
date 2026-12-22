@@ -5172,13 +5172,28 @@ def list_purchase_requests(
 
 @app.post("/api/procurement/requests", status_code=201)
 def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("procurement.manage"))):
+    raw_part_id = body.get("part_id")
+    if isinstance(raw_part_id, bool) or raw_part_id is None:
+        raise HTTPException(422, "Valid part_id is required.")
     try:
-        part_id = int(body["part_id"])
-        qty = int(body["qty"])
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(422, "Valid part_id and positive integer qty are required.")
-    if qty <= 0:
-        raise HTTPException(422, "Purchase request quantity must be at least 1.")
+        part_id = int(raw_part_id)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Valid part_id is required.")
+
+    raw_qty = body.get("qty")
+    if isinstance(raw_qty, bool) or raw_qty is None:
+        raise HTTPException(422, "Quantity must be a whole number of at least 1")
+    if isinstance(raw_qty, int):
+        qty = raw_qty
+    elif isinstance(raw_qty, str):
+        q_str = raw_qty.strip()
+        if not q_str or not (q_str.isascii() and q_str.isdigit()):
+            raise HTTPException(422, "Quantity must be a whole number of at least 1")
+        qty = int(q_str)
+    else:
+        raise HTTPException(422, "Quantity must be a whole number of at least 1")
+    if qty < 1:
+        raise HTTPException(422, "Quantity must be a whole number of at least 1")
     part = load_in_tenant(db, m.SparePart, part_id, user)
     org_id = resolve_create_org(user, parent_org_id=part.organization_id)
 
@@ -6515,11 +6530,13 @@ def sop_workflow_action(
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to approve SOPs.")
         author_id = getattr(sop, "author_id", None)
+        norm = lambda s: " ".join((s or "").split()).lower()
+        user_names = {norm(n) for n in (user.name, getattr(user, "full_name", None)) if norm(n)}
         is_self_author = (
             (author_id is not None and author_id == user.id)
-            or (author_id is None and (sop.author_name or "").strip().lower() == (user.name or "").strip().lower())
+            or (author_id is None and norm(sop.author_name) in user_names)
         )
-        if is_self_author and user.role not in ("admin", "super_admin"):
+        if is_self_author:
             raise HTTPException(403, "You cannot approve an SOP that you authored or revised. Another authorized approver must sign off.")
         esig = verify_and_record_esig(
             db,

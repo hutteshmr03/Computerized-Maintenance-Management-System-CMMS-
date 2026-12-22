@@ -336,11 +336,12 @@ function CreatePRModal({ initialPartId, parts, onClose, onAdded }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
-    const parsedQty = parseInt(qty, 10)
-    if (!Number.isFinite(parsedQty) || parsedQty < 1) {
-      setErr('Quantity must be at least 1.')
+    const qtyStr = String(qty ?? '').trim()
+    if (!/^\d+$/.test(qtyStr) || Number(qtyStr) < 1) {
+      setErr('Quantity must be a whole number of at least 1')
       return
     }
+    const parsedQty = Number(qtyStr)
     setSaving(true)
     setErr('')
     try {
