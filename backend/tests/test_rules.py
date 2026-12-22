@@ -250,3 +250,39 @@ def test_kanban_columns_and_wo_self_approval_blocked(client, admin, manager, eng
     assert client.post(f"/api/jobs/{j4['id']}/action/approve", headers=manager, json={}).status_code == 403
     assert client.post(f"/api/jobs/{j4['id']}/action/approve", headers=engineer, json={}).status_code == 200
 
+
+def test_loto_sign_permission_enabled_for_tech_engineer_manager_and_enforced(client, admin, manager, engineer, tech, production):
+    from sqlalchemy import select
+    from app import models as m
+    from app.db import SessionLocal
+    from app.main import ensure_builtin_roles
+
+    # 1. Existing DB built-in roles receive job.loto_sign via ensure_builtin_roles
+    with SessionLocal() as db:
+        for rn in ("technician", "maintenance_engineer", "maintenance_manager"):
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == rn))
+            row.privileges = [p for p in (row.privileges or []) if p != "job.loto_sign"]
+        db.commit()
+        ensure_builtin_roles(db)
+        for rn in ("technician", "maintenance_engineer", "maintenance_manager"):
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == rn))
+            assert "job.loto_sign" in (row.privileges or [])
+
+    # 2. Tech sees job.loto_sign in /api/me and can sign LOTO then start work; role without job.loto_sign gets 403
+    assert "job.loto_sign" in client.get("/api/me", headers=tech).json()["permissions"]
+    a = new_asset(client, admin, "LOTO Perm Machine")
+    j = client.post(
+        "/api/jobs",
+        headers=engineer,
+        json={"type": "repair", "asset_id": a["id"], "title": "LOTO Valve Isolation", "priority": "high", "loto_required": True},
+    ).json()
+    jid = j["id"]
+    client.post(f"/api/jobs/{jid}/action/send", headers=engineer, json={})
+    client.post(f"/api/jobs/{jid}/action/approve", headers=manager, json={})
+
+    assert client.post(f"/api/jobs/{jid}/loto/sign", headers=production, json={"signature_password": "Prod@123", "signature_meaning": "Unauthorized"}).status_code == 403
+    assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 400
+    assert client.post(f"/api/jobs/{jid}/loto/sign", headers=tech, json={"signature_password": "Tech@123", "signature_meaning": "Zero energy verified"}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
+
+

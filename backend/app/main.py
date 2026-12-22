@@ -3611,7 +3611,7 @@ def sign_loto_permit(
     job_id: int,
     body: dict | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(require("job.loto_sign")),
 ):
     """Mandatory safety permit sign-off. Technicians verify each physical lockout with 21 CFR Part 11 e-signature."""
     job = load_in_tenant(db, m.Job, job_id, user)
@@ -7418,6 +7418,7 @@ def ensure_builtin_roles(db: Session):
         "calibration.view",
         "part.view",
         "job.view",
+        "job.loto_sign",
         "workforce.manage",
         "workforce.dispatch",
         "doc.view",
