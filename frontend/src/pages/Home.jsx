@@ -19,6 +19,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-green-bg)',
     border: 'var(--tint-green-border)',
     description: 'Equipment registry, hierarchy, BOM & asset lifecycle',
+    requiredPerms: ['asset.view', 'asset.details', 'asset.create', 'asset.edit', 'asset.delete', 'bom.manage'],
   },
   transfers: {
     to: '/transfers',
@@ -28,6 +29,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-blue-bg)',
     border: 'var(--tint-blue-border)',
     description: 'Request & approve equipment relocation between plants',
+    requiredPerms: ['asset.transfer', 'transfer.decide'],
   },
   jobs: {
     to: '/jobs',
@@ -37,6 +39,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-amber-bg)',
     border: 'var(--tint-amber-border)',
     description: 'Maintenance jobs, repairs, checklists & technician assignments',
+    requiredPerms: ['job.view', 'job.create', 'job.plan', 'job.send', 'job.approve', 'job.start', 'job.work', 'job.loto_sign', 'job.review', 'job.close'],
   },
   parts: {
     to: '/parts',
@@ -46,6 +49,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-violet-bg)',
     border: 'var(--tint-violet-border)',
     description: 'Inventory stock, bin locations & replenishment',
+    requiredPerms: ['part.view', 'part.manage'],
   },
   procurement: {
     to: '/procurement',
@@ -55,6 +59,7 @@ const MODULE_CONFIG = {
     bg: 'var(--home-proc-bg)',
     border: 'var(--home-proc-bd)',
     description: 'Purchase requests, approvals & vendor orders',
+    requiredPerms: ['procurement.view', 'procurement.manage', 'procurement.approve', 'procurement.order', 'procurement.receive'],
   },
   reports: {
     to: '/reports',
@@ -64,6 +69,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-cyan-bg)',
     border: 'var(--tint-cyan-border)',
     description: 'EN 13306 maintenance analytics, OEE & performance reports',
+    requiredPerms: ['report.view', 'report.export', 'kpi.view', 'oee.view'],
   },
   audit: {
     to: '/audit',
@@ -73,6 +79,7 @@ const MODULE_CONFIG = {
     bg: 'var(--surface-faint)',
     border: 'var(--border-input)',
     description: 'Immutable compliance & activity trail for all system events',
+    requiredPerms: ['audit.view'],
   },
   calibration: {
     to: '/calibration',
@@ -82,6 +89,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-green-soft)',
     border: 'var(--home-cal-bd)',
     description: 'ISO 9001 calibration certificates, standards & due dates',
+    requiredPerms: ['calibration.view', 'calibration.manage'],
   },
   users: {
     to: '/users',
@@ -91,6 +99,7 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-blue-soft)',
     border: 'var(--tint-blue-border)',
     description: 'User accounts, role assignments & privilege management',
+    requiredPerms: ['user.manage'],
   },
   security: {
     to: '/security',
@@ -100,16 +109,50 @@ const MODULE_CONFIG = {
     bg: 'var(--tint-red-soft)',
     border: 'var(--tint-red-border)',
     description: 'Password policy, session timeout & account lockout settings',
+    requiredPerms: ['user.manage'],
   },
 }
 
 export default function Home() {
-  const { user } = useAuth()
+  const { user, can } = useAuth()
   const menu = user?.menu || []
+  const canAny = (...perms) => perms.some((p) => can(p))
 
-  const modules = menu
-    .filter((k) => MODULE_CONFIG[k])
-    .map((k) => ({ key: k, ...MODULE_CONFIG[k] }))
+  const modules = Object.entries(MODULE_CONFIG)
+    .filter(([k, cfg]) => {
+      if (k === 'security') return menu.includes('security')
+      if (cfg.requiredPerms) return canAny(...cfg.requiredPerms)
+      return true
+    })
+    .map(([k, cfg]) => ({ key: k, ...cfg }))
+
+  const shortcuts = [
+    can('job.create') && {
+      to: '/breakdowns?tab=requests&action=new',
+      label: '⚡ Report Breakdown',
+      primary: true,
+    },
+    canAny('job.view', 'job.create', 'job.approve') && {
+      to: '/breakdowns?tab=requests',
+      label: '📋 Operator Requests',
+    },
+    canAny('job.view', 'downtime.view', 'downtime.manage') && {
+      to: '/breakdowns',
+      label: '📉 Breakdown & RCA',
+    },
+    canAny('plan.view', 'plan.manage') && {
+      to: '/plans',
+      label: '📅 PM Plans',
+    },
+    canAny('workforce.manage', 'workforce.dispatch', 'job.work') && {
+      to: '/workforce',
+      label: '👷 Workforce & Shifts',
+    },
+    canAny('asset.view', 'asset.details', 'job.view') && {
+      to: '/scan',
+      label: '📷 Scan QR',
+    },
+  ].filter(Boolean)
 
   const firstName = (user?.full_name || user?.name || 'User').split(' ')[0]
   const count = modules.length
@@ -141,50 +184,20 @@ export default function Home() {
           Welcome back, {firstName} 👋
         </h1>
 
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <Link
-            to="/breakdowns?tab=requests&action=new"
-            className="bt p"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            ⚡ Report Breakdown
-          </Link>
-          <Link
-            to="/breakdowns?tab=requests"
-            className="bt"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            📋 Operator Requests
-          </Link>
-          <Link
-            to="/breakdowns"
-            className="bt"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            📉 Breakdown &amp; RCA
-          </Link>
-          <Link
-            to="/plans"
-            className="bt"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            📅 PM Plans
-          </Link>
-          <Link
-            to="/workforce"
-            className="bt"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            👷 Workforce &amp; Shifts
-          </Link>
-          <Link
-            to="/scan"
-            className="bt"
-            style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
-          >
-            📷 Scan QR
-          </Link>
-        </div>
+        {shortcuts.length > 0 && (
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {shortcuts.map((sc) => (
+              <Link
+                key={sc.to}
+                to={sc.to}
+                className={sc.primary ? 'bt p' : 'bt'}
+                style={{ textDecoration: 'none', fontWeight: 600, fontSize: '12.5px', padding: '7px 14px' }}
+              >
+                {sc.label}
+              </Link>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Module Cards Grid */}
