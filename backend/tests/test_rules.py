@@ -286,3 +286,27 @@ def test_loto_sign_permission_enabled_for_tech_engineer_manager_and_enforced(cli
     assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
 
 
+def test_transfer_requester_cannot_approve_own_except_admin(client, admin, manager):
+    a = new_asset(client, admin, "Self Transfer Guard", movable=True)
+    locs = client.get("/api/locations", headers=admin).json()
+    loc1 = next(l for l in locs if l["name"] != a["location"])
+    loc2 = next(l for l in locs if l["name"] == a["location"])
+
+    # Manager requests transfer -> Manager cannot approve own (403); Admin can approve (200)
+    t_mgr = client.post(f"/api/assets/{a['id']}/transfer", headers=manager, json={"to_location_id": loc1["id"]})
+    assert t_mgr.status_code == 201
+    t_mgr_id = t_mgr.json()["id"]
+    mgr_id = client.get("/api/me", headers=manager).json()["id"]
+    assert next(x for x in client.get("/api/transfers", headers=manager).json() if x["id"] == t_mgr_id)["requested_by_id"] == mgr_id
+
+    assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=manager, json={}).status_code == 403
+    assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=admin, json={}).json()["status"] == "approved"
+
+    # Admin requests transfer -> Admin IS exempted and can approve own (200)
+    t_adm = client.post(f"/api/assets/{a['id']}/transfer", headers=admin, json={"to_location_id": loc2["id"]})
+    assert t_adm.status_code == 201
+    t_adm_id = t_adm.json()["id"]
+    assert client.post(f"/api/transfers/{t_adm_id}/approve", headers=admin, json={}).json()["status"] == "approved"
+
+
+

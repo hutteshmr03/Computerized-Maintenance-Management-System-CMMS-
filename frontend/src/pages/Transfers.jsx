@@ -8,7 +8,7 @@ const TONE = { pending: 'amber', approved: 'green', rejected: 'red' }
 const LABEL = { pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' }
 
 export default function Transfers() {
-  const { can } = useAuth()
+  const { user, can } = useAuth()
   const toast = useToast()
   const canRequest = can('asset.transfer')
   const canDetails = can('asset.details')
@@ -121,7 +121,13 @@ export default function Transfers() {
                   <td>
                     {t.status === 'pending' && can('transfer.decide') && (
                       <div className="row" style={{ flexWrap: 'nowrap' }}>
-                        <button className="primary" onClick={() => decide(t, 'approve')}>Approve</button>
+                        {(t.requested_by_id !== user?.id || ['admin', 'super_admin'].includes(user?.role)) ? (
+                          <button className="primary" onClick={() => decide(t, 'approve')}>Approve</button>
+                        ) : (
+                          <span className="small muted" style={{ alignSelf: 'center' }} title="Another authorized approver must approve this transfer">
+                            Peer approval req.
+                          </span>
+                        )}
                         <button className="danger" onClick={() => setRejecting(t)}>Reject</button>
                       </div>
                     )}

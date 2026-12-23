@@ -8162,6 +8162,7 @@ def list_transfers(
             "status": t.status,
             "reason": t.reason,
             "requested_by": user_name(db, t.requested_by),
+            "requested_by_id": t.requested_by,
             "created_at": t.created_at.isoformat(),
         }
         for t in rows
@@ -8200,6 +8201,8 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
     t = load_in_tenant(db, m.Transfer, transfer_id, user)
     if t.status != "pending":
         raise HTTPException(404, "Transfer not pending.")
+    if decision == "approve" and t.requested_by == user.id and user.role not in ("admin", "super_admin"):
+        raise HTTPException(403, "Another authorized approver must decide this transfer.")
 
     if decision == "approve":
         t.status = "approved"
