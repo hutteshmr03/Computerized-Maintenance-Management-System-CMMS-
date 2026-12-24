@@ -294,6 +294,7 @@ export default function JobDetail() {
             .filter((a) => a !== 'edit')
             .map((a) => {
               const isStartDisabled = a === 'start' && job.loto_required && !job.loto_signed
+              const isChecklistBlocked = (a === 'review' || a === 'close') && job.all_mandatory_checked === false
               return (
                 <button
                   key={a}
@@ -306,8 +307,14 @@ export default function JobDetail() {
                       ? 'btn'
                       : ''
                   }
-                  disabled={isStartDisabled}
-                  title={isStartDisabled ? 'You must sign the LOTO permit above before starting.' : undefined}
+                  disabled={isStartDisabled || isChecklistBlocked}
+                  title={
+                    isStartDisabled
+                      ? 'You must sign the LOTO permit above before starting.'
+                      : isChecklistBlocked
+                      ? 'Complete all mandatory checklist steps first'
+                      : undefined
+                  }
                   onClick={() => {
                     if (a === 'reject') setRejecting(true)
                     else if (a === 'close') setShowCloseModal(true)
@@ -398,47 +405,53 @@ export default function JobDetail() {
             {!job.checklists || job.checklists.length === 0 ? (
               <p className="muted">No specific procedure steps defined for this job.</p>
             ) : (
-              <div className="stack" style={{ gap: '8px' }}>
-                {job.checklists.map((step) => {
-                  const isDone = Boolean(step.is_completed ?? step.completed)
-                  const isMandatory = Boolean(step.is_mandatory ?? step.mandatory)
-                  const stepText = step.task_description ?? step.description ?? ''
-                  return (
-                    <label
-                      key={step.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '10px',
-                        padding: '10px',
-                        borderRadius: '6px',
-                        backgroundColor: isDone ? 'var(--ok-bg)' : 'var(--paper)',
-                        cursor: can('job.work') ? 'pointer' : 'default',
-                        border: '1px solid var(--line)',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isDone}
-                        disabled={!can('job.work') || job.status === 'closed'}
-                        onChange={() => handleToggleChecklist(step.id)}
-                        style={{ marginTop: '3px', width: '20px', height: '20px' }}
-                      />
-                      <div style={{ flex: 1 }}>
-                        <div style={{ textDecoration: isDone ? 'line-through' : 'none', fontWeight: 500 }}>
-                          {step.step_number}. {stepText}
-                          {isMandatory && <span className="badge red small" style={{ marginLeft: '6px' }}>Mandatory</span>}
-                        </div>
-                        {isDone && (
-                          <div className="small muted">
-                            ✓ Signed by {step.completed_by || 'Technician'} at {fmtDateTime(step.completed_at)}
+              <>
+                <div className="stack" style={{ gap: '8px' }}>
+                  {job.checklists.map((step) => {
+                    const isDone = Boolean(step.is_completed ?? step.completed)
+                    const isMandatory = Boolean(step.is_mandatory ?? step.mandatory)
+                    const stepText = step.task_description ?? step.description ?? ''
+                    return (
+                      <label
+                        key={step.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: '10px',
+                          padding: '10px',
+                          borderRadius: '6px',
+                          backgroundColor: isDone ? 'var(--ok-bg)' : 'var(--paper)',
+                          cursor: can('job.work') ? 'pointer' : 'default',
+                          border: '1px solid var(--line)',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isDone}
+                          disabled={!can('job.work') || job.status === 'closed'}
+                          onChange={() => handleToggleChecklist(step.id)}
+                          style={{ marginTop: '3px', width: '20px', height: '20px' }}
+                        />
+                        <div style={{ flex: 1 }}>
+                          <div style={{ textDecoration: isDone ? 'line-through' : 'none', fontWeight: 500 }}>
+                            {step.step_number}. {stepText}
+                            {isMandatory && <span className="badge red small" style={{ marginLeft: '6px' }}>Mandatory</span>}
                           </div>
-                        )}
-                      </div>
-                    </label>
-                  )
-                })}
-              </div>
+                          {isDone && (
+                            <div className="small muted">
+                              ✓ Signed by {step.completed_by || 'Technician'} at {fmtDateTime(step.completed_at)}
+                            </div>
+                          )}
+                        </div>
+                      </label>
+                    )
+                  })}
+                </div>
+                <div className="small muted" style={{ marginTop: '8px' }}>
+                  {job.checklists.filter((s) => Boolean(s.is_mandatory ?? s.mandatory) && Boolean(s.is_completed ?? s.completed)).length} of{' '}
+                  {job.checklists.filter((s) => Boolean(s.is_mandatory ?? s.mandatory)).length} mandatory steps completed
+                </div>
+              </>
             )}
           </section>
 

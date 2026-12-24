@@ -969,6 +969,10 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
     )
     assert res_add2.status_code == 201
 
+    for step in client.get(f"/api/jobs/{job['id']}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{job['id']}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+
     close_res = client.post(
         f"/api/jobs/{job['id']}/action/close",
         headers=tech,

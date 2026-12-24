@@ -4158,6 +4158,14 @@ def _load_assignable_user(db: Session, target_user_id: int, actor: m.User) -> m.
     return target
 
 
+def _missing_mandatory_checklist_steps(job: m.Job) -> list[int]:
+    return sorted(
+        int(c.step_number)
+        for c in (job.checklists or [])
+        if getattr(c, "is_mandatory", False) and not getattr(c, "is_completed", False)
+    )
+
+
 @app.post("/api/jobs/{job_id}/action/{action}")
 def perform_job_action(
     job_id: int,
@@ -4234,6 +4242,13 @@ def perform_job_action(
         job.start_time = now
 
     elif action == "review":
+        missing_steps = _missing_mandatory_checklist_steps(job)
+        if missing_steps:
+            steps_str = ", ".join(str(n) for n in missing_steps)
+            raise HTTPException(
+                409,
+                f"Complete all mandatory checklist steps before submitting for review. Missing step(s): {steps_str}.",
+            )
         job.status = "review"
         if "contractor_invoice_amount" in body:
             job.contractor_invoice_amount = float(body["contractor_invoice_amount"])
@@ -4242,6 +4257,13 @@ def perform_job_action(
         notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=job.organization_id), f"Job #{job.id} submitted for review: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "close":
+        missing_steps = _missing_mandatory_checklist_steps(job)
+        if missing_steps:
+            steps_str = ", ".join(str(n) for n in missing_steps)
+            raise HTTPException(
+                409,
+                f"Complete all mandatory checklist steps before closing. Missing step(s): {steps_str}.",
+            )
         if job.type == "repair" and not (job.breakdown_reason or body.get("breakdown_reason")):
             raise HTTPException(422, "Please record why it broke before closing.")
 

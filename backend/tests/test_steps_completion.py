@@ -196,6 +196,9 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
         assert verify_esig_integrity(row) is False
 
     client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={})
+    for step in client.get(f"/api/jobs/{jid}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
     client.put(
         f"/api/jobs/{jid}/work",
         headers=tech,

@@ -163,6 +163,9 @@ def test_tc_006_complete_maintenance_moves_to_verification(client, admin, manage
     jid = job["id"]
 
     _advance_job_to_in_progress(client, tech, manager, job, worker_password="Tech@123")
+    for step in client.get(f"/api/jobs/{jid}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
     client.put(
         f"/api/jobs/{jid}/work",
         headers=tech,
@@ -189,6 +192,9 @@ def test_tc_007_issue_spare_parts_updates_inventory_quantity(client, admin, mana
 
     r_part = client.post(f"/api/jobs/{jid}/parts", headers=tech, json={"part_id": part["id"], "qty": 1})
     assert r_part.status_code == 201, r_part.text
+    for step in client.get(f"/api/jobs/{jid}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
     client.put(
         f"/api/jobs/{jid}/work",
         headers=tech,
@@ -232,6 +238,9 @@ def test_tc_008_stock_below_minimum_triggers_low_stock_alert(client, admin, stor
     ).json()
     jid = job["id"]
     _advance_job_to_in_progress(client, manager, admin, job)
+    for step in client.get(f"/api/jobs/{jid}", headers=manager).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=manager, json={"completed": True}).status_code == 200
     assert client.post(f"/api/jobs/{jid}/parts", headers=manager, json={"part_id": part["id"], "qty": 3}).status_code == 201
     client.put(
         f"/api/jobs/{jid}/work",
@@ -398,6 +407,9 @@ def test_tc_014_close_work_order_preserves_closure_and_audit_history(client, adm
     jid = job["id"]
 
     _advance_job_to_in_progress(client, manager, admin, job)
+    for step in client.get(f"/api/jobs/{jid}", headers=manager).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=manager, json={"completed": True}).status_code == 200
     client.put(
         f"/api/jobs/{jid}/work",
         headers=manager,

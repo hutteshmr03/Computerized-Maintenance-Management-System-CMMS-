@@ -85,6 +85,10 @@ def test_full_lifecycle_and_stock_deduction(client, superadmin, tech, manager):
     r = client.post(f"/api/jobs/{jid}/parts", headers=tech, json={"part_id": part["id"], "qty": 4})
     assert r.status_code == 201
 
+    for step in client.get(f"/api/jobs/{jid}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+
     # repair job cannot close without a breakdown reason
     assert client.post(f"/api/jobs/{jid}/action/close", headers=tech, json={}).status_code == 422
     client.put(f"/api/jobs/{jid}/work", headers=tech,
@@ -223,6 +227,9 @@ def test_kanban_columns_and_wo_self_approval_blocked(client, admin, manager, eng
     client.post(f"/api/jobs/{j2['id']}/action/send", headers=tech, json={})
     client.post(f"/api/jobs/{j2['id']}/action/approve", headers=manager, json={})
     client.post(f"/api/jobs/{j2['id']}/action/start", headers=tech, json={})
+    for step in client.get(f"/api/jobs/{j2['id']}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{j2['id']}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
     client.put(f"/api/jobs/{j2['id']}/work", headers=tech, json={"breakdown_reason": "Belt worn", "action_taken": "Replaced"})
     assert (
         client.post(
@@ -351,6 +358,10 @@ def test_wo_work_assign_patch_and_transfer_integrity(client, admin, manager, eng
     assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=production, json={"action_taken": "No perm"}).status_code == 403
     assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"breakdown_reason": "Bearing wear", "action_taken": "Replaced"}).status_code == 200
 
+    for step in client.get(f"/api/jobs/{j_patch['id']}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{j_patch['id']}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+
     assert client.post(f"/api/jobs/{j_patch['id']}/action/review", headers=tech, json={}).status_code == 200
     assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"action_taken": "Refined in review"}).status_code == 200
 
@@ -401,6 +412,120 @@ def test_wo_work_assign_patch_and_transfer_integrity(client, admin, manager, eng
         assert res_m.status_code == 403
         assert "Another authorized approver must decide this transfer." in res_m.json()["detail"]
     assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=admin, json={}).status_code == 200
+
+
+def test_wo_checklist_gate_on_review_and_close(client, admin, manager, tech):
+    import uuid
+    from app import models as m
+    from app.db import SessionLocal
+
+    tag = uuid.uuid4().hex[:6]
+    a = new_asset(client, admin, f"Checklist Gate {tag}")
+
+    # 1. Job with mandatory + optional steps: review blocked (409) until all mandatory steps ticked;
+    #    optional (is_mandatory=False) unticked step does NOT block review or close.
+    j1 = new_job(client, tech, a["id"]).json()
+    j1_id = j1["id"]
+    with SessionLocal() as db:
+        steps = db.query(m.WorkOrderChecklist).filter_by(job_id=j1_id).order_by(m.WorkOrderChecklist.step_number).all()
+        assert len(steps) >= 2
+        steps[-1].is_mandatory = False  # make last step optional
+        db.commit()
+
+    assert client.post(f"/api/jobs/{j1_id}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{j1_id}/action/approve", headers=manager, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{j1_id}/action/start", headers=tech, json={}).status_code == 200
+    client.put(f"/api/jobs/{j1_id}/work", headers=tech, json={"breakdown_reason": "Loose bolt", "action_taken": "Tightened"})
+
+    detail = client.get(f"/api/jobs/{j1_id}", headers=tech).json()
+    assert detail["all_mandatory_checked"] is False
+
+    # Review blocked with 409 listing mandatory step numbers
+    r_rev_block = client.post(f"/api/jobs/{j1_id}/action/review", headers=tech, json={})
+    assert r_rev_block.status_code == 409
+    assert "Complete all mandatory checklist steps before submitting for review." in r_rev_block.json()["detail"]
+    assert "1" in r_rev_block.json()["detail"]
+    assert "2" in r_rev_block.json()["detail"]
+
+    # Close blocked BEFORE e-sig check (returns 409 even when no e-sig payload provided)
+    r_cls_block = client.post(f"/api/jobs/{j1_id}/action/close", headers=tech, json={})
+    assert r_cls_block.status_code == 409
+    assert "1" in r_cls_block.json()["detail"]
+
+    # Tick mandatory steps only (leave optional last step unticked)
+    for step in detail["checklists"]:
+        if step["is_mandatory"]:
+            assert client.post(f"/api/jobs/{j1_id}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+
+    detail_after = client.get(f"/api/jobs/{j1_id}", headers=tech).json()
+    assert detail_after["all_mandatory_checked"] is True
+
+    # Review succeeds even with optional step unticked, and close succeeds too
+    assert client.post(f"/api/jobs/{j1_id}/action/review", headers=tech, json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/jobs/{j1_id}/action/close",
+            headers=manager,
+            json={"signature_password": "Manager@123", "signature_meaning": "Checklist gate verified"},
+        ).status_code
+        == 200
+    )
+
+    # 2. Untick one mandatory step on a new job -> direct close blocked (409), allowed after ticking
+    j2 = new_job(client, tech, a["id"]).json()
+    j2_id = j2["id"]
+    client.post(f"/api/jobs/{j2_id}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{j2_id}/action/approve", headers=manager, json={})
+    client.post(f"/api/jobs/{j2_id}/action/start", headers=tech, json={})
+    client.put(f"/api/jobs/{j2_id}/work", headers=tech, json={"breakdown_reason": "Fuse", "action_taken": "Replaced"})
+    steps2 = client.get(f"/api/jobs/{j2_id}", headers=tech).json()["checklists"]
+    for s in steps2[:-1]:
+        client.post(f"/api/jobs/{j2_id}/checklists/{s['id']}/toggle", headers=tech, json={"completed": True})
+    r_cls2_block = client.post(
+        f"/api/jobs/{j2_id}/action/close",
+        headers=tech,
+        json={"signature_password": "Tech@123", "signature_meaning": "Premature close"},
+    )
+    assert r_cls2_block.status_code == 409
+    assert str(steps2[-1]["step_number"]) in r_cls2_block.json()["detail"]
+    client.post(f"/api/jobs/{j2_id}/checklists/{steps2[-1]['id']}/toggle", headers=tech, json={"completed": True})
+    assert (
+        client.post(
+            f"/api/jobs/{j2_id}/action/close",
+            headers=tech,
+            json={"signature_password": "Tech@123", "signature_meaning": "Closed after last mandatory step"},
+        ).status_code
+        == 200
+    )
+
+    # 3. Job with NO checklist steps is unaffected
+    j3 = new_job(client, tech, a["id"]).json()
+    j3_id = j3["id"]
+    with SessionLocal() as db:
+        db.query(m.WorkOrderChecklist).filter_by(job_id=j3_id).delete()
+        db.commit()
+    assert client.get(f"/api/jobs/{j3_id}", headers=tech).json()["all_mandatory_checked"] is True
+    client.post(f"/api/jobs/{j3_id}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{j3_id}/action/approve", headers=manager, json={})
+    client.post(f"/api/jobs/{j3_id}/action/start", headers=tech, json={})
+    client.put(f"/api/jobs/{j3_id}/work", headers=tech, json={"breakdown_reason": "Reset", "action_taken": "Reset"})
+    assert client.post(f"/api/jobs/{j3_id}/action/review", headers=tech, json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/jobs/{j3_id}/action/close",
+            headers=manager,
+            json={"signature_password": "Manager@123", "signature_meaning": "No checklist close"},
+        ).status_code
+        == 200
+    )
+
+    # 4. Reject and revise (reopen) remain unaffected even when mandatory checklist steps are unticked
+    j4 = new_job(client, tech, a["id"]).json()
+    j4_id = j4["id"]
+    client.post(f"/api/jobs/{j4_id}/action/send", headers=tech, json={})
+    assert client.post(f"/api/jobs/{j4_id}/action/reject", headers=manager, json={"reason": "Missing info"}).status_code == 200
+    assert client.post(f"/api/jobs/{j4_id}/action/revise", headers=tech, json={}).status_code == 200
+
 
 
 
