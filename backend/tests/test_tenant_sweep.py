@@ -157,8 +157,11 @@ TENANT_SCOPED_ROUTES = {
     ("GET", "/api/reports/failure-heatmap"),
     ("GET", "/api/reports/downtime"),
     ("GET", "/api/reports/mtbf"),
+    ("GET", "/api/reports/breakdown-analysis"),
     ("GET", "/api/reports/export"),
+    ("GET", "/api/reports/schedules"),
     ("POST", "/api/reports/schedule-email"),
+    ("DELETE", "/api/reports/schedules/{schedule_id}"),
     ("GET", "/api/dashboard"),
     ("GET", "/api/transfers"),
     ("POST", "/api/assets/{asset_id}/transfer"),
@@ -412,7 +415,8 @@ def two_tenant_fixture(client):
             jpart = m.JobPart(organization_id=org.id, job_id=job.id, part_id=part.id, warehouse_id=wh.id, qty=1, unit_cost=part.unit_cost)
             aud = m.AuditLog(organization_id=org.id, user_name=user.name, action="sweep_seed", entity="asset", entity_id=asset.id, detail=f"{tag} SENTINEL AUDIT")
             notif = m.Notification(organization_id=org.id, user_id=user.id, message=f"{tag} SENTINEL NOTIF")
-            db.add_all([alert, step, loto, assign, jpart, aud, notif])
+            sched = m.ReportSchedule(organization_id=org.id, recipient_email=f"rep_{tag.lower()}@cmms.test", frequency="weekly", report_type="breakdown", created_by=user.id)
+            db.add_all([alert, step, loto, assign, jpart, aud, notif, sched])
             db.commit()
 
             return {
@@ -446,6 +450,7 @@ def two_tenant_fixture(client):
                 "assign_id": assign.id,
                 "jp_id": jpart.id,
                 "transfer_id": transfer.id,
+                "schedule_id": sched.id,
             }
 
         run_id = uuid.uuid4().hex[:5].upper()
@@ -571,6 +576,7 @@ def test_route_sweep_get_and_detail_isolation(client, two_tenant_fixture):
         f"/api/sops?asset_id={org_a['asset_id']}",
         f"/api/reports/downtime?asset_id={org_a['asset_id']}",
         f"/api/reports/mtbf?asset_id={org_a['asset_id']}",
+        f"/api/reports/breakdown-analysis?asset_id={org_a['asset_id']}",
         f"/api/calibrations?asset_id={org_a['asset_id']}",
         f"/api/requests?asset_id={org_a['asset_id']}",
         f"/api/breakdowns?asset_id={org_a['asset_id']}",
@@ -601,6 +607,7 @@ def test_route_sweep_mutations_reject_org_a_targets(client, two_tenant_fixture):
         ("PUT", f"/api/jobs/{org_a['job_id']}/work", {"json": {"breakdown_reason": "Tampered"}}),
         ("DELETE", f"/api/jobs/{org_a['job_id']}/assignments/{org_a['assign_id']}", {}),
         ("DELETE", f"/api/jobs/{org_a['job_id']}/parts/{org_a['jp_id']}", {}),
+        ("DELETE", f"/api/reports/schedules/{org_a['schedule_id']}", {}),
         ("PUT", f"/api/technicians/{org_a['user_id']}", {"json": {"availability": "busy"}}),
         ("PUT", f"/api/iot/sensors/{org_a['sensor_id']}", {"json": {"critical_threshold": 999}}),
         ("PUT", f"/api/vendors/{org_a['vendor_id']}", {"json": {"name": "Hijacked Vendor"}}),

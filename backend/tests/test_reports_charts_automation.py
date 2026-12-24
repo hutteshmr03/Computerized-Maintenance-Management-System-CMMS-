@@ -1,0 +1,537 @@
+import logging
+import uuid
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import func, select
+
+from app import db as _db
+from app import main as app_main
+from app import models as m
+from app.security import hash_password
+
+
+def _auth_header(client, email: str, password: str) -> dict:
+    res = client.post("/api/login", json={"email": email, "password": password})
+    assert res.status_code == 200, res.text
+    return {"Authorization": f"Bearer {res.json()['token']}"}
+
+
+def _create_isolated_org_with_users(tag: str, *, seed_loc: bool = True):
+    with _db.SessionLocal() as db:
+        org = m.Organization(code=f"ORG-{tag}", name=f"AutoOrg {tag}", is_active=True)
+        db.add(org)
+        db.flush()
+        site = None
+        loc = None
+        if seed_loc:
+            site = m.Site(organization_id=org.id, code=f"ST-{tag}", name=f"Site {tag}", is_active=True)
+            db.add(site)
+            db.flush()
+            loc = m.Location(organization_id=org.id, site_id=site.id, name=f"Z_Loc {tag}")
+            db.add(loc)
+            db.flush()
+
+        users = {}
+        for role in (
+            "maintenance_manager",
+            "purchase_manager",
+            "store_manager",
+            "quality_manager",
+            "plant_head",
+            "maintenance_engineer",
+        ):
+            u = m.User(
+                name=f"{role} {tag}",
+                full_name=f"{role} {tag}",
+                username=f"{role}_{tag.lower()}",
+                email=f"{role}_{tag.lower()}@cmms.test",
+                password_hash=hash_password("Pass@12345"),
+                role=role,
+                organization_id=org.id,
+                site_id=site.id if site else None,
+                locations=[loc.name] if loc else [],
+                status="active",
+                must_reset_password=False,
+            )
+            db.add(u)
+            db.flush()
+            users[role] = u
+        db.commit()
+        return {
+            "org_id": org.id,
+            "site_id": site.id if site else None,
+            "loc_id": loc.id if loc else None,
+            "users": {r: {"id": u.id, "email": u.email, "name": u.name} for r, u in users.items()},
+        }
+
+
+def _cleanup_org(*org_ids: int):
+    if not org_ids:
+        return
+    with _db.SessionLocal() as db:
+        oid_set = list(org_ids)
+        uids = [u_id for (u_id,) in db.execute(select(m.User.id).where(m.User.organization_id.in_(oid_set))).all()]
+        if uids:
+            for tbl in reversed(m.Base.metadata.sorted_tables):
+                if "user_id" in tbl.c and tbl.name not in ("users",):
+                    db.execute(tbl.delete().where(tbl.c.user_id.in_(uids)))
+        for tbl in reversed(m.Base.metadata.sorted_tables):
+            if "organization_id" in tbl.c:
+                db.execute(tbl.delete().where(tbl.c.organization_id.in_(oid_set)))
+            elif tbl.name == "organizations":
+                db.execute(tbl.delete().where(tbl.c.id.in_(oid_set)))
+        db.commit()
+
+
+def test_breakdown_analysis_empty_data_tenant_and_permissions(client):
+    tag_a = uuid.uuid4().hex[:6].upper()
+    tag_b = uuid.uuid4().hex[:6].upper()
+    org_a = _create_isolated_org_with_users(tag_a)
+    org_b = _create_isolated_org_with_users(tag_b)
+    try:
+        _run_test_breakdown_analysis(client, tag_a, org_a, org_b)
+    finally:
+        _cleanup_org(org_a["org_id"], org_b["org_id"])
+
+
+def _run_test_breakdown_analysis(client, tag_a, org_a, org_b):
+
+    h_mgr_a = _auth_header(client, org_a["users"]["maintenance_manager"]["email"], "Pass@12345")
+    h_store_a = _auth_header(client, org_a["users"]["store_manager"]["email"], "Pass@12345")
+    h_mgr_b = _auth_header(client, org_b["users"]["maintenance_manager"]["email"], "Pass@12345")
+
+    # 1. Permission check: store_manager (no report.view) gets 403
+    assert client.get("/api/reports/breakdown-analysis", headers=h_store_a).status_code == 403
+    assert client.get("/api/reports/export?report_type=breakdown", headers=h_store_a).status_code == 403
+
+    # 2. Empty DB / zero breakdowns returns clean empty shape
+    empty_res = client.get("/api/reports/breakdown-analysis", headers=h_mgr_a)
+    assert empty_res.status_code == 200, empty_res.text
+    empty = empty_res.json()
+    assert empty["kpi"]["total_downtime_hours"] == 0.0
+    assert empty["kpi"]["mttr_hours"] == 0.0
+    assert empty["kpi"]["mtbf_hours"] == 0.0
+    assert empty["kpi"]["open_breakdowns"] == 0
+    assert empty["kpi"]["breakdown_count"] == 0
+    assert empty["pareto"] == []
+    assert empty["causes"] == []
+    assert len(empty["monthly"]) == 12
+    assert empty["heatmap"]["rows"] == []
+    assert empty["recent"] == []
+
+    # 3. Populate breakdown data in Org A (closed + open, blank and populated failure_cause)
+    with _db.SessionLocal() as db:
+        a1 = m.Asset(
+            organization_id=org_a["org_id"],
+            site_id=org_a["site_id"],
+            location_id=org_a["loc_id"],
+            code=f"BD-A1-{tag_a}",
+            name=f"Press Line {tag_a}",
+            tier="asset",
+            criticality="A",
+        )
+        a2 = m.Asset(
+            organization_id=org_a["org_id"],
+            site_id=org_a["site_id"],
+            location_id=org_a["loc_id"],
+            code=f"BD-A2-{tag_a}",
+            name=f"Conveyor {tag_a}",
+            tier="asset",
+            criticality="B",
+        )
+        db.add_all([a1, a2])
+        db.flush()
+        yr = date.today().year
+        mgr_id = org_a["users"]["maintenance_manager"]["id"]
+
+        j1 = m.Job(
+            organization_id=org_a["org_id"],
+            site_id=org_a["site_id"],
+            wo_number=f"WO-BD1-{tag_a}",
+            type="repair",
+            din_type="repair",
+            asset_id=a1.id,
+            title="Main cylinder seal failure",
+            status="closed",
+            created_by=mgr_id,
+            failure_cause="Seal wear",
+            root_cause_analysis="Aged O-ring",
+            corrective_action="Replaced seal kit",
+            downtime_minutes=180.0,  # 3.0 h
+            created_at=datetime(yr, 3, 10, 9, 0, 0),
+        )
+        j2 = m.Job(
+            organization_id=org_a["org_id"],
+            site_id=org_a["site_id"],
+            wo_number=f"WO-BD2-{tag_a}",
+            type="repair",
+            din_type="repair",
+            asset_id=a2.id,
+            title="Roller belt slip",
+            status="completed",
+            created_by=mgr_id,
+            failure_cause="",  # blank -> "Not recorded"
+            downtime_minutes=60.0,  # 1.0 h
+            created_at=datetime(yr, 3, 15, 11, 0, 0),
+        )
+        j_open = m.Job(
+            organization_id=org_a["org_id"],
+            site_id=org_a["site_id"],
+            wo_number=f"WO-BD3-{tag_a}",
+            type="repair",
+            din_type="repair",
+            asset_id=a1.id,
+            title="Intermittent relay fault",
+            status="in_progress",
+            created_by=mgr_id,
+            created_at=datetime(yr, 4, 2, 8, 0, 0),
+        )
+        db.add_all([j1, j2, j_open])
+        db.commit()
+        a1_id = a1.id
+
+    res = client.get(f"/api/reports/breakdown-analysis?year={date.today().year}", headers=h_mgr_a)
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["kpi"]["total_downtime_hours"] == 4.0
+    assert data["kpi"]["breakdown_count"] == 2
+    assert data["kpi"]["open_breakdowns"] == 1
+    assert data["kpi"]["mttr_hours"] == 2.0
+    assert data["kpi"]["mtbf_hours"] > 0
+
+    # Pareto top asset is Press Line (3.0 h = 75.0%), Conveyor (1.0 h -> 100.0% cumulative)
+    assert len(data["pareto"]) == 2
+    assert data["pareto"][0]["asset_name"] == f"Press Line {tag_a}"
+    assert data["pareto"][0]["hours"] == 3.0
+    assert data["pareto"][0]["cumulative_pct"] == 75.0
+    assert data["pareto"][1]["cumulative_pct"] == 100.0
+
+    # Failure causes group blanks as "Not recorded"
+    causes_map = {c["cause"]: c["count"] for c in data["causes"]}
+    assert causes_map["Seal wear"] == 1
+    assert causes_map["Not recorded"] == 1
+
+    # Monthly trend (March index 2 has 2 breakdowns, 4.0h downtime, 2.0h MTTR)
+    mar = next(m_row for m_row in data["monthly"] if m_row["month"] == "Mar")
+    assert mar["breakdown_count"] == 2
+    assert mar["downtime_hours"] == 4.0
+    assert mar["mttr_hours"] == 2.0
+
+    # Heatmap asset x month
+    assert len(data["heatmap"]["rows"]) == 2
+    press_hm = next(r for r in data["heatmap"]["rows"] if r["asset_id"] == a1_id)
+    assert press_hm["counts"][2] == 1  # March
+
+    # Recent list & RCA status
+    assert len(data["recent"]) == 3
+    by_wo = {r["wo_number"]: r for r in data["recent"]}
+    assert by_wo[f"WO-BD1-{tag_a}"]["rca_status"] == "Completed"
+    assert by_wo[f"WO-BD2-{tag_a}"]["cause"] == "Not recorded"
+    assert by_wo[f"WO-BD2-{tag_a}"]["rca_status"] == "Pending"
+
+    # Asset & date-range filters
+    yr = date.today().year
+    filtered = client.get(
+        f"/api/reports/breakdown-analysis?asset_id={a1_id}&from={yr}-03-01&to={yr}-03-31",
+        headers=h_mgr_a,
+    ).json()
+    assert filtered["kpi"]["breakdown_count"] == 1
+    assert filtered["kpi"]["total_downtime_hours"] == 3.0
+
+    # Export CSV works for breakdown report_type
+    csv_res = client.get(f"/api/reports/export?report_type=breakdown&year={yr}", headers=h_mgr_a)
+    assert csv_res.status_code == 200
+    assert "text/csv" in csv_res.headers["content-type"]
+    assert f"WO-BD1-{tag_a}" in csv_res.text
+
+    # 4. Tenant isolation: Org B sees empty breakdown data and 404 when filtering by Org A asset
+    res_b = client.get(f"/api/reports/breakdown-analysis?year={yr}", headers=h_mgr_b)
+    assert res_b.status_code == 200
+    assert res_b.json()["kpi"]["breakdown_count"] == 0
+    assert client.get(f"/api/reports/breakdown-analysis?asset_id={a1_id}", headers=h_mgr_b).status_code == 404
+
+
+def test_scheduler_automations_idempotent_and_status(client):
+    tag = uuid.uuid4().hex[:6].upper()
+    org = _create_isolated_org_with_users(tag)
+    try:
+        _run_test_scheduler_automations(client, tag, org)
+    finally:
+        _cleanup_org(org["org_id"])
+
+
+def _run_test_scheduler_automations(client, tag, org):
+    org_id = org["org_id"]
+    users = org["users"]
+    h_mgr = _auth_header(client, users["maintenance_manager"]["email"], "Pass@12345")
+
+    with _db.SessionLocal() as db:
+        asset = m.Asset(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            location_id=org["loc_id"],
+            code=f"AUT-{tag}",
+            name=f"Auto Machine {tag}",
+            tier="asset",
+            criticality="A",
+        )
+        db.add(asset)
+        db.flush()
+
+        # 1. Low stock spare part (stock 2 <= min 5, max 14 -> whole qty 12)
+        part = m.SparePart(
+            organization_id=org_id,
+            sku=f"SKU-{tag}",
+            name=f"Auto Bearing {tag}",
+            stock=2,
+            min_level=5,
+            max_level=14,
+            unit_cost=100.0,
+            vendor="SKF",
+        )
+        db.add(part)
+
+        # 2. Calibration due in 7 days + overdue calibration (and non-triggering 10d one)
+        cal_7 = m.Calibration(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            asset_id=asset.id,
+            last_calibrated_date=date.today() - timedelta(days=358),
+            next_due_date=date.today() + timedelta(days=7),
+            calibrated_by="Lab",
+            certificate_number=f"CAL7-{tag}",
+            result="pass",
+        )
+        cal_over = m.Calibration(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            asset_id=asset.id,
+            last_calibrated_date=date.today() - timedelta(days=370),
+            next_due_date=date.today() - timedelta(days=2),
+            calibrated_by="Lab",
+            certificate_number=f"CALOVER-{tag}",
+            result="pass",
+        )
+        cal_10 = m.Calibration(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            asset_id=asset.id,
+            last_calibrated_date=date.today() - timedelta(days=355),
+            next_due_date=date.today() + timedelta(days=10),
+            calibrated_by="Lab",
+            certificate_number=f"CAL10-{tag}",
+            result="pass",
+        )
+        db.add_all([cal_7, cal_over, cal_10])
+
+        # 3. Contract expiring in 1 day + expired contract
+        c_1 = m.Contract(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            contract_number=f"AMC1-{tag}",
+            asset_id=asset.id,
+            vendor_name="Vendor One",
+            contract_type="annual_amc",
+            start_date=date.today() - timedelta(days=364),
+            end_date=date.today() + timedelta(days=1),
+        )
+        c_exp = m.Contract(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            contract_number=f"AMCEXP-{tag}",
+            asset_id=asset.id,
+            vendor_name="Vendor Two",
+            contract_type="warranty",
+            start_date=date.today() - timedelta(days=400),
+            end_date=date.today() - timedelta(days=3),
+        )
+        db.add_all([c_1, c_exp])
+
+        # 4. Approval escalation: job in sent_for_approval > 24h
+        old_time = app_main.utcnow() - timedelta(hours=30)
+        j_pend = m.Job(
+            organization_id=org_id,
+            site_id=org["site_id"],
+            wo_number=f"WO-ESC-{tag}",
+            type="scheduled",
+            din_type="servicing",
+            asset_id=asset.id,
+            title=f"Pending approval {tag}",
+            status="sent_for_approval",
+            created_by=users["maintenance_engineer"]["id"],
+            created_at=old_time,
+        )
+        db.add(j_pend)
+
+        # 5. Repeat breakdown: 3 repair jobs in last 30 days
+        for i in range(3):
+            db.add(
+                m.Job(
+                    organization_id=org_id,
+                    site_id=org["site_id"],
+                    wo_number=f"WO-REP{i}-{tag}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title=f"Repeat fault {i}",
+                    status="closed",
+                    created_by=users["maintenance_engineer"]["id"],
+                    created_at=app_main.utcnow() - timedelta(days=i + 1),
+                )
+            )
+        db.commit()
+        part_id = part.id
+        asset_id = asset.id
+        cal7_id, calover_id, cal10_id = cal_7.id, cal_over.id, cal_10.id
+        c1_id, cexp_id = c_1.id, c_exp.id
+        jp_id = j_pend.id
+
+    # Run sweep #1
+    with _db.SessionLocal() as db:
+        app_main.run_scheduled_pm_sweep(db)
+
+    with _db.SessionLocal() as db:
+        prs = db.scalars(select(m.PurchaseRequest).where(m.PurchaseRequest.organization_id == org_id, m.PurchaseRequest.part_id == part_id)).all()
+        assert len(prs) == 1
+        assert prs[0].status == "requested"
+        assert prs[0].qty == 12
+        assert prs[0].requested_by == users["store_manager"]["id"]
+
+        # Verify system audit entries & expected recipients notified
+        audits = db.scalars(select(m.AuditLog).where(m.AuditLog.organization_id == org_id)).all()
+        assert all(a.user_name == "system" for a in audits if a.action.startswith("auto_"))
+        cal_aud_ids = {a.entity_id for a in audits if a.action == "auto_calibration_due"}
+        assert cal7_id in cal_aud_ids and calover_id in cal_aud_ids and cal10_id not in cal_aud_ids
+        con_aud_ids = {a.entity_id for a in audits if a.action == "auto_contract_expiry"}
+        assert c1_id in con_aud_ids and cexp_id in con_aud_ids
+        assert any(a.action == "auto_approval_escalation" and a.entity_id == jp_id for a in audits)
+        assert any(a.action == "auto_repeat_breakdown" and a.entity_id == asset_id for a in audits)
+
+        notif_count_after_run1 = db.scalar(select(func.count(m.Notification.id)).where(m.Notification.organization_id == org_id))
+        audit_count_after_run1 = len(audits)
+        assert notif_count_after_run1 > 0
+
+        # Role targeting spot checks
+        store_msgs = [n.message for n in db.scalars(select(m.Notification).where(m.Notification.user_id == users["store_manager"]["id"])).all()]
+        purchase_msgs = [n.message for n in db.scalars(select(m.Notification).where(m.Notification.user_id == users["purchase_manager"]["id"])).all()]
+        qual_msgs = [n.message for n in db.scalars(select(m.Notification).where(m.Notification.user_id == users["quality_manager"]["id"])).all()]
+        ph_msgs = [n.message for n in db.scalars(select(m.Notification).where(m.Notification.user_id == users["plant_head"]["id"])).all()]
+        assert any("Low stock alert" in x for x in store_msgs)
+        assert any("Low stock alert" in x for x in purchase_msgs)
+        assert any("Contract alert" in x for x in purchase_msgs)
+        assert any("Calibration alert" in x for x in qual_msgs)
+        assert any("Approval escalation" in x for x in ph_msgs)
+        assert any("Repeat breakdown alert" in x for x in ph_msgs)
+
+    # Run sweep #2 -> MUST NOT create duplicate PRs, notifications, or audit logs
+    with _db.SessionLocal() as db:
+        app_main.run_scheduled_pm_sweep(db)
+
+    with _db.SessionLocal() as db:
+        prs_2 = db.scalars(select(m.PurchaseRequest).where(m.PurchaseRequest.organization_id == org_id, m.PurchaseRequest.part_id == part_id)).all()
+        assert len(prs_2) == 1
+        notif_count_after_run2 = db.scalar(select(func.count(m.Notification.id)).where(m.Notification.organization_id == org_id))
+        audit_count_after_run2 = db.scalar(select(func.count(m.AuditLog.id)).where(m.AuditLog.organization_id == org_id))
+        assert notif_count_after_run2 == notif_count_after_run1
+        assert audit_count_after_run2 == audit_count_after_run1
+
+    # Scheduler status endpoint exposes automation counts
+    st = client.get("/api/plans/scheduler-status", headers=h_mgr)
+    assert st.status_code == 200
+    st_json = st.json()
+    assert "automations" in st_json
+    for key in (
+        "low_stock_prs",
+        "calibration_alerts",
+        "contract_alerts",
+        "approval_escalations",
+        "repeat_breakdown_alerts",
+        "scheduled_reports_sent",
+    ):
+        assert key in st_json["automations"]
+
+
+def test_report_schedules_crud_and_scheduler_mail_delivery(client, monkeypatch, caplog):
+    tag_a = uuid.uuid4().hex[:6].upper()
+    tag_b = uuid.uuid4().hex[:6].upper()
+    org_a = _create_isolated_org_with_users(tag_a)
+    org_b = _create_isolated_org_with_users(tag_b)
+    try:
+        _run_test_report_schedules(client, monkeypatch, caplog, tag_a, org_a, org_b)
+    finally:
+        _cleanup_org(org_a["org_id"], org_b["org_id"])
+
+
+def _run_test_report_schedules(client, monkeypatch, caplog, tag_a, org_a, org_b):
+
+    h_mgr_a = _auth_header(client, org_a["users"]["maintenance_manager"]["email"], "Pass@12345")
+    h_store_a = _auth_header(client, org_a["users"]["store_manager"]["email"], "Pass@12345")
+    h_mgr_b = _auth_header(client, org_b["users"]["maintenance_manager"]["email"], "Pass@12345")
+
+    # Permission check: store_manager denied
+    assert client.post("/api/reports/schedule-email", headers=h_store_a, json={"email": "x@y.com", "frequency": "daily"}).status_code == 403
+    assert client.get("/api/reports/schedules", headers=h_store_a).status_code == 403
+
+    # Create schedule
+    r_create = client.post(
+        "/api/reports/schedule-email",
+        headers=h_mgr_a,
+        json={"email": f"exec_{tag_a.lower()}@example.com", "frequency": "daily", "report_type": "breakdown"},
+    )
+    assert r_create.status_code == 200, r_create.text
+    sched_id = r_create.json()["id"]
+    assert r_create.json()["organization_id"] == org_a["org_id"]
+    assert r_create.json()["last_sent_at"] is None
+
+    # List & tenant isolation
+    list_a = client.get("/api/reports/schedules", headers=h_mgr_a).json()
+    assert any(s["id"] == sched_id for s in list_a)
+    list_b = client.get("/api/reports/schedules", headers=h_mgr_b).json()
+    assert all(s["id"] != sched_id for s in list_b)
+    assert client.delete(f"/api/reports/schedules/{sched_id}", headers=h_mgr_b).status_code == 404
+
+    # 1. Without MAIL_* configured: logs warning and does NOT crash, leaves last_sent_at None
+    for var in ("MAIL_SERVER", "MAIL_FROM", "MAIL_USERNAME", "MAIL_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+    with caplog.at_level(logging.WARNING, logger="cmms.api"):
+        with _db.SessionLocal() as db:
+            app_main.run_scheduled_pm_sweep(db)
+    assert any("not configured" in rec.message for rec in caplog.records)
+    assert next(s for s in client.get("/api/reports/schedules", headers=h_mgr_a).json() if s["id"] == sched_id)["last_sent_at"] is None
+
+    # 2. With MAIL_* configured + mocked FastMail.send_message: sends KPI summary + CSV attachment & sets last_sent_at
+    sent_messages = []
+
+    async def fake_send(self, message):
+        sent_messages.append({
+            "subject": message.subject,
+            "recipients": list(message.recipients),
+            "body": message.body,
+            "attachments": list(message.attachments),
+        })
+
+    monkeypatch.setenv("MAIL_SERVER", "smtp.example.com")
+    monkeypatch.setenv("MAIL_FROM", "noreply@example.com")
+    monkeypatch.setenv("MAIL_PORT", "587")
+    monkeypatch.setattr(app_main.FastMail, "send_message", fake_send)
+
+    with _db.SessionLocal() as db:
+        app_main.run_scheduled_pm_sweep(db)
+
+    assert len(sent_messages) == 1
+    assert f"exec_{tag_a.lower()}@example.com" in [str(r) for r in sent_messages[0]["recipients"]]
+    assert "Total Downtime" in sent_messages[0]["body"]
+    assert "MTTR" in sent_messages[0]["body"]
+    assert len(sent_messages[0]["attachments"]) == 1
+
+    sched_after = next(s for s in client.get("/api/reports/schedules", headers=h_mgr_a).json() if s["id"] == sched_id)
+    assert sched_after["last_sent_at"] is not None
+
+    # Running sweep immediately again does NOT re-send daily schedule
+    with _db.SessionLocal() as db:
+        app_main.run_scheduled_pm_sweep(db)
+    assert len(sent_messages) == 1
+
+    # Delete schedule
+    assert client.delete(f"/api/reports/schedules/{sched_id}", headers=h_mgr_a).status_code == 200
+    assert all(s["id"] != sched_id for s in client.get("/api/reports/schedules", headers=h_mgr_a).json())

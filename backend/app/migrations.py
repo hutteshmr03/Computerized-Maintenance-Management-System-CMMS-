@@ -242,10 +242,15 @@ def _run_schema_self_heal_with_engine(target_engine):
             "job_photos",
             "audit_log",
             "notifications",
+            "report_schedules",
         ):
             add_missing_columns(tbl_with_org_only, [
                 ("organization_id", "INTEGER DEFAULT 1"),
             ])
+
+        add_missing_columns("report_schedules", [
+            ("last_sent_at", ts_type),
+        ])
 
         conn.commit()
 

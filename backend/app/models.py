@@ -898,3 +898,17 @@ class ElectronicSignature(Base):
     signature_hash: Mapped[str] = mapped_column(String(64))
     notes: Mapped[str] = mapped_column(String(240), default="")
     signed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class ReportSchedule(Base):
+    """Automated recurring report email delivery schedules."""
+    __tablename__ = "report_schedules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    recipient_email: Mapped[str] = mapped_column(String(160))
+    frequency: Mapped[str] = mapped_column(String(20), default="weekly")  # daily | weekly | monthly
+    report_type: Mapped[str] = mapped_column(String(40), default="breakdown")  # breakdown | summary | kpis | oee
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
