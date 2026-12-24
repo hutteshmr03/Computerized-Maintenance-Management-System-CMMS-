@@ -286,27 +286,121 @@ def test_loto_sign_permission_enabled_for_tech_engineer_manager_and_enforced(cli
     assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
 
 
-def test_transfer_requester_cannot_approve_own_except_admin(client, admin, manager):
-    a = new_asset(client, admin, "Self Transfer Guard", movable=True)
+def test_wo_work_assign_patch_and_transfer_integrity(client, admin, manager, engineer, tech, production):
+    import uuid
+    from app import models as m
+    from app.db import SessionLocal
+    from app.security import hash_password
+
+    tag = uuid.uuid4().hex[:6]
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+
+    # 1. PATCH /api/jobs/{id}: creator or job.approve may edit; others get 403
+    a_patch = new_asset(client, admin, f"Patch Integrity {tag}")
+    j_patch = new_job(client, tech, a_patch["id"]).json()
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=production, json={"title": "Prod hijack"}).status_code == 403
+
+    # Custom role with only job.create cannot edit someone else's job; custom role with only job.approve CAN edit
+    r_creator_only = f"wo_creator_{tag}"
+    r_approver_only = f"wo_approver_{tag}"
+    r_disp_role = f"disp_only_{tag}"
+    assert client.post("/api/roles", headers=admin, json={"name": r_creator_only, "display_name": "WO Creator", "privileges": ["job.create", "job.view"]}).status_code == 201
+    assert client.post("/api/roles", headers=admin, json={"name": r_approver_only, "display_name": "WO Approver", "privileges": ["job.approve", "job.view"]}).status_code == 201
+    assert client.post("/api/roles", headers=admin, json={"name": r_disp_role, "display_name": "Dispatcher", "privileges": ["workforce.dispatch", "job.view"]}).status_code == 201
+
+    with SessionLocal() as db:
+        for nm, em, rn in (
+            ("Other Creator", f"cr_{tag}@cmms.test", r_creator_only),
+            ("Custom Approver", f"ap_{tag}@cmms.test", r_approver_only),
+            ("Custom Dispatcher", f"dsp_{tag}@cmms.test", r_disp_role),
+        ):
+            db.add(
+                m.User(
+                    name=nm,
+                    full_name=nm,
+                    username=f"{rn}_{tag}",
+                    email=em,
+                    password_hash=hash_password("UserPass@123"),
+                    role=rn,
+                    organization_id=1,
+                    site_id=1,
+                    status="active",
+                    must_reset_password=False,
+                )
+            )
+        db.commit()
+
+    h_other_creator = {"Authorization": f"Bearer {client.post('/api/login', json={'email': f'cr_{tag}@cmms.test', 'password': 'UserPass@123'}).json()['token']}"}
+    h_custom_approver = {"Authorization": f"Bearer {client.post('/api/login', json={'email': f'ap_{tag}@cmms.test', 'password': 'UserPass@123'}).json()['token']}"}
+    h_dsp = {"Authorization": f"Bearer {client.post('/api/login', json={'email': f'dsp_{tag}@cmms.test', 'password': 'UserPass@123'}).json()['token']}"}
+
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=h_other_creator, json={"title": "Other creator blocked"}).status_code == 403
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=tech, json={"title": "Creator edited"}).status_code == 200
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=engineer, json={"title": "Engineer edited"}).status_code == 200
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=manager, json={"title": "Manager edited"}).status_code == 200
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=admin, json={"title": "Admin edited"}).status_code == 200
+    assert client.patch(f"/api/jobs/{j_patch['id']}", headers=h_custom_approver, json={"title": "Approver edited"}).status_code == 200
+
+    # 2. PUT /api/jobs/{id}/work: only in_progress or review allowed; otherwise 409; permission checked
+    assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"action_taken": "Too early"}).status_code == 409
+    assert client.post(f"/api/jobs/{j_patch['id']}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{j_patch['id']}/action/approve", headers=manager, json={}).status_code == 200
+    assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"action_taken": "Still approved"}).status_code == 409
+
+    assert client.post(f"/api/jobs/{j_patch['id']}/action/start", headers=tech, json={}).status_code == 200
+    assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=production, json={"action_taken": "No perm"}).status_code == 403
+    assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"breakdown_reason": "Bearing wear", "action_taken": "Replaced"}).status_code == 200
+
+    assert client.post(f"/api/jobs/{j_patch['id']}/action/review", headers=tech, json={}).status_code == 200
+    assert client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"action_taken": "Refined in review"}).status_code == 200
+
+    # 3. PUT /api/jobs/{id}/assign uses workforce.dispatch and refuses terminal statuses (completed/closed/rejected/cancelled)
+    assert client.put(f"/api/jobs/{j_patch['id']}/assign", headers=tech, json={"assigned_to": tech_id}).status_code == 403
+    assert client.put(f"/api/jobs/{j_patch['id']}/assign", headers=h_dsp, json={"assigned_to": tech_id}).status_code == 200
+
+    assert client.post(f"/api/jobs/{j_patch['id']}/action/close", headers=manager, json={"signature_password": "Manager@123", "signature_meaning": "Verified"}).status_code == 200
+    r_closed_work = client.put(f"/api/jobs/{j_patch['id']}/work", headers=tech, json={"action_taken": "After close"})
+    assert r_closed_work.status_code == 409
+    assert "closed and cannot be edited" in r_closed_work.json()["detail"].lower()
+
+    for term_status in ("completed", "closed", "rejected", "cancelled"):
+        with SessionLocal() as db:
+            row = db.get(m.Job, j_patch["id"])
+            row.status = term_status
+            db.commit()
+        assert client.put(f"/api/jobs/{j_patch['id']}/assign", headers=manager, json={"assigned_to": tech_id}).status_code == 409
+        assert client.post(f"/api/jobs/{j_patch['id']}/assignments", headers=manager, json={"user_id": tech_id, "role_in_job": "lead"}).status_code == 409
+
+    # 4. Transfers: requester cannot approve or reject (even Admin -> 403); another authorized approver succeeds
+    a_tr = new_asset(client, admin, f"Transfer Integrity {tag}", movable=True)
     locs = client.get("/api/locations", headers=admin).json()
-    loc1 = next(l for l in locs if l["name"] != a["location"])
-    loc2 = next(l for l in locs if l["name"] == a["location"])
+    to_loc = next(l for l in locs if l["name"] != a_tr["location"])
 
-    # Manager requests transfer -> Manager cannot approve own (403); Admin can approve (200)
-    t_mgr = client.post(f"/api/assets/{a['id']}/transfer", headers=manager, json={"to_location_id": loc1["id"]})
-    assert t_mgr.status_code == 201
-    t_mgr_id = t_mgr.json()["id"]
-    mgr_id = client.get("/api/me", headers=manager).json()["id"]
-    assert next(x for x in client.get("/api/transfers", headers=manager).json() if x["id"] == t_mgr_id)["requested_by_id"] == mgr_id
-
-    assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=manager, json={}).status_code == 403
-    assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=admin, json={}).json()["status"] == "approved"
-
-    # Admin requests transfer -> Admin IS exempted and can approve own (200)
-    t_adm = client.post(f"/api/assets/{a['id']}/transfer", headers=admin, json={"to_location_id": loc2["id"]})
+    t_adm = client.post(f"/api/assets/{a_tr['id']}/transfer", headers=admin, json={"to_location_id": to_loc["id"], "reason": "Self transfer check"})
     assert t_adm.status_code == 201
     t_adm_id = t_adm.json()["id"]
-    assert client.post(f"/api/transfers/{t_adm_id}/approve", headers=admin, json={}).json()["status"] == "approved"
+
+    tr_list = client.get("/api/transfers", headers=admin).json()
+    admin_id = client.get("/api/me", headers=admin).json()["id"]
+    assert next(x for x in tr_list if x["id"] == t_adm_id)["requested_by_id"] == admin_id
+
+    for decision in ("approve", "reject"):
+        res = client.post(f"/api/transfers/{t_adm_id}/{decision}", headers=admin, json={"reason": "Self decide"})
+        assert res.status_code == 403
+        assert "Another authorized approver must decide this transfer." in res.json()["detail"]
+
+    assert client.post(f"/api/transfers/{t_adm_id}/approve", headers=manager, json={}).status_code == 200
+
+    # Manager requester also cannot approve or reject own transfer (403); Admin peer approves (200)
+    back_loc = next(l for l in locs if l["name"] == a_tr["location"])
+    t_mgr = client.post(f"/api/assets/{a_tr['id']}/transfer", headers=manager, json={"to_location_id": back_loc["id"], "reason": "Manager return"})
+    assert t_mgr.status_code == 201
+    t_mgr_id = t_mgr.json()["id"]
+    for decision in ("approve", "reject"):
+        res_m = client.post(f"/api/transfers/{t_mgr_id}/{decision}", headers=manager, json={"reason": "Self decide"})
+        assert res_m.status_code == 403
+        assert "Another authorized approver must decide this transfer." in res_m.json()["detail"]
+    assert client.post(f"/api/transfers/{t_mgr_id}/approve", headers=admin, json={}).status_code == 200
 
 
 
