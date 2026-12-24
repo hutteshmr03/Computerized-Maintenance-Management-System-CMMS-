@@ -553,3 +553,141 @@ def _run_test_report_schedules(client, monkeypatch, caplog, tag_a, org_a, org_b)
     # Delete schedule
     assert client.delete(f"/api/reports/schedules/{sched_id}", headers=h_mgr_a).status_code == 200
     assert all(s["id"] != sched_id for s in client.get("/api/reports/schedules", headers=h_mgr_a).json())
+
+
+def test_failure_heatmap_asset_category_and_typical_cause(client):
+    tag_a = uuid.uuid4().hex[:6].upper()
+    tag_b = uuid.uuid4().hex[:6].upper()
+    org_a = _create_isolated_org_with_users(tag_a)
+    org_b = _create_isolated_org_with_users(tag_b)
+    try:
+        from app.seed import _ensure_failure_codes
+
+        h_mgr_a = _auth_header(client, org_a["users"]["maintenance_manager"]["email"], "Pass@12345")
+        h_mgr_b = _auth_header(client, org_b["users"]["maintenance_manager"]["email"], "Pass@12345")
+        mgr_id = org_a["users"]["maintenance_manager"]["id"]
+
+        with _db.SessionLocal() as db:
+            _ensure_failure_codes(db)
+            db.commit()
+
+            a_hyd = m.Asset(
+                organization_id=org_a["org_id"],
+                site_id=org_a["site_id"],
+                code=f"HYD-{tag_a}",
+                name="Hydraulic Press",
+                category="Hydraulics",
+                criticality="A",
+            )
+            a_pwr = m.Asset(
+                organization_id=org_a["org_id"],
+                site_id=org_a["site_id"],
+                code=f"PWR-{tag_a}",
+                name="Backup Generator",
+                category="Power",
+                criticality="A",
+            )
+            a_gen = m.Asset(
+                organization_id=org_a["org_id"],
+                site_id=org_a["site_id"],
+                code=f"GEN-{tag_a}",
+                name="Misc Fan",
+                category="",
+                criticality="C",
+            )
+            db.add_all([a_hyd, a_pwr, a_gen])
+            db.flush()
+
+            # 1. Recorded causes (2x "Seal wear", 1x "Alignment drift") -> most frequent "Seal wear"
+            # 2. ISO 14224 fallback ("Power", "Failure to start", blank failure_cause) -> library cause
+            # 3. No recorded cause and no library match -> typical_cause is None, blank asset category -> "General"
+            jobs = [
+                m.Job(
+                    organization_id=org_a["org_id"],
+                    site_id=org_a["site_id"],
+                    wo_number=f"WO-HM1-{tag_a}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=a_hyd.id,
+                    title="Press leak 1",
+                    status="closed",
+                    created_by=mgr_id,
+                    failure_mode="Fluid leak",
+                    failure_cause="Seal wear",
+                ),
+                m.Job(
+                    organization_id=org_a["org_id"],
+                    site_id=org_a["site_id"],
+                    wo_number=f"WO-HM2-{tag_a}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=a_hyd.id,
+                    title="Press leak 2",
+                    status="completed",
+                    created_by=mgr_id,
+                    failure_mode="Fluid leak",
+                    failure_cause="Alignment drift",
+                ),
+                m.Job(
+                    organization_id=org_a["org_id"],
+                    site_id=org_a["site_id"],
+                    wo_number=f"WO-HM3-{tag_a}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=a_hyd.id,
+                    title="Press leak 3",
+                    status="closed",
+                    created_by=mgr_id,
+                    failure_mode="Fluid leak",
+                    failure_cause="Seal wear",
+                ),
+                m.Job(
+                    organization_id=org_a["org_id"],
+                    site_id=org_a["site_id"],
+                    wo_number=f"WO-HM4-{tag_a}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=a_pwr.id,
+                    title="Gen no start",
+                    status="closed",
+                    created_by=mgr_id,
+                    failure_mode="Failure to start",
+                    failure_cause="",
+                ),
+                m.Job(
+                    organization_id=org_a["org_id"],
+                    site_id=org_a["site_id"],
+                    wo_number=f"WO-HM5-{tag_a}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=a_gen.id,
+                    title="Sensor glitch",
+                    status="closed",
+                    created_by=mgr_id,
+                    failure_mode="Unmapped custom mode",
+                    failure_cause="",
+                ),
+            ]
+            db.add_all(jobs)
+            db.commit()
+
+        res = client.get("/api/reports/failure-heatmap", headers=h_mgr_a)
+        assert res.status_code == 200, res.text
+        rows = res.json()
+        by_key = {(r["asset_category"], r["failure_mode"]): r for r in rows}
+
+        assert by_key[("Hydraulics", "Fluid leak")]["count"] == 3
+        assert by_key[("Hydraulics", "Fluid leak")]["typical_cause"] == "Seal wear"
+
+        assert by_key[("Power", "Failure to start")]["count"] == 1
+        assert by_key[("Power", "Failure to start")]["typical_cause"] == "Dead starter battery / fuel starvation"
+
+        assert ("General", "Unmapped custom mode") in by_key
+        assert by_key[("General", "Unmapped custom mode")]["count"] == 1
+        assert by_key[("General", "Unmapped custom mode")]["typical_cause"] is None
+
+        # Tenant isolation: org B has no failure heatmap rows
+        assert client.get("/api/reports/failure-heatmap", headers=h_mgr_b).json() == []
+    finally:
+        _cleanup_org(org_a["org_id"], org_b["org_id"])
+

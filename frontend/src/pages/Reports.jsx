@@ -430,9 +430,11 @@ export default function Reports() {
                     const heatColor = count >= 4 ? 'var(--red)' : count >= 2 ? 'var(--amb)' : 'var(--grn)'
                     return (
                       <tr key={i}>
-                        <td style={{ fontWeight: 600 }}>{h.category}</td>
+                        <td style={{ fontWeight: 600 }}>{h.asset_category || h.category || 'General'}</td>
                         <td>{h.failure_mode}</td>
-                        <td style={{ color: 'var(--mu)' }}>{h.typical_cause || 'Lubrication starvation'}</td>
+                        <td className={!h.typical_cause ? 'muted' : undefined} style={h.typical_cause ? undefined : { color: 'var(--mu)' }}>
+                          {h.typical_cause || 'Not recorded'}
+                        </td>
                         <td style={{ textAlign: 'center', fontWeight: 700 }}>
                           {count}
                         </td>

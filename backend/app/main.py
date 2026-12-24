@@ -8308,16 +8308,45 @@ def get_oee_metrics(db: Session = Depends(get_db), user: m.User = Depends(curren
 @app.get("/api/reports/failure-heatmap")
 def get_failure_frequency_heatmap(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """ISO 14224 Failure Frequency & Mode Heatmap."""
-    repairs = db.scalars(tenant_scope(select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"])), m.Job, user)).all()
-    matrix = {}
-    for r in repairs:
-        cat = r.asset.category or "General"
-        mode = r.failure_mode or r.breakdown_reason or "Unclassified"
-        key = (cat, mode)
-        matrix[key] = matrix.get(key, 0) + 1
+    repairs = db.scalars(
+        tenant_scope(
+            select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"])),
+            m.Job,
+            user,
+        ).order_by(m.Job.id)
+    ).all()
 
-    cells = [{"asset_category": k[0], "failure_mode": k[1], "count": v} for k, v in matrix.items()]
-    return sorted(cells, key=lambda x: x["count"], reverse=True)
+    fc_rows = db.scalars(select(m.FailureCode)).all()
+    fc_map = {
+        (fc.asset_category.strip().lower(), fc.failure_mode.strip().lower()): fc.failure_cause.strip()
+        for fc in fc_rows
+        if fc.asset_category and fc.failure_mode and (fc.failure_cause or "").strip()
+    }
+
+    matrix: dict[tuple[str, str], dict] = {}
+    for r in repairs:
+        cat = (r.asset.category if r.asset and r.asset.category else None) or "General"
+        mode = (r.failure_mode or r.breakdown_reason or "Unclassified").strip() or "Unclassified"
+        key = (cat, mode)
+        bucket = matrix.setdefault(key, {"count": 0, "causes": {}})
+        bucket["count"] += 1
+        cause = (r.failure_cause or "").strip()
+        if cause:
+            bucket["causes"][cause] = bucket["causes"].get(cause, 0) + 1
+
+    cells = []
+    for (cat, mode), bucket in matrix.items():
+        if bucket["causes"]:
+            typical_cause = max(bucket["causes"].items(), key=lambda kv: (kv[1], kv[0]))[0]
+        else:
+            typical_cause = fc_map.get((cat.strip().lower(), mode.strip().lower())) or None
+        cells.append({
+            "asset_category": cat,
+            "failure_mode": mode,
+            "typical_cause": typical_cause,
+            "count": bucket["count"],
+        })
+    return sorted(cells, key=lambda x: (-x["count"], x["asset_category"], x["failure_mode"]))
 
 
 @app.get("/api/reports/downtime")
