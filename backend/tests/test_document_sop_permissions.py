@@ -460,4 +460,55 @@ def test_sop_reject_workflow_visible_to_other_users_and_revisable(client):
     assert rev.json()["rejection_reason"] == ""
 
 
+def test_sop_approve_status_guard(client):
+    """Only draft SOPs can be approved; non-draft returns 409 before self-approval and before e-sig recording."""
+    tag = uuid.uuid4().hex[:6].upper()
+    manager = login(client, "manager@cmms.test", "Manager@123")
+    plant_head = login(client, "planthead@cmms.test", "PlantHead@123")
+    quality = login(client, "quality@cmms.test", "Quality@123")
+
+    # 1. Manager (who has sop.approve) creates draft -> peer Plant Head approves (1 e-sig recorded)
+    c1 = client.post("/api/sops", headers=manager, json={"sop_code": f"SOP-STAT1-{tag}", "title": f"Status Guard {tag}"})
+    assert c1.status_code == 201
+    sid1 = c1.json()["id"]
+    ok1 = client.post(f"/api/sops/{sid1}/action/approve", headers=plant_head, json={"signature_password": "PlantHead@123", "signature_meaning": "Approve v1.0"})
+    assert ok1.status_code == 200
+    assert ok1.json()["status"] == "approved"
+
+    # Re-approving an already-approved SOP -> 409 for both peer approver (quality) and author-approver (manager: status check fires before self-approval!)
+    for hdr, pwd in ((quality, "Quality@123"), (manager, "Manager@123")):
+        r = client.post(f"/api/sops/{sid1}/action/approve", headers=hdr, json={"signature_password": pwd, "signature_meaning": "Dup"})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "Cannot approve SOP in status 'approved'; only draft SOPs can be approved."
+
+    # 2. Archive -> Approving archived SOP -> 409, no extra e-sig
+    assert client.post(f"/api/sops/{sid1}/action/archive", headers=plant_head, json={}).status_code == 200
+    for hdr, pwd in ((quality, "Quality@123"), (manager, "Manager@123")):
+        r = client.post(f"/api/sops/{sid1}/action/approve", headers=hdr, json={"signature_password": pwd, "signature_meaning": "Archived"})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "Cannot approve SOP in status 'archived'; only draft SOPs can be approved."
+
+    with SessionLocal() as db:
+        esig_count_1 = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid1).count()
+        assert esig_count_1 == 1
+
+    # 3. Rejected SOP cannot be approved directly -> 409 before self-approval & e-sig; revising to draft allows approval
+    c2 = client.post("/api/sops", headers=manager, json={"sop_code": f"SOP-STAT2-{tag}", "title": f"Status Guard Rej {tag}"})
+    assert c2.status_code == 201
+    sid2 = c2.json()["id"]
+    assert client.post(f"/api/sops/{sid2}/action/reject", headers=plant_head, json={"reason": "Needs update"}).status_code == 200
+
+    for hdr, pwd in ((quality, "Quality@123"), (manager, "Manager@123")):
+        r = client.post(f"/api/sops/{sid2}/action/approve", headers=hdr, json={"signature_password": pwd, "signature_meaning": "Rejected"})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "Cannot approve SOP in status 'rejected'; only draft SOPs can be approved."
+
+    with SessionLocal() as db:
+        assert db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid2).count() == 0
+
+    assert client.post(f"/api/sops/{sid2}/action/revise", headers=manager, json={}).json()["status"] == "draft"
+    assert client.post(f"/api/sops/{sid2}/action/approve", headers=quality, json={"signature_password": "Quality@123", "signature_meaning": "Approved v1.1"}).status_code == 200
+
+
+
 

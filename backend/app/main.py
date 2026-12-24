@@ -7031,6 +7031,8 @@ def sop_workflow_action(
     if action == "approve":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to approve SOPs.")
+        if sop.status != "draft":
+            raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
         author_id = getattr(sop, "author_id", None)
         norm = lambda s: " ".join((s or "").split()).lower()
         user_names = {norm(n) for n in (user.name, getattr(user, "full_name", None)) if norm(n)}
