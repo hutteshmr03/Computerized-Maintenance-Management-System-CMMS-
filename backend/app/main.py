@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -147,19 +148,448 @@ _PM_SCHEDULER_STATE: dict = {
     "last_checked_plans": 0,
     "last_generated_wos": 0,
     "last_escalated_pms": 0,
+    "last_low_stock_prs": 0,
+    "last_calibration_alerts": 0,
+    "last_contract_alerts": 0,
+    "last_approval_escalations": 0,
+    "last_repeat_breakdown_alerts": 0,
+    "last_scheduled_reports_sent": 0,
 }
 
 
+def _already_audited_since(
+    db: Session,
+    org_id: int,
+    action: str,
+    entity: str,
+    entity_id: int,
+    since_dt: datetime,
+) -> bool:
+    return bool(
+        db.scalar(
+            select(m.AuditLog.id)
+            .where(
+                m.AuditLog.organization_id == int(org_id),
+                m.AuditLog.action == action,
+                m.AuditLog.entity == entity,
+                m.AuditLog.entity_id == int(entity_id),
+                m.AuditLog.at >= since_dt,
+            )
+            .limit(1)
+        )
+    )
+
+
+def _next_pr_number(db: Session) -> str:
+    yr = date.today().year
+    n = (db.scalar(select(func.max(m.PurchaseRequest.id))) or 0) + 1
+    while True:
+        cand = f"PR-{yr}-{n:04d}"
+        if not db.scalar(select(m.PurchaseRequest.id).where(m.PurchaseRequest.pr_number == cand).limit(1)):
+            return cand
+        n += 1
+
+
+def _run_low_stock_automation(db: Session, org_id: int, today_start: datetime) -> int:
+    """Create one draft PR per low-stock part (whole qty >= 1) and notify store/purchase managers once per day."""
+    requester = db.scalar(
+        select(m.User)
+        .where(
+            m.User.organization_id == org_id,
+            m.User.role == "store_manager",
+            func.coalesce(m.User.status, "active") != "inactive",
+        )
+        .order_by(m.User.id.asc())
+    ) or db.scalar(
+        select(m.User)
+        .where(
+            m.User.organization_id == org_id,
+            m.User.role.in_(("admin", "super_admin", "maintenance_manager")),
+            func.coalesce(m.User.status, "active") != "inactive",
+        )
+        .order_by(m.User.id.asc())
+    ) or db.scalar(
+        select(m.User)
+        .where(
+            m.User.role.in_(("super_admin", "admin")),
+            func.coalesce(m.User.status, "active") != "inactive",
+        )
+        .order_by(m.User.id.asc())
+    )
+    if not requester:
+        return 0
+
+    parts = db.scalars(
+        select(m.SparePart)
+        .where(m.SparePart.organization_id == org_id, m.SparePart.stock <= m.SparePart.min_level)
+        .order_by(m.SparePart.id.asc())
+    ).all()
+    created_count = 0
+    recips = users_with_role(db, "store_manager", "purchase_manager", organization_id=org_id)
+    for part in parts:
+        open_pr = db.scalar(
+            select(m.PurchaseRequest.id)
+            .where(
+                m.PurchaseRequest.organization_id == org_id,
+                m.PurchaseRequest.part_id == part.id,
+                m.PurchaseRequest.status.in_(("requested", "approved", "ordered")),
+            )
+            .limit(1)
+        )
+        if open_pr or _already_audited_since(db, org_id, "auto_low_stock_pr", "spare_part", part.id, today_start):
+            continue
+
+        cur_stock = int(part.stock or 0)
+        min_lvl = int(part.min_level or 0)
+        max_lvl = int(part.max_level or 0)
+        if max_lvl > cur_stock:
+            qty = max(1, max_lvl - cur_stock)
+        else:
+            qty = max(1, max(1, min_lvl * 2) - cur_stock)
+
+        pr = m.PurchaseRequest(
+            organization_id=org_id,
+            site_id=getattr(requester, "site_id", None),
+            pr_number=_next_pr_number(db),
+            part_id=part.id,
+            qty=int(qty),
+            estimated_cost=round(float(qty) * float(part.unit_cost or 0.0), 2),
+            vendor=part.vendor or "",
+            requested_by=requester.id,
+            status="requested",
+        )
+        db.add(pr)
+        db.flush()
+        notify(
+            db,
+            recips,
+            f"Low stock alert: {part.name} ({part.sku}) at {cur_stock}/{min_lvl}. Auto-created draft {pr.pr_number} (qty: {qty}).",
+            "/procurement",
+            organization_id=org_id,
+        )
+        audit(
+            db,
+            None,
+            "auto_low_stock_pr",
+            "spare_part",
+            part.id,
+            f"Auto-created {pr.pr_number} for low-stock {part.sku} (stock={cur_stock}, min={min_lvl}, qty={qty})",
+            organization_id=org_id,
+        )
+        created_count += 1
+    return created_count
+
+
+def _run_calibration_due_automation(db: Session, org_id: int, today: date, today_start: datetime) -> int:
+    """Notify Quality & Maintenance Managers at 30, 7, 1 days before calibration due date or when overdue."""
+    rows = db.scalars(
+        select(m.Calibration)
+        .options(joinedload(m.Calibration.asset))
+        .where(m.Calibration.organization_id == org_id)
+        .order_by(m.Calibration.id.asc())
+    ).all()
+    recips = users_with_role(db, "quality_manager", "maintenance_manager", organization_id=org_id)
+    sent = 0
+    for cal in rows:
+        days_left = (cal.next_due_date - today).days
+        if days_left not in (30, 7, 1) and days_left >= 0:
+            continue
+        if _already_audited_since(db, org_id, "auto_calibration_due", "calibration", cal.id, today_start):
+            continue
+        aname = cal.asset.name if cal.asset else f"Asset #{cal.asset_id}"
+        status_txt = f"OVERDUE by {abs(days_left)} day(s)" if days_left < 0 else f"due in {days_left} day(s)"
+        notify(
+            db,
+            recips,
+            f"Calibration alert ({cal.certificate_number}): {aname} is {status_txt} ({cal.next_due_date.isoformat()}).",
+            "/calibration",
+            organization_id=org_id,
+        )
+        audit(
+            db,
+            None,
+            "auto_calibration_due",
+            "calibration",
+            cal.id,
+            f"Calibration {cal.certificate_number} on {aname} {status_txt}",
+            organization_id=org_id,
+        )
+        sent += 1
+    return sent
+
+
+def _run_contract_expiry_automation(db: Session, org_id: int, today: date, today_start: datetime, now: datetime) -> int:
+    """Notify Maintenance & Purchase Managers at 30, 7, 1 days before contract end_date or when expired."""
+    rows = db.scalars(
+        select(m.Contract)
+        .options(joinedload(m.Contract.asset))
+        .where(m.Contract.organization_id == org_id)
+        .order_by(m.Contract.id.asc())
+    ).all()
+    recips = users_with_role(db, "maintenance_manager", "purchase_manager", organization_id=org_id)
+    sent = 0
+    for c in rows:
+        days_left = (c.end_date - today).days
+        if days_left not in (30, 7, 1) and days_left >= 0:
+            continue
+        if _already_audited_since(db, org_id, "auto_contract_expiry", "contract", c.id, today_start):
+            continue
+        c.status = "expired" if days_left < 0 else "warning"
+        c.last_alert_sent_at = now
+        aname = c.asset.name if c.asset else "Equipment"
+        cnum = getattr(c, "contract_number", "") or f"AMC-{c.id:04d}"
+        status_txt = f"EXPIRED ({abs(days_left)} day(s) ago)" if days_left < 0 else f"expires in {days_left} day(s)"
+        notify(
+            db,
+            recips,
+            f"Contract alert: {cnum} ({c.vendor_name} - {aname}) {status_txt}.",
+            "/contracts",
+            organization_id=org_id,
+        )
+        audit(
+            db,
+            None,
+            "auto_contract_expiry",
+            "contract",
+            c.id,
+            f"Contract {cnum} ({c.vendor_name}) {status_txt}",
+            organization_id=org_id,
+        )
+        sent += 1
+    return sent
+
+
+def _run_approval_escalation_automation(db: Session, org_id: int, now: datetime) -> int:
+    """Escalate jobs waiting in sent_for_approval > 24h once to Maintenance Manager and Plant Head."""
+    cutoff = now - timedelta(hours=24)
+    jobs = db.scalars(
+        select(m.Job)
+        .options(joinedload(m.Job.asset))
+        .where(
+            m.Job.organization_id == org_id,
+            m.Job.status == "sent_for_approval",
+            m.Job.created_at <= cutoff,
+        )
+        .order_by(m.Job.id.asc())
+    ).all()
+    recips = users_with_role(db, "maintenance_manager", "plant_head", organization_id=org_id)
+    sent = 0
+    for job in jobs:
+        if _already_audited_since(db, org_id, "auto_approval_escalation", "job", job.id, datetime(2000, 1, 1)):
+            continue
+        wo_num = job.wo_number or f"WO-#{job.id}"
+        aname = job.asset.name if job.asset else "Equipment"
+        notify(
+            db,
+            recips,
+            f"Approval escalation: {wo_num} ({job.title} on {aname}) awaiting approval for >24h.",
+            f"/jobs/{job.id}",
+            organization_id=org_id,
+        )
+        audit(
+            db,
+            None,
+            "auto_approval_escalation",
+            "job",
+            job.id,
+            f"Escalated pending approval for {wo_num} (>24h)",
+            organization_id=org_id,
+        )
+        sent += 1
+    return sent
+
+
+def _run_repeat_breakdown_automation(db: Session, org_id: int, now: datetime) -> int:
+    """Alert Maintenance Manager & Plant Head once per 30 days if an asset has >=3 repair jobs in 30 days."""
+    since_30d = now - timedelta(days=30)
+    repairs = db.scalars(
+        select(m.Job)
+        .options(joinedload(m.Job.asset))
+        .where(
+            m.Job.organization_id == org_id,
+            or_(m.Job.type == "repair", m.Job.din_type == "repair"),
+            m.Job.created_at >= since_30d,
+        )
+    ).all()
+    counts_by_asset: dict[int, int] = {}
+    asset_objs: dict[int, m.Asset] = {}
+    for job in repairs:
+        counts_by_asset[job.asset_id] = counts_by_asset.get(job.asset_id, 0) + 1
+        if job.asset:
+            asset_objs[job.asset_id] = job.asset
+
+    recips = users_with_role(db, "maintenance_manager", "plant_head", organization_id=org_id)
+    sent = 0
+    for aid, cnt in sorted(counts_by_asset.items()):
+        if cnt < 3:
+            continue
+        if _already_audited_since(db, org_id, "auto_repeat_breakdown", "asset", aid, since_30d):
+            continue
+        asset = asset_objs.get(aid) or db.get(m.Asset, aid)
+        aname = asset.name if asset else f"Asset #{aid}"
+        acode = asset.code if asset else str(aid)
+        notify(
+            db,
+            recips,
+            f"Repeat breakdown alert: {aname} ({acode}) recorded {cnt} repair breakdowns in the last 30 days.",
+            f"/assets/{aid}",
+            organization_id=org_id,
+        )
+        audit(
+            db,
+            None,
+            "auto_repeat_breakdown",
+            "asset",
+            aid,
+            f"Repeat breakdown alert on {acode} ({cnt} repairs in 30d)",
+            organization_id=org_id,
+        )
+        sent += 1
+    return sent
+
+
+def _mail_connection_config() -> ConnectionConfig | None:
+    mail_username = os.getenv("MAIL_USERNAME")
+    mail_password = os.getenv("MAIL_PASSWORD")
+    mail_from = os.getenv("MAIL_FROM")
+    mail_server = os.getenv("MAIL_SERVER")
+    if not (mail_server and mail_from):
+        return None
+    mail_port = int(os.getenv("MAIL_PORT", "587"))
+    try:
+        return ConnectionConfig(
+            MAIL_USERNAME=mail_username or "",
+            MAIL_PASSWORD=mail_password or "",
+            MAIL_FROM=mail_from,
+            MAIL_PORT=mail_port,
+            MAIL_SERVER=mail_server,
+            MAIL_STARTTLS=os.getenv("MAIL_STARTTLS", "True").lower() in ("true", "1"),
+            MAIL_SSL_TLS=os.getenv("MAIL_SSL_TLS", "False").lower() in ("true", "1"),
+            USE_CREDENTIALS=bool(mail_username and mail_password),
+            VALIDATE_CERTS=False,
+        )
+    except Exception as exc:
+        logger.warning("Invalid MAIL_* configuration, skipping scheduled report email: %s", exc)
+        return None
+
+
+def _send_email_sync(conf: ConnectionConfig, message: MessageSchema) -> None:
+    fm = FastMail(conf)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(fm.send_message(message))
+        return
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, fm.send_message(message)).result()
+
+
+def _schedule_is_due(sched: m.ReportSchedule, now: datetime) -> bool:
+    if sched.last_sent_at is None:
+        return True
+    freq = (sched.frequency or "weekly").strip().lower()
+    delta = now - sched.last_sent_at
+    if freq == "daily":
+        return delta >= timedelta(hours=24)
+    if freq == "monthly":
+        return delta >= timedelta(days=30)
+    return delta >= timedelta(days=7)
+
+
+def _run_scheduled_email_reports(db: Session, org_id: int, now: datetime) -> int:
+    schedules = db.scalars(
+        select(m.ReportSchedule)
+        .where(m.ReportSchedule.organization_id == org_id)
+        .order_by(m.ReportSchedule.id.asc())
+    ).all()
+    if not schedules:
+        return 0
+    due = [s for s in schedules if _schedule_is_due(s, now)]
+    if not due:
+        return 0
+
+    conf = _mail_connection_config()
+    if conf is None:
+        logger.warning(
+            "Skipping %s due scheduled report email(s) for org_id=%s: MAIL_SERVER / MAIL_FROM not configured.",
+            len(due),
+            org_id,
+        )
+        return 0
+
+    analysis = _compute_breakdown_analysis(db, None, organization_id=org_id)
+    csv_text = _build_breakdown_csv(analysis)
+    kpi = analysis["kpi"]
+    sent = 0
+    for sched in due:
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", prefix="cmms_report_", delete=False, encoding="utf-8") as tf:
+                tf.write(csv_text)
+                tmp_path = tf.name
+            body_txt = (
+                f"Hello,\n\n"
+                f"Here is your scheduled {sched.frequency} CMMS {sched.report_type} report.\n\n"
+                f"Breakdown KPI Summary ({analysis['year']}):\n"
+                f"- Total Downtime: {kpi['total_downtime_hours']} h\n"
+                f"- MTTR: {kpi['mttr_hours']} h\n"
+                f"- MTBF: {kpi['mtbf_hours']} h\n"
+                f"- Open Breakdowns: {kpi['open_breakdowns']}\n"
+                f"- Completed Breakdowns: {kpi['breakdown_count']}\n\n"
+                f"CSV report attached.\nGenerated: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+            )
+            msg = MessageSchema(
+                subject=f"CMMS Scheduled {sched.frequency.capitalize()} Report ({sched.report_type})",
+                recipients=[sched.recipient_email],
+                body=body_txt,
+                attachments=[tmp_path],
+                subtype=MessageType.plain,
+            )
+            _send_email_sync(conf, msg)
+            sched.last_sent_at = now
+            audit(
+                db,
+                None,
+                "send_scheduled_report",
+                "report_schedule",
+                sched.id,
+                f"Sent scheduled {sched.frequency} {sched.report_type} report to {sched.recipient_email}",
+                organization_id=org_id,
+            )
+            sent += 1
+        except Exception as exc:
+            logger.warning("Failed sending scheduled report #%s to %s: %s", sched.id, sched.recipient_email, exc)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    return sent
+
+
 def run_scheduled_pm_sweep(db: Session) -> dict:
-    """Evaluate due PM plans & escalate overdue PMs across every active organization."""
+    """Evaluate due PM plans, escalate overdue PMs, run automations, and dispatch due report emails."""
     with _PM_SWEEP_LOCK:
         orgs = db.scalars(select(m.Organization).where(m.Organization.is_active == True).order_by(m.Organization.id.asc())).all()  # noqa: E712
         fallback_actor = db.scalar(
             select(m.User).where(m.User.role.in_(("super_admin", "admin")), m.User.status != "inactive").order_by(m.User.id.asc())
         )
+        now = utcnow()
+        today = date.today()
+        today_start = datetime(today.year, today.month, today.day)
+
         total_checked = 0
         total_generated = 0
         total_escalated = 0
+        total_low_stock = 0
+        total_cal = 0
+        total_contract = 0
+        total_approval = 0
+        total_repeat = 0
+        total_reports_sent = 0
+
         for org in orgs:
             org_actor = db.scalar(
                 select(m.User)
@@ -170,18 +600,30 @@ def run_scheduled_pm_sweep(db: Session) -> dict:
                 )
                 .order_by(m.User.id.asc())
             ) or fallback_actor
-            if not org_actor:
-                continue
-            res = evaluate_pm_plans_logic(db, org_actor, organization_id=org.id, include_escalation=True)
-            total_checked += int(res.get("checked_plans", 0))
-            total_generated += len(res.get("generated_wos", []))
-            total_escalated += len(res.get("escalated_pms", []))
+            if org_actor:
+                res = evaluate_pm_plans_logic(db, org_actor, organization_id=org.id, include_escalation=True)
+                total_checked += int(res.get("checked_plans", 0))
+                total_generated += len(res.get("generated_wos", []))
+                total_escalated += len(res.get("escalated_pms", []))
+
+            total_low_stock += _run_low_stock_automation(db, org.id, today_start)
+            total_cal += _run_calibration_due_automation(db, org.id, today, today_start)
+            total_contract += _run_contract_expiry_automation(db, org.id, today, today_start, now)
+            total_approval += _run_approval_escalation_automation(db, org.id, now)
+            total_repeat += _run_repeat_breakdown_automation(db, org.id, now)
+            total_reports_sent += _run_scheduled_email_reports(db, org.id, now)
             db.commit()
 
         _PM_SCHEDULER_STATE["last_run_at"] = utcnow().isoformat()
         _PM_SCHEDULER_STATE["last_checked_plans"] = total_checked
         _PM_SCHEDULER_STATE["last_generated_wos"] = total_generated
         _PM_SCHEDULER_STATE["last_escalated_pms"] = total_escalated
+        _PM_SCHEDULER_STATE["last_low_stock_prs"] = total_low_stock
+        _PM_SCHEDULER_STATE["last_calibration_alerts"] = total_cal
+        _PM_SCHEDULER_STATE["last_contract_alerts"] = total_contract
+        _PM_SCHEDULER_STATE["last_approval_escalations"] = total_approval
+        _PM_SCHEDULER_STATE["last_repeat_breakdown_alerts"] = total_repeat
+        _PM_SCHEDULER_STATE["last_scheduled_reports_sent"] = total_reports_sent
         return dict(_PM_SCHEDULER_STATE)
 
 
@@ -2989,12 +3431,28 @@ class EvaluateTriggersIn(BaseModel):
 
 @app.get("/api/plans/scheduler-status")
 def get_pm_scheduler_status(user: m.User = Depends(current_user)):
-    """Return status of the automatic background PM trigger & escalation scheduler."""
+    """Return status of the automatic background PM trigger, escalation, and plant automations scheduler."""
     return {
         "enabled": (os.getenv("CMMS_PM_SCHEDULER_DISABLED", "") or "").strip() != "1",
         "interval_seconds": _pm_scheduler_interval_seconds(),
         "last_run_at": _PM_SCHEDULER_STATE.get("last_run_at"),
         "last_checked_plans": int(_PM_SCHEDULER_STATE.get("last_checked_plans", 0) or 0),
+        "last_generated_wos": int(_PM_SCHEDULER_STATE.get("last_generated_wos", 0) or 0),
+        "last_escalated_pms": int(_PM_SCHEDULER_STATE.get("last_escalated_pms", 0) or 0),
+        "last_low_stock_prs": int(_PM_SCHEDULER_STATE.get("last_low_stock_prs", 0) or 0),
+        "last_calibration_alerts": int(_PM_SCHEDULER_STATE.get("last_calibration_alerts", 0) or 0),
+        "last_contract_alerts": int(_PM_SCHEDULER_STATE.get("last_contract_alerts", 0) or 0),
+        "last_approval_escalations": int(_PM_SCHEDULER_STATE.get("last_approval_escalations", 0) or 0),
+        "last_repeat_breakdown_alerts": int(_PM_SCHEDULER_STATE.get("last_repeat_breakdown_alerts", 0) or 0),
+        "last_scheduled_reports_sent": int(_PM_SCHEDULER_STATE.get("last_scheduled_reports_sent", 0) or 0),
+        "automations": {
+            "low_stock_prs": int(_PM_SCHEDULER_STATE.get("last_low_stock_prs", 0) or 0),
+            "calibration_alerts": int(_PM_SCHEDULER_STATE.get("last_calibration_alerts", 0) or 0),
+            "contract_alerts": int(_PM_SCHEDULER_STATE.get("last_contract_alerts", 0) or 0),
+            "approval_escalations": int(_PM_SCHEDULER_STATE.get("last_approval_escalations", 0) or 0),
+            "repeat_breakdown_alerts": int(_PM_SCHEDULER_STATE.get("last_repeat_breakdown_alerts", 0) or 0),
+            "scheduled_reports_sent": int(_PM_SCHEDULER_STATE.get("last_scheduled_reports_sent", 0) or 0),
+        },
     }
 
 
@@ -7945,15 +8403,239 @@ def get_mtbf_report(asset_id: int | None = None, year: int | None = None, db: Se
     }
 
 
+def _compute_breakdown_analysis(
+    db: Session,
+    user: m.User | None,
+    *,
+    year: int | None = None,
+    asset_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    organization_id: int | None = None,
+) -> dict:
+    now = utcnow()
+    target_year = year or now.year
+    try:
+        start_dt = datetime.fromisoformat(date_from.strip()) if date_from and date_from.strip() else datetime(target_year, 1, 1)
+        if date_to and date_to.strip():
+            parsed_to = datetime.fromisoformat(date_to.strip())
+            end_dt = parsed_to + timedelta(days=1) if len(date_to.strip()) <= 10 else parsed_to
+        else:
+            end_dt = datetime(target_year + 1, 1, 1)
+    except ValueError:
+        raise HTTPException(422, "Invalid date filter format. Use YYYY-MM-DD.")
+
+    def _scope(q, model):
+        if organization_id is not None:
+            return q.where(model.organization_id == int(organization_id))
+        return tenant_scope(q, model, user)
+
+    if asset_id is not None:
+        if user is not None:
+            load_in_tenant(db, m.Asset, asset_id, user)
+        elif organization_id is not None:
+            a_obj = db.get(m.Asset, asset_id)
+            if not a_obj or a_obj.organization_id != int(organization_id):
+                raise HTTPException(404, "Resource not found.")
+
+    closed_stmt = _scope(
+        select(m.Job)
+        .options(joinedload(m.Job.asset))
+        .where(
+            m.Job.status.in_(["completed", "closed"]),
+            or_(m.Job.type == "repair", m.Job.din_type == "repair"),
+            m.Job.created_at >= start_dt,
+            m.Job.created_at < end_dt,
+        )
+        .order_by(m.Job.created_at.desc()),
+        m.Job,
+    )
+    open_stmt = _scope(
+        select(m.Job)
+        .options(joinedload(m.Job.asset))
+        .where(
+            m.Job.status.in_(OPEN_STATES),
+            or_(m.Job.type == "repair", m.Job.din_type == "repair"),
+        )
+        .order_by(m.Job.created_at.desc()),
+        m.Job,
+    )
+    if asset_id is not None:
+        closed_stmt = closed_stmt.where(m.Job.asset_id == asset_id)
+        open_stmt = open_stmt.where(m.Job.asset_id == asset_id)
+
+    closed_repairs = db.scalars(closed_stmt).all()
+    open_repairs = db.scalars(open_stmt).all()
+
+    total_dt = sum(compute_job_downtime_hours(j) for j in closed_repairs)
+    breakdown_count = len(closed_repairs)
+    open_count = len(open_repairs)
+
+    asset_count = 1
+    if asset_id is None:
+        asset_count = max(1, int(db.scalar(_scope(select(func.count(m.Asset.id)), m.Asset)) or 0))
+    elapsed_hours = max(1.0, (min(now, end_dt) - start_dt).total_seconds() / 3600.0)
+    mttr = round(total_dt / breakdown_count, 1) if breakdown_count > 0 else 0.0
+    mtbf = round(max(0.0, elapsed_hours * asset_count - total_dt) / breakdown_count, 1) if breakdown_count > 0 else 0.0
+
+    # Pareto: top 10 assets by downtime hours
+    by_asset: dict[int, dict] = {}
+    cause_counts: dict[str, int] = {}
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    monthly = [{"month": m_name, "breakdown_count": 0, "downtime_hours": 0.0, "mttr_hours": 0.0} for m_name in months]
+    heatmap_map: dict[int, dict] = {}
+
+    for j in closed_repairs:
+        dt = compute_job_downtime_hours(j)
+        aid = j.asset_id
+        aname = j.asset.name if j.asset else f"Asset #{aid}"
+        acode = j.asset.code if j.asset else str(aid)
+
+        bucket = by_asset.setdefault(aid, {"asset_id": aid, "asset_name": aname, "asset_code": acode, "hours": 0.0, "count": 0})
+        bucket["hours"] += dt
+        bucket["count"] += 1
+
+        cause_label = (getattr(j, "failure_cause", "") or "").strip() or "Not recorded"
+        cause_counts[cause_label] = cause_counts.get(cause_label, 0) + 1
+
+        m_idx = (j.created_at.month - 1) if j.created_at else 0
+        monthly[m_idx]["breakdown_count"] += 1
+        monthly[m_idx]["downtime_hours"] += dt
+
+        hm_row = heatmap_map.setdefault(
+            aid,
+            {"asset_id": aid, "asset_code": acode, "asset_name": aname, "counts": [0] * 12, "total": 0},
+        )
+        hm_row["counts"][m_idx] += 1
+        hm_row["total"] += 1
+
+    for row in monthly:
+        cnt = row["breakdown_count"]
+        row["downtime_hours"] = round(row["downtime_hours"], 1)
+        row["mttr_hours"] = round(row["downtime_hours"] / cnt, 1) if cnt > 0 else 0.0
+
+    pareto_sorted = sorted(by_asset.values(), key=lambda x: x["hours"], reverse=True)[:10]
+    cum_hours = 0.0
+    pareto = []
+    for p in pareto_sorted:
+        h = round(p["hours"], 1)
+        cum_hours += p["hours"]
+        pareto.append({
+            "asset_id": p["asset_id"],
+            "asset_name": p["asset_name"],
+            "asset_code": p["asset_code"],
+            "hours": h,
+            "count": p["count"],
+            "cumulative_pct": round(cum_hours / total_dt * 100.0, 1) if total_dt > 0 else 0.0,
+        })
+
+    causes = [
+        {
+            "cause": c,
+            "count": cnt,
+            "pct": round(cnt / breakdown_count * 100.0, 1) if breakdown_count > 0 else 0.0,
+        }
+        for c, cnt in sorted(cause_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    heatmap_rows = sorted(heatmap_map.values(), key=lambda r: (-r["total"], r["asset_name"]))
+
+    # Recent: last 20 breakdowns in filtered range (matching asset/date window; includes closed & open repairs)
+    recent_pool = [j for j in open_repairs if start_dt <= j.created_at < end_dt] + closed_repairs
+    recent_pool.sort(key=lambda j: (j.created_at, j.id), reverse=True)
+    recent = []
+    for j in recent_pool[:20]:
+        rca_done = bool(
+            (getattr(j, "root_cause_analysis", "") or j.breakdown_reason or j.failure_cause)
+            and (getattr(j, "corrective_action", "") or j.action_taken)
+        )
+        recent.append({
+            "id": j.id,
+            "wo_number": j.wo_number or f"WO-#{j.id}",
+            "asset_id": j.asset_id,
+            "asset_name": j.asset.name if j.asset else f"Asset #{j.asset_id}",
+            "asset_code": j.asset.code if j.asset else "",
+            "date": j.created_at.date().isoformat() if j.created_at else "",
+            "downtime_hours": round(compute_job_downtime_hours(j), 1),
+            "cause": (getattr(j, "failure_cause", "") or "").strip() or "Not recorded",
+            "rca_status": "Completed" if rca_done else "Pending",
+            "status": j.status,
+        })
+
+    return {
+        "year": target_year,
+        "from": start_dt.date().isoformat(),
+        "to": (end_dt - timedelta(days=1)).date().isoformat(),
+        "kpi": {
+            "total_downtime_hours": round(total_dt, 1),
+            "mttr_hours": mttr,
+            "mtbf_hours": mtbf,
+            "open_breakdowns": open_count,
+            "breakdown_count": breakdown_count,
+        },
+        "pareto": pareto,
+        "causes": causes,
+        "monthly": monthly,
+        "heatmap": {
+            "months": months,
+            "rows": heatmap_rows,
+        },
+        "recent": recent,
+    }
+
+
+def _build_breakdown_csv(analysis: dict) -> str:
+    headers = ["WO Number", "Asset Code", "Asset Name", "Date", "Downtime (h)", "Failure Cause", "RCA Status", "Status"]
+    rows = [headers] + [
+        [
+            r["wo_number"],
+            r["asset_code"],
+            r["asset_name"],
+            r["date"],
+            r["downtime_hours"],
+            r["cause"],
+            r["rca_status"],
+            r["status"],
+        ]
+        for r in analysis.get("recent", [])
+    ]
+    return "\n".join([",".join([f'"{str(cell)}"' for cell in row]) for row in rows])
+
+
+@app.get("/api/reports/breakdown-analysis")
+def get_breakdown_analysis_report(
+    year: int | None = None,
+    asset_id: int | None = None,
+    date_from: str | None = Query(None, alias="from"),
+    date_to: str | None = Query(None, alias="to"),
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("report.view")),
+):
+    """Graphical Breakdown Analysis KPIs, Pareto, failure causes, monthly trends, heatmap, and recent failures."""
+    return _compute_breakdown_analysis(db, user, year=year, asset_id=asset_id, date_from=date_from, date_to=date_to)
+
+
 @app.get("/api/reports/export")
-def export_reports_csv(report_type: str = "kpis", db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def export_reports_csv(
+    report_type: str = "kpis",
+    year: int | None = None,
+    asset_id: int | None = None,
+    date_from: str | None = Query(None, alias="from"),
+    date_to: str | None = Query(None, alias="to"),
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("report.view")),
+):
     """Export standard report data in CSV format."""
+    if report_type == "breakdown":
+        analysis = _compute_breakdown_analysis(db, user, year=year, asset_id=asset_id, date_from=date_from, date_to=date_to)
+        csv_text = _build_breakdown_csv(analysis)
+        return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=cmms_breakdown.csv"})
     if report_type == "oee":
         data = get_oee_metrics(db, user)
         headers = ["Asset ID", "Asset Name", "Code", "Criticality", "Availability %", "Performance %", "Quality %", "OEE %", "Downtime (h)"]
         rows = [headers] + [[d["asset_id"], d["asset_name"], d["code"], d["criticality"], d["availability_pct"], d["performance_pct"], d["quality_pct"], d["oee_pct"], d["downtime_hours"]] for d in data]
     else:
-        kpis = get_en13306_kpis(None, db, user)
+        kpis = get_en13306_kpis(year, db, user)
         headers = ["Metric", "Value", "Standard Reference"]
         rows = [
             headers,
@@ -7970,44 +8652,77 @@ def export_reports_csv(report_type: str = "kpis", db: Session = Depends(get_db),
     return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=cmms_{report_type}.csv"})
 
 
+@app.get("/api/reports/schedules")
+def list_report_schedules(db: Session = Depends(get_db), user: m.User = Depends(require("report.view"))):
+    rows = db.scalars(
+        tenant_scope(select(m.ReportSchedule), m.ReportSchedule, user).order_by(m.ReportSchedule.id.desc())
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "organization_id": r.organization_id,
+            "recipient_email": r.recipient_email,
+            "frequency": r.frequency,
+            "report_type": r.report_type,
+            "created_by": r.created_by,
+            "created_by_name": user_name(db, r.created_by),
+            "last_sent_at": r.last_sent_at.isoformat() if r.last_sent_at else None,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
 @app.post("/api/reports/schedule-email")
-async def schedule_report_email(body: dict, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    """Trigger scheduled report email dispatch using FastMail with SMTP config."""
-    email = body.get("recipient_email") or body.get("email") or user.email
-    freq = body.get("frequency", "weekly")
-    report_type = body.get("report_type", "summary")
-    audit(db, user, "schedule_report", "report", None, f"Scheduled {freq} maintenance report to {email}")
+async def schedule_report_email(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("report.view"))):
+    """Save a persistent scheduled report delivery entry for automatic periodic dispatch."""
+    email = (body.get("recipient_email") or body.get("email") or user.email or "").strip()
+    if not email or "@" not in email:
+        raise HTTPException(422, "Valid recipient email is required.")
+    freq = (body.get("frequency") or "weekly").strip().lower()
+    if freq not in ("daily", "weekly", "monthly"):
+        raise HTTPException(422, "Frequency must be daily, weekly, or monthly.")
+    report_type = (body.get("report_type") or "breakdown").strip().lower()
+    if report_type not in ("breakdown", "summary", "kpis", "oee"):
+        raise HTTPException(422, "Invalid report_type.")
+
+    org_id = resolve_create_org(user)
+    sched = m.ReportSchedule(
+        organization_id=org_id,
+        recipient_email=email,
+        frequency=freq,
+        report_type=report_type,
+        created_by=user.id,
+        last_sent_at=None,
+    )
+    db.add(sched)
+    db.flush()
+    audit(db, user, "schedule_report", "report_schedule", sched.id, f"Scheduled {freq} {report_type} report to {email}", organization_id=org_id)
     db.commit()
+    db.refresh(sched)
+    return {
+        "id": sched.id,
+        "organization_id": sched.organization_id,
+        "recipient_email": sched.recipient_email,
+        "frequency": sched.frequency,
+        "report_type": sched.report_type,
+        "created_by": sched.created_by,
+        "last_sent_at": None,
+        "created_at": sched.created_at.isoformat() if sched.created_at else None,
+        "message": f"Report scheduled for delivery to {email} ({freq}).",
+    }
 
-    mail_username = os.getenv("MAIL_USERNAME")
-    mail_password = os.getenv("MAIL_PASSWORD")
-    mail_from = os.getenv("MAIL_FROM")
-    mail_server = os.getenv("MAIL_SERVER")
-    mail_port = int(os.getenv("MAIL_PORT", "587"))
 
-    if mail_server and mail_from:
-        conf = ConnectionConfig(
-            MAIL_USERNAME=mail_username or "",
-            MAIL_PASSWORD=mail_password or "",
-            MAIL_FROM=mail_from,
-            MAIL_PORT=mail_port,
-            MAIL_SERVER=mail_server,
-            MAIL_STARTTLS=os.getenv("MAIL_STARTTLS", "True").lower() in ("true", "1"),
-            MAIL_SSL_TLS=os.getenv("MAIL_SSL_TLS", "False").lower() in ("true", "1"),
-            USE_CREDENTIALS=bool(mail_username and mail_password),
-            VALIDATE_CERTS=False,
-        )
-        message = MessageSchema(
-            subject=f"CMMS Scheduled {freq.capitalize()} Maintenance Report",
-            recipients=[email],
-            body=f"Hello,\n\nHere is your scheduled {freq} maintenance report ({report_type}) from Computerized Maintenance Management System (CMMS).\n\nGenerated: {utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}\n\nBest regards,\nCMMS Automation",
-            subtype=MessageType.plain,
-        )
-        fm = FastMail(conf)
-        await fm.send_message(message)
-        return {"message": f"Report scheduled and sent to {email} ({freq})."}
-
-    return {"message": f"Report scheduled for delivery to {email} ({freq})."}
+@app.delete("/api/reports/schedules/{schedule_id}")
+def delete_report_schedule(schedule_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("report.view"))):
+    sched = load_in_tenant(db, m.ReportSchedule, schedule_id, user)
+    org_id = sched.organization_id
+    email = sched.recipient_email
+    freq = sched.frequency
+    db.delete(sched)
+    audit(db, user, "delete_report_schedule", "report_schedule", schedule_id, f"Deleted {freq} report schedule for {email}", organization_id=org_id)
+    db.commit()
+    return {"message": "Schedule deleted."}
 
 
 # ---------------------------------------------------------------- DASHBOARD DATA

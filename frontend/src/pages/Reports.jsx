@@ -1,7 +1,24 @@
 import { useEffect, useState } from 'react'
-import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContainer } from 'recharts'
-import { api } from '../api'
-import { CriticalityBadge, ErrorNote, Loading, Modal, money, num, useLoad, useToast } from '../ui.jsx'
+import { Link } from 'react-router-dom'
+import {
+  Bar,
+  CartesianGrid,
+  Cell,
+  ComposedChart,
+  Legend,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
+import { api, getToken, resolveUrl } from '../api'
+import { CriticalityBadge, ErrorNote, Loading, Modal, Pill, fmtDateTime, num, useLoad, useToast } from '../ui.jsx'
+
+const PIE_COLORS = ['#1d4ed8', '#dc2626', '#d97706', '#059669', '#7c3aed', '#0891b2', '#db2777', '#6b7280']
 
 const YEAR = new Date().getFullYear()
 
@@ -27,10 +44,14 @@ export default function Reports() {
   const [tab, setTab] = useState('kpis')
   const assets = useLoad(() => api.get('/api/assets'), [])
   const [assetId, setAssetId] = useState('')
+  const [bdAssetId, setBdAssetId] = useState('')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
   const [year, setYear] = useState(YEAR)
   const [report, setReport] = useState(null)
   const [oeeData, setOeeData] = useState(null)
   const [heatmapData, setHeatmapData] = useState(null)
+  const [breakdownData, setBreakdownData] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [showScheduleModal, setShowScheduleModal] = useState(false)
@@ -65,6 +86,13 @@ export default function Reports() {
         if (!assetId) return
         const mt = await api.get(`/api/reports/mtbf?asset_id=${assetId}&year=${year}`)
         setReport(mt)
+      } else if (tab === 'breakdown') {
+        const params = new URLSearchParams({ year: String(year) })
+        if (bdAssetId) params.set('asset_id', bdAssetId)
+        if (dateFrom) params.set('from', dateFrom)
+        if (dateTo) params.set('to', dateTo)
+        const bd = await api.get(`/api/reports/breakdown-analysis?${params.toString()}`)
+        setBreakdownData(bd)
       }
     } catch (e) {
       setError(e.message)
@@ -75,12 +103,30 @@ export default function Reports() {
 
   useEffect(() => {
     run()
-  }, [tab, assetId, year])
+  }, [tab, assetId, bdAssetId, dateFrom, dateTo, year])
 
   const pct = (v) => (v == null ? 'n/a' : `${num(v, 1)}%`)
   const years = [YEAR, YEAR - 1, YEAR - 2]
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
+    if (tab === 'breakdown') {
+      try {
+        const params = new URLSearchParams({ report_type: 'breakdown', year: String(year) })
+        if (bdAssetId) params.set('asset_id', bdAssetId)
+        if (dateFrom) params.set('from', dateFrom)
+        if (dateTo) params.set('to', dateTo)
+        const headers = {}
+        const token = getToken()
+        if (token) headers.Authorization = `Bearer ${token}`
+        const res = await fetch(resolveUrl(`/api/reports/export?${params.toString()}`), { headers })
+        if (!res.ok) throw new Error(`Export failed (${res.status})`)
+        const csvText = await res.text()
+        download(`breakdown_analysis_${year}.csv`, csvText)
+      } catch (e) {
+        toast(e.message || 'Failed to export breakdown CSV.', 'bad')
+      }
+      return
+    }
     if (tab === 'downtime' && report?.months) {
       download(`downtime_report_${year}.csv`, toCsv(report.months))
     } else if (tab === 'oee' && oeeData) {
@@ -93,7 +139,7 @@ export default function Reports() {
   }
 
   return (
-    <div className="stack" style={{ maxWidth: '100%' }}>
+    <div className="stack page-reports" style={{ maxWidth: '100%' }}>
       <div className="page-head">
         <div>
           <h1>Maintenance Analytics (EN 13306 Standard)</h1>
@@ -122,6 +168,7 @@ export default function Reports() {
           ['heatmap', 'Failure Heatmap (ISO 14224)'],
           ['downtime', 'Downtime Trends'],
           ['mtbf', 'Machine Reliability (MTBF)'],
+          ['breakdown', 'Breakdown Analysis'],
         ].map(([k, l]) => (
           <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}>
             {l}
@@ -130,7 +177,7 @@ export default function Reports() {
       </div>
 
       {/* Filter toolbar */}
-      <div className="card tb" style={{ alignItems: 'flex-end', gap: '12px', marginBottom: '14px' }}>
+      <div className="card tb" style={{ alignItems: 'flex-end', gap: '12px', marginBottom: '14px', flexWrap: 'wrap' }}>
         {(tab === 'downtime' || tab === 'mtbf') && (
           <div style={{ minWidth: 240, flex: 1 }}>
             <label htmlFor="ra" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>Target Asset</label>
@@ -142,6 +189,30 @@ export default function Reports() {
               ))}
             </select>
           </div>
+        )}
+
+        {tab === 'breakdown' && (
+          <>
+            <div style={{ minWidth: 210, flex: 1 }}>
+              <label htmlFor="rb-asset" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>Asset (Optional)</label>
+              <select id="rb-asset" value={bdAssetId} onChange={(e) => setBdAssetId(e.target.value)}>
+                <option value="">All Assets</option>
+                {assets.data?.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.code} {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div style={{ width: 148 }}>
+              <label htmlFor="rb-from" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>From Date</label>
+              <input id="rb-from" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+            </div>
+            <div style={{ width: 148 }}>
+              <label htmlFor="rb-to" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>To Date</label>
+              <input id="rb-to" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+            </div>
+          </>
         )}
 
         <div style={{ width: 120 }}>
@@ -427,13 +498,217 @@ export default function Reports() {
         </div>
       )}
 
+      {/* TAB 6: GRAPHICAL BREAKDOWN ANALYSIS */}
+      {tab === 'breakdown' && breakdownData && (
+        <div className="stack" style={{ gap: '1rem' }}>
+          {/* Top row: 4 KPI cards */}
+          <div className="figures" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
+            <div className="figure attn">
+              <div className="v">{num(breakdownData.kpi?.total_downtime_hours, 1)} h</div>
+              <div className="l">Total Downtime</div>
+              <div className="small muted">{breakdownData.kpi?.breakdown_count ?? 0} completed breakdown(s)</div>
+            </div>
+            <div className="figure">
+              <div className="v">{num(breakdownData.kpi?.mttr_hours, 1)} h</div>
+              <div className="l">MTTR</div>
+              <div className="small muted">Mean time to repair</div>
+            </div>
+            <div className="figure">
+              <div className="v">{num(breakdownData.kpi?.mtbf_hours, 1)} h</div>
+              <div className="l">MTBF</div>
+              <div className="small muted">Mean time between failures</div>
+            </div>
+            <div className="figure">
+              <div className="v" style={{ color: (breakdownData.kpi?.open_breakdowns || 0) > 0 ? 'var(--amb)' : 'var(--ok)' }}>
+                {breakdownData.kpi?.open_breakdowns ?? 0}
+              </div>
+              <div className="l">Open Breakdowns</div>
+              <div className="small muted">Active repair work orders</div>
+            </div>
+          </div>
+
+          {breakdownData.kpi?.breakdown_count === 0 && (!breakdownData.recent || breakdownData.recent.length === 0) ? (
+            <div className="card" style={{ padding: '2rem', textAlign: 'center', color: 'var(--mu)' }}>
+              No breakdown records match the selected filters.
+            </div>
+          ) : (
+            <>
+              {/* Middle row: Pareto chart (left) + Failure-cause donut (right) */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
+                <section className="card" style={{ minWidth: 0 }}>
+                  <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Downtime Pareto (Top 10 Assets)</h3>
+                  {!breakdownData.pareto || breakdownData.pareto.length === 0 ? (
+                    <p className="muted small" style={{ padding: '2rem 0', textAlign: 'center' }}>No completed breakdown downtime recorded.</p>
+                  ) : (
+                    <div style={{ width: '100%', height: 280 }}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <ComposedChart data={breakdownData.pareto} margin={{ top: 8, right: 12, bottom: 20, left: 0 }}>
+                          <CartesianGrid stroke="#e3e6e1" vertical={false} />
+                          <XAxis dataKey="asset_name" tick={{ fontSize: 11 }} interval={0} angle={-15} textAnchor="end" height={50} />
+                          <YAxis yAxisId="left" unit=" h" tick={{ fontSize: 11 }} />
+                          <YAxis yAxisId="right" orientation="right" domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} />
+                          <Tooltip />
+                          <Legend verticalAlign="top" height={28} />
+                          <Bar yAxisId="left" dataKey="hours" name="Downtime (h)" fill="#1d4ed8" radius={[4, 4, 0, 0]} />
+                          <Line yAxisId="right" type="monotone" dataKey="cumulative_pct" name="Cumulative %" stroke="#dc2626" strokeWidth={2} dot={{ r: 3 }} />
+                        </ComposedChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </section>
+
+                <section className="card" style={{ minWidth: 0 }}>
+                  <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Root Failure Causes</h3>
+                  {!breakdownData.causes || breakdownData.causes.length === 0 ? (
+                    <p className="muted small" style={{ padding: '2rem 0', textAlign: 'center' }}>No RCA failure causes recorded.</p>
+                  ) : (
+                    <div style={{ width: '100%', height: 280 }}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={breakdownData.causes}
+                            dataKey="count"
+                            nameKey="cause"
+                            cx="50%"
+                            cy="48%"
+                            innerRadius={52}
+                            outerRadius={88}
+                            paddingAngle={2}
+                          >
+                            {breakdownData.causes.map((_, idx) => (
+                              <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
+                            ))}
+                          </Pie>
+                          <Tooltip />
+                          <Legend wrapperStyle={{ fontSize: '11.5px' }} />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              {/* Monthly Trend: Downtime bars + MTTR line */}
+              <section className="card" style={{ minWidth: 0 }}>
+                <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Monthly Breakdown Trend (Downtime Hours &amp; MTTR)</h3>
+                <div style={{ width: '100%', height: 260 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={breakdownData.monthly || []} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+                      <CartesianGrid stroke="#e3e6e1" vertical={false} />
+                      <XAxis dataKey="month" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="left" unit=" h" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="right" orientation="right" unit=" h" tick={{ fontSize: 11 }} />
+                      <Tooltip />
+                      <Legend verticalAlign="top" height={28} />
+                      <Bar yAxisId="left" dataKey="downtime_hours" name="Downtime (h)" fill="#dc2626" radius={[4, 4, 0, 0]} />
+                      <Line yAxisId="right" type="monotone" dataKey="mttr_hours" name="MTTR (h)" stroke="#0f766e" strokeWidth={2.5} dot={{ r: 3 }} />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                </div>
+              </section>
+
+              {/* Asset x Month Heatmap */}
+              <section className="card" style={{ padding: '14px' }}>
+                <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Asset × Month Breakdown Heatmap</h3>
+                {!breakdownData.heatmap?.rows || breakdownData.heatmap.rows.length === 0 ? (
+                  <p className="muted small" style={{ padding: '1rem 0', textAlign: 'center' }}>No monthly asset breakdown activity in this window.</p>
+                ) : (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Asset</th>
+                          {(breakdownData.heatmap.months || []).map((m) => (
+                            <th key={m} style={{ textAlign: 'center', fontSize: '11px', padding: '6px 4px' }}>{m}</th>
+                          ))}
+                          <th style={{ textAlign: 'center' }}>Total</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {breakdownData.heatmap.rows.map((row) => (
+                          <tr key={row.asset_id}>
+                            <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              <span style={{ fontFamily: 'monospace', marginRight: '6px' }}>{row.asset_code}</span>
+                              {row.asset_name}
+                            </td>
+                            {row.counts.map((cnt, idx) => {
+                              const bg =
+                                cnt >= 3 ? 'var(--tint-red-bg)' :
+                                cnt === 2 ? 'var(--tint-amber-bg)' :
+                                cnt === 1 ? 'var(--tint-blue-bg)' :
+                                'transparent'
+                              const col =
+                                cnt >= 3 ? 'var(--tint-red-text)' :
+                                cnt === 2 ? 'var(--tint-amber-text)' :
+                                cnt === 1 ? 'var(--tint-blue-text)' :
+                                'var(--mu)'
+                              return (
+                                <td key={idx} style={{ textAlign: 'center', background: bg, color: col, fontWeight: cnt > 0 ? 700 : 400, fontSize: '12px', padding: '6px 4px' }}>
+                                  {cnt > 0 ? cnt : '—'}
+                                </td>
+                              )
+                            })}
+                            <td style={{ textAlign: 'center', fontWeight: 700 }}>{row.total}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              {/* Recent Breakdowns Table */}
+              <section className="card table-wrap" style={{ padding: 0 }}>
+                <div style={{ padding: '14px', borderBottom: '1px solid var(--bd)' }}>
+                  <h3 style={{ margin: 0, fontSize: '15px' }}>Recent Breakdowns (Last 20)</h3>
+                </div>
+                {!breakdownData.recent || breakdownData.recent.length === 0 ? (
+                  <p className="muted small" style={{ padding: '1.5rem', textAlign: 'center' }}>No recent breakdowns recorded.</p>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>WO Number</th>
+                        <th>Asset</th>
+                        <th>Date</th>
+                        <th className="n">Downtime (h)</th>
+                        <th>Failure Cause</th>
+                        <th>RCA Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {breakdownData.recent.map((r) => (
+                        <tr key={r.id}>
+                          <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+                            <Link to={`/jobs/${r.id}`}>{r.wo_number}</Link>
+                          </td>
+                          <td>
+                            <strong>{r.asset_name}</strong>
+                            {r.asset_code && <div className="small muted">{r.asset_code}</div>}
+                          </td>
+                          <td style={{ whiteSpace: 'nowrap' }}>{r.date}</td>
+                          <td className="n">{num(r.downtime_hours, 1)} h</td>
+                          <td>{r.cause || 'Not recorded'}</td>
+                          <td>
+                            <Pill tone={r.rca_status === 'Completed' ? 'green' : 'amber'}>{r.rca_status}</Pill>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </section>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Schedule Email Delivery Modal */}
       {showScheduleModal && (
         <ScheduleEmailModal
           onClose={() => setShowScheduleModal(false)}
           onSuccess={() => {
-            setShowScheduleModal(false)
-            toast('Scheduled weekly email report configured.', 'ok')
+            toast('Email report schedule saved.', 'ok')
           }}
         />
       )}
@@ -444,8 +719,11 @@ export default function Reports() {
 function ScheduleEmailModal({ onClose, onSuccess }) {
   const [email, setEmail] = useState('')
   const [frequency, setFrequency] = useState('weekly')
+  const [reportType, setReportType] = useState('breakdown')
   const [sending, setSending] = useState(false)
+  const [deletingId, setDeletingId] = useState(null)
   const [err, setErr] = useState('')
+  const { data: schedules, reload: reloadSchedules } = useLoad(() => api.get('/api/reports/schedules'), [])
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -455,12 +733,28 @@ function ScheduleEmailModal({ onClose, onSuccess }) {
       await api.post('/api/reports/schedule-email', {
         email,
         frequency,
+        report_type: reportType,
       })
+      setEmail('')
+      await reloadSchedules()
       onSuccess()
     } catch (e) {
       setErr(e.message)
     } finally {
       setSending(false)
+    }
+  }
+
+  const handleDelete = async (id) => {
+    setDeletingId(id)
+    setErr('')
+    try {
+      await api.del(`/api/reports/schedules/${id}`)
+      await reloadSchedules()
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -484,21 +778,76 @@ function ScheduleEmailModal({ onClose, onSuccess }) {
           <select value={frequency} onChange={(e) => setFrequency(e.target.value)}>
             <option value="daily">Daily Morning Executive Digest (07:00)</option>
             <option value="weekly">Weekly Maintenance Summary (Monday 08:00)</option>
-            <option value="monthly">Monthly EN 13306 KPI & Budget Review</option>
+            <option value="monthly">Monthly EN 13306 KPI &amp; Budget Review</option>
+          </select>
+        </div>
+
+        <div>
+          <label>Report Content *</label>
+          <select value={reportType} onChange={(e) => setReportType(e.target.value)}>
+            <option value="breakdown">Breakdown Analysis (KPI Summary + CSV)</option>
+            <option value="kpis">EN 13306 KPIs</option>
+            <option value="oee">OEE Tracking</option>
+            <option value="summary">Executive Summary</option>
           </select>
         </div>
 
         <p className="small muted">
-          Includes PDF attachment of PM compliance %, MTBF/MTTR metrics, backlog hours, and budget vs actual costs.
+          Includes breakdown KPI summary (Downtime, MTTR, MTBF, Open Breakdowns) and attached CSV report.
         </p>
 
-        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>
-          <button type="button" onClick={onClose}>Cancel</button>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '0.5rem' }}>
+          <button type="button" onClick={onClose}>Close</button>
           <button type="submit" className="primary" disabled={sending}>
             {sending ? 'Scheduling…' : 'Save Schedule'}
           </button>
         </div>
       </form>
+
+      {/* Saved Schedules List */}
+      <div style={{ marginTop: '16px', paddingTop: '12px', borderTop: '1px solid var(--bd)' }}>
+        <strong style={{ display: 'block', fontSize: '13px', marginBottom: '8px' }}>
+          Saved Schedules ({(schedules || []).length})
+        </strong>
+        {!schedules || schedules.length === 0 ? (
+          <p className="small muted" style={{ margin: 0 }}>No automated report schedules saved yet.</p>
+        ) : (
+          <div className="stack" style={{ gap: '8px', maxHeight: '200px', overflowY: 'auto' }}>
+            {schedules.map((s) => (
+              <div
+                key={s.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  padding: '8px 10px',
+                  border: '1px solid var(--bd)',
+                  borderRadius: '6px',
+                  fontSize: '12.5px',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.recipient_email}</div>
+                  <div className="small muted" style={{ textTransform: 'capitalize' }}>
+                    {s.frequency} &bull; {s.report_type}
+                    {s.last_sent_at ? ` • Last sent ${fmtDateTime(s.last_sent_at)}` : ' • Pending'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="bt"
+                  style={{ color: 'var(--bad)', borderColor: 'var(--bad)', fontSize: '11.5px', padding: '4px 10px', flexShrink: 0 }}
+                  disabled={deletingId === s.id}
+                  onClick={() => handleDelete(s.id)}
+                >
+                  {deletingId === s.id ? 'Removing…' : 'Delete'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </Modal>
   )
 }

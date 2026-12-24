@@ -178,11 +178,16 @@ for (const cfg of MATRIX) {
         }
         await waitForPageSettled(page)
 
-        // Check Reports MTBF tab specifically when visiting /reports
+        // Check Reports MTBF & Breakdown Analysis tabs when visiting /reports
         if (route === '/reports') {
           const mtbfTab = page.getByRole('tab', { name: /mtbf/i }).first()
           if (await mtbfTab.count()) {
             await mtbfTab.click()
+            await waitForPageSettled(page)
+          }
+          const bdAnalysisTab = page.getByRole('tab', { name: /breakdown analysis/i }).first()
+          if (await bdAnalysisTab.count()) {
+            await bdAnalysisTab.click()
             await waitForPageSettled(page)
           }
         }
