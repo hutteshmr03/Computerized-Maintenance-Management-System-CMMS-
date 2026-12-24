@@ -46,7 +46,7 @@ function ParetoXAxisTick({ x, y, payload }) {
 function toCsv(rows) {
   if (!rows || rows.length === 0) return ''
   const keys = Object.keys(rows[0])
-  return [keys.join(','), ...rows.map((r) => keys.map((k) => `"${r[k]}"`).join(','))].join('\n')
+  return [keys.join(','), ...rows.map((r) => keys.map((k) => `"${String(r[k] ?? '').replace(/"/g, '""')}"`).join(','))].join('\n')
 }
 
 function download(name, text) {
@@ -149,14 +149,49 @@ export default function Reports() {
       }
       return
     }
-    if (tab === 'downtime' && report?.months) {
-      download(`downtime_report_${year}.csv`, toCsv(report.months))
-    } else if (tab === 'oee' && oeeData) {
-      download(`oee_report_${year}.csv`, toCsv(oeeData))
-    } else if (tab === 'kpis' && report) {
-      download(`kpis_en13306_${year}.csv`, toCsv([report]))
+    if (tab === 'downtime') {
+      if (report?.months?.length) download(`downtime_report_${year}.csv`, toCsv(report.months))
+      else toast('No data to export.', 'bad')
+    } else if (tab === 'oee') {
+      if (oeeData?.length) download(`oee_report_${year}.csv`, toCsv(oeeData))
+      else toast('No data to export.', 'bad')
+    } else if (tab === 'kpis') {
+      if (report) download(`kpis_en13306_${year}.csv`, toCsv([report]))
+      else toast('No data to export.', 'bad')
+    } else if (tab === 'heatmap') {
+      if (heatmapData?.length) {
+        const rows = heatmapData.map((h) => ({
+          asset_category: h.asset_category || h.category || 'General',
+          failure_mode: h.failure_mode || '',
+          typical_cause: h.typical_cause || 'Not recorded',
+          incident_count: h.count ?? 0,
+        }))
+        download(`failure_heatmap_${year}.csv`, toCsv(rows))
+      } else {
+        toast('No data to export.', 'bad')
+      }
+    } else if (tab === 'mtbf') {
+      if (report) {
+        const selectedAsset = (assets.data || []).find((a) => String(a.id) === String(assetId))
+        download(
+          `mtbf_report_${year}.csv`,
+          toCsv([
+            {
+              asset_code: selectedAsset?.code || '',
+              asset_name: selectedAsset?.name || report.asset?.name || '',
+              year,
+              uptime_hours: report.uptime_hours ?? 0,
+              failures: report.failures ?? 0,
+              mtbf_hours: report.mtbf_hours ?? 0,
+              mttr_hours: report.mttr_hours ?? 0,
+            },
+          ])
+        )
+      } else {
+        toast('No data to export.', 'bad')
+      }
     } else {
-      toast('Exporting data as CSV...', 'ok')
+      toast('No data to export.', 'bad')
     }
   }
 

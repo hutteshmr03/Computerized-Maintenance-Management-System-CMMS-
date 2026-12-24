@@ -8465,6 +8465,7 @@ def _compute_breakdown_analysis(
     date_from: str | None = None,
     date_to: str | None = None,
     organization_id: int | None = None,
+    recent_limit: int | None = 20,
 ) -> dict:
     now = utcnow()
     target_year = year or now.year
@@ -8593,11 +8594,12 @@ def _compute_breakdown_analysis(
 
     heatmap_rows = sorted(heatmap_map.values(), key=lambda r: (-r["total"], r["asset_name"]))
 
-    # Recent: last 20 breakdowns in filtered range (matching asset/date window; includes closed & open repairs)
+    # Recent: last 20 breakdowns in filtered range by default (or all matching rows when recent_limit=None for CSV export)
     recent_pool = [j for j in open_repairs if start_dt <= j.created_at < end_dt] + closed_repairs
     recent_pool.sort(key=lambda j: (j.created_at, j.id), reverse=True)
+    recent_slice = recent_pool if recent_limit is None else recent_pool[:recent_limit]
     recent = []
-    for j in recent_pool[:20]:
+    for j in recent_slice:
         rca_done = bool(
             (getattr(j, "root_cause_analysis", "") or j.breakdown_reason or j.failure_cause)
             and (getattr(j, "corrective_action", "") or j.action_taken)
@@ -8637,6 +8639,27 @@ def _compute_breakdown_analysis(
     }
 
 
+_BREAKDOWN_STATUS_LABELS = {
+    "created": "Created",
+    "planned": "Planned",
+    "sent_for_approval": "Sent for approval",
+    "approved": "Approved",
+    "in_progress": "In progress",
+    "review": "In review",
+    "completed": "Completed",
+    "closed": "Closed",
+    "rejected": "Rejected",
+    "cancelled": "Cancelled",
+}
+
+
+def _breakdown_status_label(status: str | None) -> str:
+    raw = (status or "").strip()
+    if not raw:
+        return ""
+    return _BREAKDOWN_STATUS_LABELS.get(raw, raw.replace("_", " ").capitalize())
+
+
 def _build_breakdown_csv(analysis: dict) -> str:
     headers = ["WO Number", "Asset Code", "Asset Name", "Date", "Downtime (h)", "Failure Cause", "RCA Status", "Status"]
     rows = [headers] + [
@@ -8648,11 +8671,11 @@ def _build_breakdown_csv(analysis: dict) -> str:
             r["downtime_hours"],
             r["cause"],
             r["rca_status"],
-            r["status"],
+            _breakdown_status_label(r.get("status")),
         ]
         for r in analysis.get("recent", [])
     ]
-    return "\n".join([",".join([f'"{str(cell)}"' for cell in row]) for row in rows])
+    return "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in row]) for row in rows])
 
 
 @app.get("/api/reports/breakdown-analysis")
@@ -8680,7 +8703,9 @@ def export_reports_csv(
 ):
     """Export standard report data in CSV format."""
     if report_type == "breakdown":
-        analysis = _compute_breakdown_analysis(db, user, year=year, asset_id=asset_id, date_from=date_from, date_to=date_to)
+        analysis = _compute_breakdown_analysis(
+            db, user, year=year, asset_id=asset_id, date_from=date_from, date_to=date_to, recent_limit=None
+        )
         csv_text = _build_breakdown_csv(analysis)
         return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=cmms_breakdown.csv"})
     if report_type == "oee":

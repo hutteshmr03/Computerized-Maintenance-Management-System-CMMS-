@@ -691,3 +691,70 @@ def test_failure_heatmap_asset_category_and_typical_cause(client):
     finally:
         _cleanup_org(org_a["org_id"], org_b["org_id"])
 
+
+def test_breakdown_csv_export_all_rows_and_readable_status_labels(client):
+    """CSV export returns all matching breakdowns (>20) while keeping on-screen recent capped at 20, with readable statuses."""
+    import csv
+    import io
+
+    tag = uuid.uuid4().hex[:6].upper()
+    org = _create_isolated_org_with_users(tag)
+    try:
+        h_mgr = _auth_header(client, org["users"]["maintenance_manager"]["email"], "Pass@12345")
+        mgr_id = org["users"]["maintenance_manager"]["id"]
+        yr = date.today().year
+
+        with _db.SessionLocal() as db:
+            asset = m.Asset(
+                organization_id=org["org_id"],
+                site_id=org["site_id"],
+                code=f"CSV-{tag}",
+                name="Continuous Extruder",
+                category="Machining",
+                criticality="A",
+            )
+            db.add(asset)
+            db.flush()
+
+            statuses = ["closed", "completed", "in_progress", "sent_for_approval"]
+            for idx in range(23):
+                st = statuses[idx % len(statuses)]
+                db.add(
+                    m.Job(
+                        organization_id=org["org_id"],
+                        site_id=org["site_id"],
+                        wo_number=f"WO-CSV-{idx + 1:02d}-{tag}",
+                        type="repair",
+                        din_type="repair",
+                        asset_id=asset.id,
+                        title=f"Extruder fault {idx + 1}",
+                        status=st,
+                        created_by=mgr_id,
+                        failure_cause="Belt slip" if idx % 2 == 0 else "",
+                        downtime_minutes=60.0 if st in ("closed", "completed") else 0.0,
+                        created_at=datetime(yr, 2, (idx % 28) + 1, 9, 0, 0),
+                    )
+                )
+            db.commit()
+            aid = asset.id
+
+        # On-screen recent table remains capped at 20
+        analysis_res = client.get(f"/api/reports/breakdown-analysis?year={yr}&asset_id={aid}", headers=h_mgr)
+        assert analysis_res.status_code == 200, analysis_res.text
+        assert len(analysis_res.json()["recent"]) == 20
+
+        # CSV export includes all 23 rows, preserving headers/order and formatting Status cleanly
+        csv_res = client.get(f"/api/reports/export?report_type=breakdown&year={yr}&asset_id={aid}", headers=h_mgr)
+        assert csv_res.status_code == 200, csv_res.text
+        reader = csv.DictReader(io.StringIO(csv_res.text))
+        assert reader.fieldnames == ["WO Number", "Asset Code", "Asset Name", "Date", "Downtime (h)", "Failure Cause", "RCA Status", "Status"]
+        rows = list(reader)
+        assert len(rows) == 23
+
+        exported_statuses = {r["Status"] for r in rows}
+        assert exported_statuses == {"Closed", "Completed", "In progress", "Sent for approval"}
+        assert not (exported_statuses & {"closed", "completed", "in_progress", "sent_for_approval"})
+    finally:
+        _cleanup_org(org["org_id"])
+
+
