@@ -116,6 +116,7 @@ def _run_test_breakdown_analysis(client, tag_a, org_a, org_b):
     assert empty["pareto"] == []
     assert empty["causes"] == []
     assert len(empty["monthly"]) == 12
+    assert all(m_row["mttr_hours"] is None and m_row["downtime_hours"] == 0.0 for m_row in empty["monthly"])
     assert empty["heatmap"]["rows"] == []
     assert empty["recent"] == []
 
@@ -211,7 +212,12 @@ def _run_test_breakdown_analysis(client, tag_a, org_a, org_b):
     assert causes_map["Seal wear"] == 1
     assert causes_map["Not recorded"] == 1
 
-    # Monthly trend (March index 2 has 2 breakdowns, 4.0h downtime, 2.0h MTTR)
+    # Monthly trend (March index 2 has 2 breakdowns, 4.0h downtime, 2.0h MTTR; 0-breakdown months have None MTTR)
+    jan = next(m_row for m_row in data["monthly"] if m_row["month"] == "Jan")
+    assert jan["breakdown_count"] == 0
+    assert jan["downtime_hours"] == 0.0
+    assert jan["mttr_hours"] is None
+
     mar = next(m_row for m_row in data["monthly"] if m_row["month"] == "Mar")
     assert mar["breakdown_count"] == 2
     assert mar["downtime_hours"] == 4.0
@@ -229,14 +235,26 @@ def _run_test_breakdown_analysis(client, tag_a, org_a, org_b):
     assert by_wo[f"WO-BD2-{tag_a}"]["cause"] == "Not recorded"
     assert by_wo[f"WO-BD2-{tag_a}"]["rca_status"] == "Pending"
 
-    # Asset & date-range filters
+    # Asset & date-range filters + per-asset MTBF (computed from selected asset only, not fleet count)
     yr = date.today().year
+    filtered_asset = client.get(
+        f"/api/reports/breakdown-analysis?year={yr}&asset_id={a1_id}",
+        headers=h_mgr_a,
+    ).json()
+    assert filtered_asset["kpi"]["breakdown_count"] == 1
+    assert filtered_asset["kpi"]["total_downtime_hours"] == 3.0
+    # Plant-wide: 2 assets, 2 breakdowns, 4.0h downtime => (2*E - 4)/2 = E - 2.0
+    # Asset a1 only: 1 asset, 1 breakdown, 3.0h downtime => (E - 3.0)/1 = E - 3.0
+    assert round(data["kpi"]["mtbf_hours"] - filtered_asset["kpi"]["mtbf_hours"], 1) == 1.0
+
     filtered = client.get(
         f"/api/reports/breakdown-analysis?asset_id={a1_id}&from={yr}-03-01&to={yr}-03-31",
         headers=h_mgr_a,
     ).json()
     assert filtered["kpi"]["breakdown_count"] == 1
     assert filtered["kpi"]["total_downtime_hours"] == 3.0
+    # 31 days * 24 = 744 hours (since March < Dec) => (744 - 3.0) / 1 = 741.0
+    assert filtered["kpi"]["mtbf_hours"] == 741.0
 
     # Export CSV works for breakdown report_type
     csv_res = client.get(f"/api/reports/export?report_type=breakdown&year={yr}", headers=h_mgr_a)

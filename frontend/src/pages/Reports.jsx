@@ -22,6 +22,27 @@ const PIE_COLORS = ['#1d4ed8', '#dc2626', '#d97706', '#059669', '#7c3aed', '#089
 
 const YEAR = new Date().getFullYear()
 
+function ParetoXAxisTick({ x, y, payload }) {
+  const raw = String(payload?.value || '')
+  const label = raw.length > 18 ? `${raw.slice(0, 17)}…` : raw
+  return (
+    <g transform={`translate(${x},${y})`}>
+      <text
+        x={0}
+        y={0}
+        dy={12}
+        textAnchor="end"
+        fill="var(--mu)"
+        fontSize={11}
+        transform="rotate(-25)"
+      >
+        {label}
+        {raw.length > 18 && <title>{raw}</title>}
+      </text>
+    </g>
+  )
+}
+
 function toCsv(rows) {
   if (!rows || rows.length === 0) return ''
   const keys = Object.keys(rows[0])
@@ -107,6 +128,7 @@ export default function Reports() {
 
   const pct = (v) => (v == null ? 'n/a' : `${num(v, 1)}%`)
   const years = [YEAR, YEAR - 1, YEAR - 2]
+  const bdSelectedAsset = bdAssetId ? (assets.data || []).find((a) => String(a.id) === String(bdAssetId)) : null
 
   const handleExportCsv = async () => {
     if (tab === 'breakdown') {
@@ -177,10 +199,10 @@ export default function Reports() {
       </div>
 
       {/* Filter toolbar */}
-      <div className="card tb" style={{ alignItems: 'flex-end', gap: '12px', marginBottom: '14px', flexWrap: 'wrap' }}>
+      <div className="card tb rep-filter-bar">
         {(tab === 'downtime' || tab === 'mtbf') && (
-          <div style={{ minWidth: 240, flex: 1 }}>
-            <label htmlFor="ra" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>Target Asset</label>
+          <div className="rep-field rep-field-asset">
+            <label htmlFor="ra">Target Asset</label>
             <select id="ra" value={assetId} onChange={(e) => setAssetId(e.target.value)}>
               {assets.data?.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -193,8 +215,8 @@ export default function Reports() {
 
         {tab === 'breakdown' && (
           <>
-            <div style={{ minWidth: 210, flex: 1 }}>
-              <label htmlFor="rb-asset" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>Asset (Optional)</label>
+            <div className="rep-field rep-field-asset">
+              <label htmlFor="rb-asset">Asset (Optional)</label>
               <select id="rb-asset" value={bdAssetId} onChange={(e) => setBdAssetId(e.target.value)}>
                 <option value="">All Assets</option>
                 {assets.data?.map((a) => (
@@ -204,19 +226,19 @@ export default function Reports() {
                 ))}
               </select>
             </div>
-            <div style={{ width: 148 }}>
-              <label htmlFor="rb-from" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>From Date</label>
+            <div className="rep-field rep-field-date">
+              <label htmlFor="rb-from">From Date</label>
               <input id="rb-from" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
             </div>
-            <div style={{ width: 148 }}>
-              <label htmlFor="rb-to" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>To Date</label>
+            <div className="rep-field rep-field-date">
+              <label htmlFor="rb-to">To Date</label>
               <input id="rb-to" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
             </div>
           </>
         )}
 
-        <div style={{ width: 120 }}>
-          <label htmlFor="ry" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)', display: 'block', marginBottom: '4px' }}>Calendar Year</label>
+        <div className="rep-field rep-field-year">
+          <label htmlFor="ry">Calendar Year</label>
           <select id="ry" value={year} onChange={(e) => setYear(+e.target.value)}>
             {years.map((y) => (
               <option key={y}>{y}</option>
@@ -224,7 +246,7 @@ export default function Reports() {
           </select>
         </div>
 
-        <button className="bt p" onClick={run} disabled={busy} style={{ height: '36px' }}>
+        <button className="bt p rep-refresh-btn" onClick={run} disabled={busy}>
           {busy ? 'Computing…' : 'Refresh Data'}
         </button>
       </div>
@@ -502,7 +524,7 @@ export default function Reports() {
       {tab === 'breakdown' && breakdownData && (
         <div className="stack" style={{ gap: '1rem' }}>
           {/* Top row: 4 KPI cards */}
-          <div className="figures" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
+          <div className="figures rep-kpi-grid">
             <div className="figure attn">
               <div className="v">{num(breakdownData.kpi?.total_downtime_hours, 1)} h</div>
               <div className="l">Total Downtime</div>
@@ -516,7 +538,12 @@ export default function Reports() {
             <div className="figure">
               <div className="v">{num(breakdownData.kpi?.mtbf_hours, 1)} h</div>
               <div className="l">MTBF</div>
-              <div className="small muted">Mean time between failures</div>
+              <div
+                className="small muted"
+                title={bdSelectedAsset ? `${bdSelectedAsset.code} — ${bdSelectedAsset.name}` : 'Plant-wide, all assets'}
+              >
+                {bdSelectedAsset ? `Selected asset: ${bdSelectedAsset.code}` : 'Plant-wide, all assets'}
+              </div>
             </div>
             <div className="figure">
               <div className="v" style={{ color: (breakdownData.kpi?.open_breakdowns || 0) > 0 ? 'var(--amb)' : 'var(--ok)' }}>
@@ -534,57 +561,67 @@ export default function Reports() {
           ) : (
             <>
               {/* Middle row: Pareto chart (left) + Failure-cause donut (right) */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
-                <section className="card" style={{ minWidth: 0 }}>
-                  <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Downtime Pareto (Top 10 Assets)</h3>
-                  {!breakdownData.pareto || breakdownData.pareto.length === 0 ? (
-                    <p className="muted small" style={{ padding: '2rem 0', textAlign: 'center' }}>No completed breakdown downtime recorded.</p>
-                  ) : (
-                    <div style={{ width: '100%', height: 280 }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <ComposedChart data={breakdownData.pareto} margin={{ top: 8, right: 12, bottom: 20, left: 0 }}>
-                          <CartesianGrid stroke="#e3e6e1" vertical={false} />
-                          <XAxis dataKey="asset_name" tick={{ fontSize: 11 }} interval={0} angle={-15} textAnchor="end" height={50} />
-                          <YAxis yAxisId="left" unit=" h" tick={{ fontSize: 11 }} />
-                          <YAxis yAxisId="right" orientation="right" domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} />
-                          <Tooltip />
-                          <Legend verticalAlign="top" height={28} />
-                          <Bar yAxisId="left" dataKey="hours" name="Downtime (h)" fill="#1d4ed8" radius={[4, 4, 0, 0]} />
-                          <Line yAxisId="right" type="monotone" dataKey="cumulative_pct" name="Cumulative %" stroke="#dc2626" strokeWidth={2} dot={{ r: 3 }} />
-                        </ComposedChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
+              <div className="rep-charts-row">
+                <section className="card rep-chart-card">
+                  <h3 className="rep-chart-title">Downtime Pareto (Top 10 Assets)</h3>
+                  <div className="rep-chart-body">
+                    {!breakdownData.pareto || breakdownData.pareto.length === 0 ? (
+                      <p className="muted small" style={{ textAlign: 'center', margin: 0 }}>No completed breakdown downtime recorded.</p>
+                    ) : (
+                      <div style={{ width: '100%', height: 290 }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <ComposedChart data={breakdownData.pareto} margin={{ top: 10, right: 16, bottom: 32, left: 36 }}>
+                            <CartesianGrid stroke="var(--bd)" vertical={false} />
+                            <XAxis
+                              dataKey="asset_name"
+                              interval={0}
+                              height={68}
+                              tick={<ParetoXAxisTick />}
+                            />
+                            <YAxis yAxisId="left" unit=" h" tick={{ fontSize: 11 }} width={46} />
+                            <YAxis yAxisId="right" orientation="right" domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} width={44} />
+                            <Tooltip />
+                            <Legend verticalAlign="top" height={28} />
+                            <Bar yAxisId="left" dataKey="hours" name="Downtime (h)" fill="#1d4ed8" radius={[4, 4, 0, 0]} />
+                            <Line yAxisId="right" type="monotone" dataKey="cumulative_pct" name="Cumulative %" stroke="#dc2626" strokeWidth={2} dot={{ r: 3 }} />
+                          </ComposedChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+                  </div>
                 </section>
 
-                <section className="card" style={{ minWidth: 0 }}>
-                  <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Root Failure Causes</h3>
-                  {!breakdownData.causes || breakdownData.causes.length === 0 ? (
-                    <p className="muted small" style={{ padding: '2rem 0', textAlign: 'center' }}>No RCA failure causes recorded.</p>
-                  ) : (
-                    <div style={{ width: '100%', height: 280 }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={breakdownData.causes}
-                            dataKey="count"
-                            nameKey="cause"
-                            cx="50%"
-                            cy="48%"
-                            innerRadius={52}
-                            outerRadius={88}
-                            paddingAngle={2}
-                          >
-                            {breakdownData.causes.map((_, idx) => (
-                              <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
-                            ))}
-                          </Pie>
-                          <Tooltip />
-                          <Legend wrapperStyle={{ fontSize: '11.5px' }} />
-                        </PieChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
+                <section className="card rep-chart-card">
+                  <h3 className="rep-chart-title">Root Failure Causes</h3>
+                  <div className="rep-chart-body">
+                    {!breakdownData.causes || breakdownData.causes.length === 0 ? (
+                      <p className="muted small" style={{ textAlign: 'center', margin: 0 }}>No RCA failure causes recorded.</p>
+                    ) : (
+                      <div style={{ width: '100%', height: 290 }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart style={{ outline: 'none' }}>
+                            <Pie
+                              data={breakdownData.causes}
+                              dataKey="count"
+                              nameKey="cause"
+                              cx="50%"
+                              cy="48%"
+                              innerRadius={52}
+                              outerRadius={88}
+                              paddingAngle={2}
+                              stroke="none"
+                            >
+                              {breakdownData.causes.map((_, idx) => (
+                                <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} stroke="none" />
+                              ))}
+                            </Pie>
+                            <Tooltip />
+                            <Legend wrapperStyle={{ fontSize: '11.5px' }} />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+                  </div>
                 </section>
               </div>
 
@@ -594,40 +631,49 @@ export default function Reports() {
                 <div style={{ width: '100%', height: 260 }}>
                   <ResponsiveContainer width="100%" height="100%">
                     <ComposedChart data={breakdownData.monthly || []} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
-                      <CartesianGrid stroke="#e3e6e1" vertical={false} />
+                      <CartesianGrid stroke="var(--bd)" vertical={false} />
                       <XAxis dataKey="month" tick={{ fontSize: 11 }} />
                       <YAxis yAxisId="left" unit=" h" tick={{ fontSize: 11 }} />
                       <YAxis yAxisId="right" orientation="right" unit=" h" tick={{ fontSize: 11 }} />
                       <Tooltip />
                       <Legend verticalAlign="top" height={28} />
                       <Bar yAxisId="left" dataKey="downtime_hours" name="Downtime (h)" fill="#dc2626" radius={[4, 4, 0, 0]} />
-                      <Line yAxisId="right" type="monotone" dataKey="mttr_hours" name="MTTR (h)" stroke="#0f766e" strokeWidth={2.5} dot={{ r: 3 }} />
+                      <Line
+                        yAxisId="right"
+                        type="monotone"
+                        dataKey="mttr_hours"
+                        name="MTTR (h)"
+                        stroke="#0f766e"
+                        strokeWidth={2.5}
+                        dot={{ r: 3 }}
+                        connectNulls={false}
+                      />
                     </ComposedChart>
                   </ResponsiveContainer>
                 </div>
               </section>
 
               {/* Asset x Month Heatmap */}
-              <section className="card" style={{ padding: '14px' }}>
+              <section className="card" style={{ padding: '16px' }}>
                 <h3 style={{ fontSize: '15px', margin: '0 0 10px' }}>Asset × Month Breakdown Heatmap</h3>
                 {!breakdownData.heatmap?.rows || breakdownData.heatmap.rows.length === 0 ? (
                   <p className="muted small" style={{ padding: '1rem 0', textAlign: 'center' }}>No monthly asset breakdown activity in this window.</p>
                 ) : (
                   <div style={{ overflowX: 'auto' }}>
-                    <table>
+                    <table className="rep-heatmap-table">
                       <thead>
                         <tr>
                           <th>Asset</th>
                           {(breakdownData.heatmap.months || []).map((m) => (
-                            <th key={m} style={{ textAlign: 'center', fontSize: '11px', padding: '6px 4px' }}>{m}</th>
+                            <th key={m} style={{ fontSize: '11px' }}>{m}</th>
                           ))}
-                          <th style={{ textAlign: 'center' }}>Total</th>
+                          <th>Total</th>
                         </tr>
                       </thead>
                       <tbody>
                         {breakdownData.heatmap.rows.map((row) => (
                           <tr key={row.asset_id}>
-                            <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                            <td style={{ fontWeight: 600 }}>
                               <span style={{ fontFamily: 'monospace', marginRight: '6px' }}>{row.asset_code}</span>
                               {row.asset_name}
                             </td>
@@ -643,12 +689,12 @@ export default function Reports() {
                                 cnt === 1 ? 'var(--tint-blue-text)' :
                                 'var(--mu)'
                               return (
-                                <td key={idx} style={{ textAlign: 'center', background: bg, color: col, fontWeight: cnt > 0 ? 700 : 400, fontSize: '12px', padding: '6px 4px' }}>
+                                <td key={idx} style={{ background: bg, color: col, fontWeight: cnt > 0 ? 700 : 400, fontSize: '12px' }}>
                                   {cnt > 0 ? cnt : '—'}
                                 </td>
                               )
                             })}
-                            <td style={{ textAlign: 'center', fontWeight: 700 }}>{row.total}</td>
+                            <td style={{ fontWeight: 700 }}>{row.total}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -659,13 +705,13 @@ export default function Reports() {
 
               {/* Recent Breakdowns Table */}
               <section className="card table-wrap" style={{ padding: 0 }}>
-                <div style={{ padding: '14px', borderBottom: '1px solid var(--bd)' }}>
+                <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--bd)' }}>
                   <h3 style={{ margin: 0, fontSize: '15px' }}>Recent Breakdowns (Last 20)</h3>
                 </div>
                 {!breakdownData.recent || breakdownData.recent.length === 0 ? (
                   <p className="muted small" style={{ padding: '1.5rem', textAlign: 'center' }}>No recent breakdowns recorded.</p>
                 ) : (
-                  <table>
+                  <table className="rep-recent-table">
                     <thead>
                       <tr>
                         <th>WO Number</th>

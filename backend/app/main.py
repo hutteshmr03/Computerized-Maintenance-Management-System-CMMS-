@@ -8482,7 +8482,7 @@ def _compute_breakdown_analysis(
     by_asset: dict[int, dict] = {}
     cause_counts: dict[str, int] = {}
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    monthly = [{"month": m_name, "breakdown_count": 0, "downtime_hours": 0.0, "mttr_hours": 0.0} for m_name in months]
+    monthly = [{"month": m_name, "breakdown_count": 0, "downtime_hours": 0.0, "mttr_hours": None} for m_name in months]
     heatmap_map: dict[int, dict] = {}
 
     for j in closed_repairs:
@@ -8512,7 +8512,7 @@ def _compute_breakdown_analysis(
     for row in monthly:
         cnt = row["breakdown_count"]
         row["downtime_hours"] = round(row["downtime_hours"], 1)
-        row["mttr_hours"] = round(row["downtime_hours"] / cnt, 1) if cnt > 0 else 0.0
+        row["mttr_hours"] = round(row["downtime_hours"] / cnt, 1) if cnt > 0 else None
 
     pareto_sorted = sorted(by_asset.values(), key=lambda x: x["hours"], reverse=True)[:10]
     cum_hours = 0.0
