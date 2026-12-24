@@ -3586,9 +3586,13 @@ def patch_job(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.create")),
+    user: m.User = Depends(require_any("job.create", "job.approve")),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    perms = set(get_user_permissions(user, db))
+    can_approve = user.role == "super_admin" or "*" in perms or "job.approve" in perms or "job.decide" in perms
+    if job.created_by != user.id and not can_approve:
+        raise HTTPException(403, "Only the work order creator or an authorized approver can edit this work order.")
     if job.status != "created":
         raise HTTPException(409, "Jobs can only be edited before they are sent for approval.")
     if "title" in body:
@@ -3934,11 +3938,11 @@ def assign_job_direct(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(current_user),
+    user: m.User = Depends(require("workforce.dispatch")),
 ):
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
-        raise HTTPException(403, "Not authorized to assign work orders.")
     job = load_in_tenant(db, m.Job, job_id, user)
+    if job.status in ("completed", "closed", "rejected", "cancelled"):
+        raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
 
     assigned_to = body.get("assigned_to")
     contractor_id = body.get("contractor_id")
@@ -4314,6 +4318,8 @@ def assign_technician_to_job(
 ):
     """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    if job.status in ("completed", "closed", "rejected", "cancelled"):
+        raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
     tech_user = _load_assignable_user(db, body.user_id, user)
     if body.shift_id:
         load_in_tenant(db, m.Shift, body.shift_id, user)
@@ -4384,6 +4390,8 @@ def update_work_details(
     user: m.User = Depends(require("job.work")),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    if job.status not in ("in_progress", "review"):
+        raise HTTPException(409, "This work order is closed and cannot be edited.")
 
     if "breakdown_reason" in body:
         job.breakdown_reason = body["breakdown_reason"]
@@ -8201,7 +8209,7 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
     t = load_in_tenant(db, m.Transfer, transfer_id, user)
     if t.status != "pending":
         raise HTTPException(404, "Transfer not pending.")
-    if decision == "approve" and t.requested_by == user.id and user.role not in ("admin", "super_admin"):
+    if decision in ("approve", "reject") and t.requested_by == user.id:
         raise HTTPException(403, "Another authorized approver must decide this transfer.")
 
     if decision == "approve":

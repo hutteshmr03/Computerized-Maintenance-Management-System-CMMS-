@@ -119,15 +119,9 @@ export default function Transfers() {
                   <td>{t.requested_by}<div className="small muted">{fmtDateTime(t.created_at)}</div></td>
                   <td><Pill tone={TONE[t.status]}>{LABEL[t.status]}</Pill>{t.reason && <div className="small muted">{t.reason}</div>}</td>
                   <td>
-                    {t.status === 'pending' && can('transfer.decide') && (
+                    {t.status === 'pending' && can('transfer.decide') && t.requested_by_id !== user?.id && (
                       <div className="row" style={{ flexWrap: 'nowrap' }}>
-                        {(t.requested_by_id !== user?.id || ['admin', 'super_admin'].includes(user?.role)) ? (
-                          <button className="primary" onClick={() => decide(t, 'approve')}>Approve</button>
-                        ) : (
-                          <span className="small muted" style={{ alignSelf: 'center' }} title="Another authorized approver must approve this transfer">
-                            Peer approval req.
-                          </span>
-                        )}
+                        <button className="primary" onClick={() => decide(t, 'approve')}>Approve</button>
                         <button className="danger" onClick={() => setRejecting(t)}>Reject</button>
                       </div>
                     )}
