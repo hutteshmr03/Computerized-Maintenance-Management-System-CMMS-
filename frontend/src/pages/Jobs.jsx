@@ -21,7 +21,7 @@ export default function Jobs() {
   const reqs = useLoad(() => api.get('/api/requests?status=submitted').catch(() => []), [])
   const pendingReqCount = (reqs.data || []).length
 
-  const OPEN = ['created', 'sent_for_approval', 'approved', 'in_progress']
+  const OPEN = ['created', 'planned', 'sent_for_approval', 'approved', 'in_progress', 'review']
   const test = {
     open: (j) => OPEN.includes(j.status),
     approval: (j) => j.status === 'sent_for_approval',
