@@ -3200,12 +3200,8 @@ def update_asset(
         asset.purchase_cost = max(0.0, float(body.purchase_cost or 0.0))
     if body.requires_calibration is not None:
         asset.requires_calibration = bool(body.requires_calibration)
-    if body.location_id is not None:
-        loc = load_in_tenant(db, m.Location, body.location_id, user)
-        if not _location_allowed_for_user(loc, user, db=db):
-            raise HTTPException(403, f"You are not assigned to manage assets at '{loc.name}'.")
-        asset.location_id = loc.id
-        asset.site_id = loc.site_id
+    if body.location_id is not None and int(body.location_id) != int(asset.location_id or 0):
+        raise HTTPException(409, "Use Transfer to move an asset. Location changes need approval.")
     if body.criticality is not None:
         asset.criticality = body.criticality
     if "utility_type" in body.model_fields_set:

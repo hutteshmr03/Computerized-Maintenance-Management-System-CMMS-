@@ -563,3 +563,98 @@ def test_oee_csv_basis_and_scheduled_email_note(client):
         assert "Performance and Quality are recorded values." not in ass_body
         assert '"assumed"' in ass_csv
         db.rollback()
+
+
+def test_update_asset_location_bypass_blocked_and_transfer_works(client):
+    """PUT /api/assets/{id} cannot change location_id/site_id; Transfer workflow still moves and logs LocationHistory."""
+    admin = login(client, *DEMO_ADMIN)
+    mgr = login(client, *DEMO_MGR)
+    eng = login(client, *DEMO_ENG)
+    locs = client.get("/api/locations", headers=admin).json()
+    assert len(locs) >= 2
+    loc_a, loc_b = locs[0], locs[1]
+
+    # Movable asset created at loc_a
+    movable = client.post(
+        "/api/assets",
+        headers=admin,
+        json={
+            "name": f"Movable Pump {uuid.uuid4().hex[:4]}",
+            "location_id": loc_a["id"],
+            "is_movable": True,
+            "requires_calibration": False,
+        },
+    ).json()
+    with SessionLocal() as db:
+        orig_site_id = db.get(m.Asset, movable["id"]).site_id
+
+    # 1. Edit with a DIFFERENT location_id -> 409 and location/site unchanged
+    move_try = client.put(
+        f"/api/assets/{movable['id']}",
+        headers=admin,
+        json={"name": "Renamed Via Bypass", "location_id": loc_b["id"]},
+    )
+    assert move_try.status_code == 409, move_try.text
+    assert move_try.json()["detail"] == "Use Transfer to move an asset. Location changes need approval."
+    after_fail = client.get(f"/api/assets/{movable['id']}", headers=admin).json()
+    assert after_fail["location_id"] == loc_a["id"]
+    assert after_fail["name"] == movable["name"]
+    with SessionLocal() as db:
+        m_db = db.get(m.Asset, movable["id"])
+        assert m_db.location_id == loc_a["id"]
+        assert m_db.site_id == orig_site_id
+
+    # 2. Edit with the SAME location_id (even with extra site_id attempt) -> 200 and updates other fields without changing location/site
+    same_try = client.put(
+        f"/api/assets/{movable['id']}",
+        headers=admin,
+        json={"name": "Updated Same Loc", "location_id": loc_a["id"], "site_id": 999},
+    )
+    assert same_try.status_code == 200, same_try.text
+    assert same_try.json()["name"] == "Updated Same Loc"
+    assert same_try.json()["location_id"] == loc_a["id"]
+    with SessionLocal() as db:
+        m_db2 = db.get(m.Asset, movable["id"])
+        assert m_db2.location_id == loc_a["id"]
+        assert m_db2.site_id == orig_site_id
+
+    # 3. Fixed (non-movable) asset also cannot be moved via PUT /api/assets/{id}
+    fixed = client.post(
+        "/api/assets",
+        headers=admin,
+        json={
+            "name": f"Fixed Press {uuid.uuid4().hex[:4]}",
+            "location_id": loc_a["id"],
+            "is_movable": False,
+            "requires_calibration": False,
+        },
+    ).json()
+    fixed_try = client.put(
+        f"/api/assets/{fixed['id']}",
+        headers=admin,
+        json={"location_id": loc_b["id"]},
+    )
+    assert fixed_try.status_code == 409
+    assert fixed_try.json()["detail"] == "Use Transfer to move an asset. Location changes need approval."
+    assert client.get(f"/api/assets/{fixed['id']}", headers=admin).json()["location_id"] == loc_a["id"]
+
+    # 4. Normal Transfer request + independent approval still moves asset and writes LocationHistory
+    req_res = client.post(
+        f"/api/assets/{movable['id']}/transfer",
+        headers=eng,
+        json={"to_location_id": loc_b["id"], "reason": "Line rebalance"},
+    )
+    assert req_res.status_code == 201, req_res.text
+    tr_id = req_res.json()["id"]
+    app_res = client.post(f"/api/transfers/{tr_id}/approve", headers=mgr, json={})
+    assert app_res.status_code == 200, app_res.text
+
+    moved = client.get(f"/api/assets/{movable['id']}", headers=admin).json()
+    assert moved["location_id"] == loc_b["id"]
+    with SessionLocal() as db:
+        lh = db.scalars(
+            select(m.LocationHistory)
+            .where(m.LocationHistory.asset_id == movable["id"])
+            .order_by(m.LocationHistory.id.desc())
+        ).all()
+        assert any(row.to_location == loc_b["name"] and row.from_location == loc_a["name"] for row in lh)
