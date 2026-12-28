@@ -25,10 +25,22 @@ function LogCalibrationModal({ assets, onClose, onSaved }) {
   const submit = async (e) => {
     e.preventDefault()
     setError('')
-    if (!f.asset_id) return setError('Please select an asset.')
-    if (!f.next_due_date) return setError('Please enter the next calibration due date.')
-    if (!f.certificate_number.trim()) return setError('Please enter a certificate number.')
-    if (!f.calibrated_by.trim()) return setError('Please specify who performed the calibration.')
+    const showErr = (msg) => {
+      setError(msg)
+      toast(msg, 'bad')
+      return undefined
+    }
+    if (!f.asset_id) return showErr('Please select an asset.')
+    if (!f.last_calibrated_date) return showErr('Please enter the last calibration date.')
+    if (!f.next_due_date) return showErr('Please enter the next calibration due date.')
+    if (f.next_due_date <= f.last_calibrated_date) {
+      return showErr('Next due date must be later than the last calibrated date.')
+    }
+    if (!f.calibrated_by.trim()) return showErr('Please specify who performed the calibration.')
+    if (!f.certificate_number.trim()) return showErr('Please enter a certificate number.')
+    if (!['pass', 'fail', 'conditional'].includes(f.result)) {
+      return showErr('Please choose a valid calibration result (Pass, Conditional, or Fail).')
+    }
 
     setBusy(true)
     try {

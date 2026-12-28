@@ -274,6 +274,12 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("last_sent_at", ts_type),
         ])
 
+        add_missing_columns("transfers", [
+            ("from_location_id", "INTEGER"),
+            ("from_location_name", "VARCHAR(100)"),
+        ])
+        reconcile_legacy_transfers(conn)
+
         conn.commit()
 
 
@@ -439,6 +445,91 @@ def reconcile_legacy_job_parts(conn) -> dict:
         "bom_recommended": bom_cnt,
         "settled": settled_cnt,
         "ambiguous_ids": ambiguous_ids,
+    }
+
+
+def reconcile_legacy_transfers(conn) -> dict:
+    """
+    Backfill immutable source location fields on pre-existing transfers rows ONLY where
+    an unambiguous 1-to-1 LocationHistory match exists. Ambiguous or unrecorded rows stay NULL
+    (displayed as 'Unknown') and their count is logged.
+    """
+    inspector = sa_inspect(conn)
+    tables = set(inspector.get_table_names())
+    if "transfers" not in tables:
+        return {"resolved": 0, "unresolved_count": 0, "unresolved_ids": []}
+    tr_cols = {c["name"] for c in inspector.get_columns("transfers")}
+    if "from_location_name" not in tr_cols:
+        return {"resolved": 0, "unresolved_count": 0, "unresolved_ids": []}
+
+    rows = conn.execute(
+        text_sql(
+            "SELECT id, organization_id, asset_id, to_location_id, status, created_at "
+            "FROM transfers WHERE from_location_id IS NULL AND from_location_name IS NULL ORDER BY id ASC"
+        )
+    ).fetchall()
+    if not rows:
+        return {"resolved": 0, "unresolved_count": 0, "unresolved_ids": []}
+
+    has_lh = "location_history" in tables
+    has_loc = "locations" in tables
+    claimed_lh_ids: set[int] = set()
+    resolved_cnt = 0
+    unresolved_ids: list[int] = []
+
+    for tr_id, org_id, asset_id, to_location_id, status, created_at in rows:
+        st = (status or "pending").strip().lower()
+        to_name = None
+        if has_loc and to_location_id is not None:
+            to_name = conn.execute(
+                text_sql("SELECT name FROM locations WHERE id = :lid"),
+                {"lid": to_location_id},
+            ).scalar()
+
+        matched = False
+        if st == "approved" and has_lh and to_name:
+            lh_rows = conn.execute(
+                text_sql(
+                    "SELECT id, from_location FROM location_history "
+                    "WHERE asset_id = :aid AND to_location = :to_loc AND moved_at >= :cat "
+                    "ORDER BY moved_at ASC, id ASC"
+                ),
+                {"aid": asset_id, "to_loc": to_name, "cat": created_at},
+            ).fetchall()
+            avail_lh = [(int(lid), (floc or "").strip()) for lid, floc in lh_rows if int(lid) not in claimed_lh_ids and (floc or "").strip()]
+            if len(avail_lh) == 1:
+                lh_id, fname = avail_lh[0]
+                from_loc_id = None
+                if has_loc:
+                    loc_matches = conn.execute(
+                        text_sql("SELECT id FROM locations WHERE organization_id = :oid AND name = :nm"),
+                        {"oid": org_id, "nm": fname},
+                    ).fetchall()
+                    if len(loc_matches) == 1:
+                        from_loc_id = int(loc_matches[0][0])
+                conn.execute(
+                    text_sql(
+                        "UPDATE transfers SET from_location_id = :fid, from_location_name = :fname WHERE id = :tid"
+                    ),
+                    {"fid": from_loc_id, "fname": fname, "tid": tr_id},
+                )
+                claimed_lh_ids.add(lh_id)
+                resolved_cnt += 1
+                matched = True
+
+        if not matched:
+            unresolved_ids.append(int(tr_id))
+
+    if unresolved_ids:
+        _logger.warning(
+            "Transfer history reconciliation left %d ambiguous/unrecorded legacy transfer(s) unresolved (displayed as 'Unknown'): %s",
+            len(unresolved_ids),
+            unresolved_ids,
+        )
+    return {
+        "resolved": resolved_cnt,
+        "unresolved_count": len(unresolved_ids),
+        "unresolved_ids": unresolved_ids,
     }
 
 

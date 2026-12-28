@@ -11,6 +11,28 @@ import {
   useToast,
 } from '../ui.jsx'
 
+function parseUtcIso(raw) {
+  if (!raw) return null
+  const s = String(raw).trim()
+  if (!s) return null
+  const hasTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)
+  const d = new Date(hasTz ? s : `${s}Z`)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+function localDayIndex(dt, firstDay) {
+  const a = Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate())
+  const b = Date.UTC(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate())
+  return Math.round((a - b) / 86400000)
+}
+
+function toLocalDateTimeInput(raw) {
+  const d = parseUtcIso(raw)
+  if (!d) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 export default function Gantt() {
   const { can } = useAuth()
   const toast = useToast()
@@ -19,30 +41,58 @@ export default function Gantt() {
   const [filterTech, setFilterTech] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
 
-  // Compute date range for timeline display
+  // Compute date range for timeline display (normalized to local calendar days)
   const timelineData = useMemo(() => {
-    if (!schedule || schedule.length === 0) return { days: [], items: [] }
-
     const now = new Date()
-    const startDate = new Date(now)
-    startDate.setDate(startDate.getDate() - 2) // start 2 days ago
+    const firstDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2)
 
     const days = []
     for (let i = 0; i < 14; i++) {
-      const d = new Date(startDate)
-      d.setDate(d.getDate() + i)
-      days.push(d)
+      days.push(new Date(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate() + i))
     }
 
-    const filtered = schedule.filter((item) => {
+    if (!schedule || schedule.length === 0) return { days, items: [] }
+
+    const filtered = []
+    for (const item of schedule) {
       const matchesTech = !filterTech || item.assigned_to_name === filterTech
       const matchesSearch =
         !searchTerm ||
         item.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
         item.wo_number.toLowerCase().includes(searchTerm.toLowerCase()) ||
         item.asset.toLowerCase().includes(searchTerm.toLowerCase())
-      return matchesTech && matchesSearch
-    })
+      if (!matchesTech || !matchesSearch) continue
+
+      const startDt = parseUtcIso(item.start)
+      if (!startDt) continue
+      const estHours = Number(item.estimated_hours) > 0 ? Number(item.estimated_hours) : 3
+      let endDt = parseUtcIso(item.end)
+      if (!endDt || endDt <= startDt) {
+        endDt = new Date(startDt.getTime() + estHours * 3600000)
+      }
+
+      const startDayIdx = localDayIndex(startDt, firstDay)
+      // For exact midnight boundaries (e.g. 00:00 next day after 24h job), keep span on the preceding calendar day
+      const effectiveEndDt = endDt.getTime() > startDt.getTime() &&
+        endDt.getHours() === 0 &&
+        endDt.getMinutes() === 0 &&
+        endDt.getSeconds() === 0 &&
+        endDt.getMilliseconds() === 0
+        ? new Date(endDt.getTime() - 1)
+        : endDt
+      const endDayIdx = Math.max(startDayIdx, localDayIndex(effectiveEndDt, firstDay))
+
+      if (endDayIdx < 0 || startDayIdx > 13) continue
+
+      const clippedStart = Math.max(0, startDayIdx)
+      const clippedEnd = Math.min(13, endDayIdx)
+      const durationDays = Math.max(1, clippedEnd - clippedStart + 1)
+      filtered.push({
+        ...item,
+        _startDayOffset: clippedStart,
+        _durationDays: durationDays,
+      })
+    }
 
     return { days, items: filtered }
   }, [schedule, filterTech, searchTerm])
@@ -139,11 +189,8 @@ export default function Gantt() {
             </div>
           ) : (
             timelineData.items.map((job) => {
-              const startObj = new Date(job.start)
-              const firstDay = timelineData.days[0]
-              const diffTime = startObj - firstDay
-              const startDayOffset = Math.max(0, Math.min(13, Math.floor(diffTime / (1000 * 60 * 60 * 24))))
-              const durationDays = Math.max(1, Math.min(14 - startDayOffset, Math.ceil((job.estimated_hours || 4) / 8)))
+              const startDayOffset = job._startDayOffset
+              const durationDays = job._durationDays
 
               return (
                 <div
@@ -237,7 +284,8 @@ export default function Gantt() {
 }
 
 function RescheduleModal({ job, onClose, onSuccess }) {
-  const [scheduledStart, setScheduledStart] = useState(job.start ? job.start.slice(0, 16) : '')
+  const initialStartInput = toLocalDateTimeInput(job.start)
+  const [scheduledStart, setScheduledStart] = useState(initialStartInput)
   const [estimatedHours, setEstimatedHours] = useState(job.estimated_hours || 4)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
@@ -247,8 +295,20 @@ function RescheduleModal({ job, onClose, onSuccess }) {
     setSaving(true)
     setErr('')
     try {
+      let startIso
+      if (scheduledStart === initialStartInput && parseUtcIso(job.start)) {
+        startIso = parseUtcIso(job.start).toISOString()
+      } else {
+        const parsed = new Date(scheduledStart)
+        if (!scheduledStart || Number.isNaN(parsed.getTime())) {
+          setErr('Please enter a valid scheduled start date and time.')
+          setSaving(false)
+          return
+        }
+        startIso = parsed.toISOString()
+      }
       await api.put(`/api/jobs/${job.id}/reschedule`, {
-        scheduled_start: new Date(scheduledStart).toISOString(),
+        scheduled_start: startIso,
         estimated_hours: parseFloat(estimatedHours),
       })
       onSuccess()

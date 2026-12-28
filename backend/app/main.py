@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -2108,6 +2108,45 @@ def _lock_job_in_tenant(db: Session, job_id: int, user: m.User) -> m.Job:
     return _assert_job_access(user, job)
 
 
+def _utc_iso(dt: datetime | None) -> str | None:
+    """Serialize datetime consistently as UTC ISO-8601 with trailing 'Z'."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.isoformat() + "Z"
+
+
+def _parse_utc_datetime(raw, field_name: str) -> datetime:
+    """Parse an ISO-8601 datetime string into naive UTC; reject invalid types or formats with 422."""
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, str):
+        raise HTTPException(422, f"{field_name} must be a valid ISO date/time string.")
+    txt = raw.strip()
+    if not txt:
+        raise HTTPException(422, f"{field_name} must be a valid ISO date/time string.")
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(422, f"{field_name} must be a valid ISO date/time string.")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _sync_job_lead_assignment(db: Session, job: m.Job) -> int | None:
+    """Synchronize Job.assigned_to with remaining designated lead row without promoting helpers."""
+    remaining_lead = db.scalar(
+        select(m.WorkOrderAssignment)
+        .where(
+            m.WorkOrderAssignment.job_id == job.id,
+            m.WorkOrderAssignment.role_in_job == "lead",
+        )
+        .order_by(m.WorkOrderAssignment.assigned_at.desc(), m.WorkOrderAssignment.id.desc())
+    )
+    job.assigned_to = remaining_lead.user_id if remaining_lead else None
+    return job.assigned_to
+
+
 def _job_scope(query, user: m.User):
     """Apply tenant_scope and contractor isolation on a Job query."""
     q = tenant_scope(query, m.Job, user)
@@ -2247,8 +2286,8 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "contractor_invoice_ref": job.contractor_invoice_ref,
         "contractor_notes": job.contractor_notes,
         "due_date": job.due_date.isoformat() if job.due_date else None,
-        "scheduled_start": job.scheduled_start.isoformat() if job.scheduled_start else None,
-        "scheduled_end": job.scheduled_end.isoformat() if job.scheduled_end else None,
+        "scheduled_start": _utc_iso(job.scheduled_start),
+        "scheduled_end": _utc_iso(job.scheduled_end),
         "overdue": bool(job.due_date and job.status in OPEN_STATES and job.due_date < date.today()),
         # ISO 14224 failure reporting
         "breakdown_reason": job.breakdown_reason,
@@ -4456,7 +4495,8 @@ def get_gantt_schedule(db: Session = Depends(get_db), user: m.User = Depends(cur
     items = []
     for j in db.scalars(stmt):
         start = j.scheduled_start or j.created_at
-        end = j.scheduled_end or (start + timedelta(hours=j.estimated_hours or 3))
+        est_h = float(j.estimated_hours) if (j.estimated_hours and j.estimated_hours > 0) else 3.0
+        end = j.scheduled_end or (start + timedelta(hours=est_h))
         items.append({
             "id": j.id,
             "wo_number": j.wo_number or f"WO-{j.id}",
@@ -4467,8 +4507,8 @@ def get_gantt_schedule(db: Session = Depends(get_db), user: m.User = Depends(cur
             "status": j.status,
             "assigned_to": j.assigned_to,
             "assigned_to_name": user_name(db, j.assigned_to),
-            "start": start.isoformat(),
-            "end": end.isoformat(),
+            "start": _utc_iso(start),
+            "end": _utc_iso(end),
             "estimated_hours": j.estimated_hours,
         })
     return items
@@ -4482,20 +4522,55 @@ def reschedule_job(
     user: m.User = Depends(current_user),
 ):
     """Drag-to-reschedule endpoint for Gantt view."""
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
     _require_any_perm(user, db, "job.plan")
-    start_val = body.get("scheduled_start") or body.get("start")
-    if start_val:
-        job.scheduled_start = datetime.fromisoformat(start_val.replace("Z", "+00:00") if isinstance(start_val, str) else start_val)
-    if "estimated_hours" in body and body["estimated_hours"] is not None:
-        job.estimated_hours = float(body["estimated_hours"])
-        if job.scheduled_start:
-            job.scheduled_end = job.scheduled_start + timedelta(hours=job.estimated_hours)
-    elif "end" in body and body["end"]:
-        job.scheduled_end = datetime.fromisoformat(body["end"].replace("Z", "+00:00") if isinstance(body["end"], str) else body["end"])
-    if "due_date" in body and body["due_date"]:
-        job.due_date = date.fromisoformat(body["due_date"])
+    if job.status in CLOSED_JOB_PART_STATUSES:
+        raise HTTPException(409, f"Cannot reschedule a work order in '{job.status}' status.")
+
+    has_start = "scheduled_start" in body or "start" in body
+    raw_start = body["scheduled_start"] if "scheduled_start" in body else body.get("start")
+    new_start = _parse_utc_datetime(raw_start, "Scheduled start") if has_start else job.scheduled_start
+
+    has_est = "estimated_hours" in body
+    if has_est:
+        new_est = _parse_nonneg_float(body["estimated_hours"], "Estimated hours", min_value=0.0, allow_min=False)
+    else:
+        new_est = float(job.estimated_hours or 0.0)
+
+    has_end = "scheduled_end" in body or "end" in body
+    if has_end:
+        raw_end = body["scheduled_end"] if "scheduled_end" in body else body.get("end")
+        new_end = _parse_utc_datetime(raw_end, "Scheduled end")
+    elif (has_start or has_est) and new_start is not None and new_est > 0:
+        new_end = new_start + timedelta(hours=new_est)
+    else:
+        new_end = job.scheduled_end
+
+    if new_start is not None and new_end is not None and new_end <= new_start:
+        raise HTTPException(422, "Scheduled end must be later than scheduled start.")
+
+    new_due = job.due_date
+    if "due_date" in body:
+        raw_due = body["due_date"]
+        if raw_due is None:
+            new_due = None
+        elif not isinstance(raw_due, str) or not raw_due.strip():
+            raise HTTPException(422, "Due date must be a valid YYYY-MM-DD string.")
+        else:
+            try:
+                new_due = date.fromisoformat(raw_due.strip())
+            except ValueError:
+                raise HTTPException(422, "Due date must be a valid YYYY-MM-DD string.")
+
+    lock_res = db.execute(
+        update(m.Job)
+        .where(m.Job.id == job.id, m.Job.status.notin_(CLOSED_JOB_PART_STATUSES))
+        .values(status=m.Job.status)
+    )
+    if (lock_res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, "Work order is closed and cannot be rescheduled.")
+
     _apply_job_assignment_update(
         db,
         job,
@@ -4504,7 +4579,12 @@ def reschedule_job(
         contractor_id=body["contractor_id"] if "contractor_id" in body else _UNSET,
         record_audit=False,
     )
-    audit(db, user, "reschedule", "job", job.id, f"Rescheduled {job.wo_number} to {job.scheduled_start}", organization_id=job.organization_id)
+    job.scheduled_start = new_start
+    job.estimated_hours = new_est
+    job.scheduled_end = new_end
+    job.due_date = new_due
+
+    audit(db, user, "reschedule", "job", job.id, f"Rescheduled {job.wo_number} to {_utc_iso(job.scheduled_start)}", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -4787,6 +4867,15 @@ def _apply_job_assignment_update(
                 changed = True
                 newly_assigned_ids.append(next_uid)
                 newly_assigned_names.append(target.name)
+                db.execute(
+                    update(m.WorkOrderAssignment)
+                    .where(
+                        m.WorkOrderAssignment.job_id == job.id,
+                        m.WorkOrderAssignment.user_id != next_uid,
+                        m.WorkOrderAssignment.role_in_job == "lead",
+                    )
+                    .values(role_in_job="helper")
+                )
             elif job.assigned_by_id is None:
                 job.assigned_by_id = actor.id
                 changed = True
@@ -4794,6 +4883,12 @@ def _apply_job_assignment_update(
             # Unassigning must never clear assigned_by_id so approval restrictions remain intact
             job.assigned_to = None
             changed = True
+            db.execute(
+                delete(m.WorkOrderAssignment).where(
+                    m.WorkOrderAssignment.job_id == job.id,
+                    m.WorkOrderAssignment.role_in_job == "lead",
+                )
+            )
 
     if contractor_id is not _UNSET:
         next_cid = _parse_optional_user_id(contractor_id)
@@ -5700,17 +5795,40 @@ def assign_technician_to_job(
     user: m.User = Depends(current_user),
 ):
     """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
     _require_any_perm(user, db, "workforce.dispatch")
-    if job.status in ("completed", "closed", "rejected", "cancelled"):
+    if job.status in CLOSED_JOB_PART_STATUSES:
         raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
+    clean_role = (body.role_in_job or "").strip().lower()
+    if not clean_role:
+        raise HTTPException(422, "Assignment role_in_job is required.")
     tech_user = _load_assignable_user(db, body.user_id, user)
     if body.shift_id:
         load_in_tenant(db, m.Shift, body.shift_id, user)
 
+    lock_res = db.execute(
+        update(m.Job)
+        .where(m.Job.id == job.id, m.Job.status.notin_(CLOSED_JOB_PART_STATUSES))
+        .values(status=m.Job.status)
+    )
+    if (lock_res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
+
     prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == body.user_id))
     shift_id = body.shift_id or (prof.shift_id if prof else None)
+
+    if clean_role == "lead":
+        # Prevent conflicting lead assignments by demoting any other existing lead to helper
+        db.execute(
+            update(m.WorkOrderAssignment)
+            .where(
+                m.WorkOrderAssignment.job_id == job_id,
+                m.WorkOrderAssignment.user_id != body.user_id,
+                m.WorkOrderAssignment.role_in_job == "lead",
+            )
+            .values(role_in_job="helper")
+        )
 
     existing = db.scalar(
         select(m.WorkOrderAssignment).where(
@@ -5719,7 +5837,7 @@ def assign_technician_to_job(
         )
     )
     if existing:
-        existing.role_in_job = body.role_in_job
+        existing.role_in_job = clean_role
         existing.shift_id = shift_id
         existing.notes = body.notes.strip()
         existing.assigned_by = user.name
@@ -5731,21 +5849,26 @@ def assign_technician_to_job(
                 job_id=job_id,
                 user_id=body.user_id,
                 shift_id=shift_id,
-                role_in_job=body.role_in_job,
+                role_in_job=clean_role,
                 assigned_by=user.name,
                 notes=body.notes.strip(),
             )
         )
+    db.flush()
 
-    if body.role_in_job == "lead" or not job.assigned_to:
+    if clean_role == "lead":
         if job.assigned_to != body.user_id or job.assigned_by_id is None:
             job.assigned_to = body.user_id
             job.assigned_by_id = user.id
-    elif job.assigned_by_id is None or not existing:
-        job.assigned_by_id = user.id
+    else:
+        if job.assigned_by_id is None or not existing:
+            job.assigned_by_id = user.id
+        if existing and job.assigned_to == body.user_id:
+            # User was demoted from lead to helper; resync Job.assigned_to with remaining lead (or None)
+            _sync_job_lead_assignment(db, job)
 
-    notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
-    audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}", organization_id=job.organization_id)
+    notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({clean_role}): {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
+    audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({clean_role}) to {job.wo_number}", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -5758,15 +5881,54 @@ def remove_job_assignment(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
-    if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
-        raise HTTPException(403, "Not authorized to modify assignments.")
+    job = _lock_job_in_tenant(db, job_id, user)
+    _require_any_perm(user, db, "workforce.dispatch")
+    if job.status in CLOSED_JOB_PART_STATUSES:
+        raise HTTPException(409, f"Cannot remove assignments on a work order in '{job.status}' status.")
     row = load_in_tenant(db, m.WorkOrderAssignment, assign_id, user)
-    if row.job_id == job_id:
-        db.delete(row)
-        db.commit()
-    return {"message": "Assignment removed."}
+    if row.job_id != job_id:
+        raise HTTPException(404, "Assignment not found for this work order.")
+
+    lock_res = db.execute(
+        update(m.Job)
+        .where(m.Job.id == job.id, m.Job.status.notin_(CLOSED_JOB_PART_STATUSES))
+        .values(status=m.Job.status)
+    )
+    if (lock_res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, f"Cannot remove assignments on a work order in '{job.status}' status.")
+
+    prev_assigned_to = job.assigned_to
+    removed_uid = row.user_id
+    removed_role = row.role_in_job
+    removed_name = user_name(db, removed_uid) or f"User #{removed_uid}"
+
+    db.delete(row)
+    db.flush()
+
+    if removed_role == "lead" or prev_assigned_to == removed_uid:
+        _sync_job_lead_assignment(db, job)
+
+    new_assigned_to = job.assigned_to
+    new_name = user_name(db, new_assigned_to) if new_assigned_to else "Unassigned"
+    audit(
+        db,
+        user,
+        "remove_assignment",
+        "job",
+        job.id,
+        f"Removed {removed_name} ({removed_role}) from {job.wo_number}; lead assigned_to changed from {prev_assigned_to} to {new_assigned_to} ({new_name})",
+        before_state={
+            "assigned_to": prev_assigned_to,
+            "removed_assignment_id": assign_id,
+            "removed_user_id": removed_uid,
+            "removed_role": removed_role,
+        },
+        after_state={"assigned_to": new_assigned_to},
+        organization_id=job.organization_id,
+    )
+    db.commit()
+    return {"message": "Assignment removed.", "assigned_to": new_assigned_to}
 
 
 # ---------------------------------------------------------------- WORK DETAILS & PARTS
@@ -6775,7 +6937,13 @@ def procurement_action(
             raise HTTPException(409, f"Cannot reject purchase request in status '{pr.status}'.")
         if pr.requested_by == user.id and user.role not in ("admin", "super_admin"):
             raise HTTPException(403, "Requester cannot reject their own purchase request.")
-        reason = ((body or {}).get("reason") or "").strip()[:300]
+        raw_reason = (body or {}).get("reason")
+        if raw_reason is None:
+            reason = ""
+        elif not isinstance(raw_reason, str):
+            raise HTTPException(422, "Rejection reason must be text.")
+        else:
+            reason = raw_reason.strip()[:300]
         pr.status = "rejected"
         pr.approved_by = user.id
         pr.rejection_reason = reason
@@ -10956,21 +11124,57 @@ def list_transfers(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(select(m.Transfer), m.Transfer, user).order_by(m.Transfer.created_at.desc())
+    stmt = (
+        tenant_scope(select(m.Transfer), m.Transfer, user)
+        .options(
+            joinedload(m.Transfer.asset).joinedload(m.Asset.location),
+            joinedload(m.Transfer.from_location),
+            joinedload(m.Transfer.to_location),
+        )
+        .order_by(m.Transfer.created_at.desc())
+    )
+    unresolved_cnt = int(
+        db.scalar(
+            tenant_scope(
+                select(func.count(m.Transfer.id)).where(
+                    m.Transfer.from_location_id.is_(None),
+                    m.Transfer.from_location_name.is_(None),
+                ),
+                m.Transfer,
+                user,
+            )
+        )
+        or 0
+    )
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/transfers")
-    return [
-        {
+    response.headers["X-Unresolved-Legacy-Transfers"] = str(unresolved_cnt)
+    out = []
+    for t in rows:
+        from_name = (
+            getattr(t, "from_location_name", None)
+            or (t.from_location.name if getattr(t, "from_location", None) else None)
+            or "Unknown"
+        )
+        to_name = t.to_location.name if t.to_location else ""
+        out.append({
             "id": t.id,
-            "asset": {"id": t.asset.id, "code": t.asset.code, "name": t.asset.name, "from": t.asset.location.name},
-            "to": t.to_location.name,
+            "asset": {
+                "id": t.asset.id,
+                "code": t.asset.code,
+                "name": t.asset.name,
+                "from": from_name,
+            },
+            "from_location_id": getattr(t, "from_location_id", None),
+            "from_location": from_name,
+            "to_location_id": t.to_location_id,
+            "to": to_name,
             "status": t.status,
             "reason": t.reason,
             "requested_by": user_name(db, t.requested_by),
             "requested_by_id": t.requested_by,
             "created_at": t.created_at.isoformat(),
-        }
-        for t in rows
-    ]
+        })
+    return out
 
 
 @app.post("/api/assets/{asset_id}/transfer", status_code=201)
@@ -10985,17 +11189,20 @@ def request_transfer(asset_id: int, body: dict, db: Session = Depends(get_db), u
     if to_loc.id == asset.location_id:
         raise HTTPException(422, f"{asset.name} is already at {to_loc.name}.")
 
+    from_loc_name = asset.location.name if asset.location else ""
     t = m.Transfer(
         organization_id=asset.organization_id,
         site_id=asset.site_id,
         asset_id=asset.id,
+        from_location_id=asset.location_id,
+        from_location_name=from_loc_name,
         to_location_id=to_loc.id,
         requested_by=user.id,
         reason=body.get("reason", ""),
     )
     db.add(t)
     notify(db, users_with_role(db, "maintenance_manager", "admin", organization_id=asset.organization_id), f"Transfer requested for {asset.name} to {to_loc.name}", "/transfers", organization_id=asset.organization_id)
-    audit(db, user, "request_transfer", "asset", asset.id, f"Requested transfer to {to_loc.name}", organization_id=asset.organization_id)
+    audit(db, user, "request_transfer", "asset", asset.id, f"Requested transfer from {from_loc_name} to {to_loc.name}", organization_id=asset.organization_id)
     db.commit()
     return {"id": t.id, "message": "Transfer requested."}
 
@@ -11021,15 +11228,26 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
             db.rollback()
             raise HTTPException(409, "This asset is now fixed and cannot be transferred.")
 
-        from_loc = asset.location.name if asset.location else ""
-        asset_res = db.execute(
-            update(m.Asset)
-            .where(m.Asset.id == asset.id, m.Asset.is_movable == True)  # noqa: E712
-            .values(location_id=t.to_location_id)
-        )
+        cur_loc_name = asset.location.name if asset.location else ""
+        req_from_id = getattr(t, "from_location_id", None)
+        req_from_name = getattr(t, "from_location_name", None)
+        if req_from_id is not None and asset.location_id != req_from_id:
+            db.rollback()
+            raise HTTPException(409, "Asset location changed since this transfer was requested; transfer request is stale.")
+        if req_from_id is None and req_from_name and cur_loc_name != req_from_name:
+            db.rollback()
+            raise HTTPException(409, "Asset location changed since this transfer was requested; transfer request is stale.")
+
+        from_loc = req_from_name or cur_loc_name
+        asset_conds = [m.Asset.id == asset.id, m.Asset.is_movable == True]  # noqa: E712
+        if req_from_id is not None:
+            asset_conds.append(m.Asset.location_id == req_from_id)
+        else:
+            asset_conds.append(m.Asset.location_id == asset.location_id)
+        asset_res = db.execute(update(m.Asset).where(*asset_conds).values(location_id=t.to_location_id))
         if (asset_res.rowcount or 0) == 0:
             db.rollback()
-            raise HTTPException(409, "This asset is now fixed and cannot be transferred.")
+            raise HTTPException(409, "Asset eligibility or location changed concurrently; transfer approval refused.")
 
         tr_res = db.execute(
             update(m.Transfer)
@@ -11044,7 +11262,7 @@ def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Sessio
         db.refresh(asset)
         db.add(m.LocationHistory(organization_id=t.organization_id, site_id=t.site_id, asset_id=t.asset_id, from_location=from_loc, to_location=t.to_location.name))
         notify(db, [t.requested_by], f"Transfer approved: {asset.name} is now at {t.to_location.name}", organization_id=t.organization_id)
-        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {asset.code} to {t.to_location.name}", organization_id=t.organization_id)
+        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {asset.code} from {from_loc} to {t.to_location.name}", organization_id=t.organization_id)
     else:
         t = db.scalar(select(m.Transfer).where(m.Transfer.id == transfer_id).with_for_update())
         if not t or t.status != "pending":
@@ -11236,6 +11454,31 @@ def list_calibrations(
     return [calibration_dict(c) for c in rows]
 
 
+VALID_CALIBRATION_RESULTS = ("pass", "fail", "conditional")
+
+
+def _validate_calibration_fields(
+    *,
+    last_calibrated_date: date,
+    next_due_date: date,
+    calibrated_by: str,
+    certificate_number: str,
+    result: str,
+) -> tuple[str, str, str]:
+    if next_due_date <= last_calibrated_date:
+        raise HTTPException(422, "Next due date must be later than the last calibrated date.")
+    clean_by = (calibrated_by or "").strip()
+    if not clean_by:
+        raise HTTPException(422, "Calibrated by is required.")
+    clean_cert = (certificate_number or "").strip()
+    if not clean_cert:
+        raise HTTPException(422, "Certificate number is required.")
+    clean_res = (result or "").strip().lower()
+    if clean_res not in VALID_CALIBRATION_RESULTS:
+        raise HTTPException(422, f"Invalid calibration result '{result}'. Must be pass, fail, or conditional.")
+    return clean_by, clean_cert, clean_res
+
+
 @app.post("/api/calibrations", status_code=201)
 def create_calibration(
     body: CalibrationIn,
@@ -11258,17 +11501,25 @@ def create_calibration(
     if getattr(asset, "requires_calibration", True) is False:
         raise HTTPException(422, "Calibration is marked as Not Required for this asset.")
 
+    clean_by, clean_cert, clean_res = _validate_calibration_fields(
+        last_calibrated_date=body.last_calibrated_date,
+        next_due_date=body.next_due_date,
+        calibrated_by=body.calibrated_by,
+        certificate_number=body.certificate_number,
+        result=body.result,
+    )
+
     cal = m.Calibration(
         organization_id=asset.organization_id,
         site_id=asset.site_id,
         asset_id=body.asset_id,
         last_calibrated_date=body.last_calibrated_date,
         next_due_date=body.next_due_date,
-        calibrated_by=body.calibrated_by.strip(),
-        certificate_number=body.certificate_number.strip(),
+        calibrated_by=clean_by,
+        certificate_number=clean_cert,
         standard_used=body.standard_used.strip() if body.standard_used else None,
-        result=body.result.strip().lower(),
-        notes=body.notes.strip(),
+        result=clean_res,
+        notes=(body.notes or "").strip(),
     )
     db.add(cal)
     try:
@@ -11301,25 +11552,43 @@ def update_calibration(
         raise HTTPException(403, "Your role is not allowed to update calibration.")
 
     cal = load_in_tenant(db, m.Calibration, id, user)
+    fset = body.model_fields_set
+    for req_field in ("asset_id", "last_calibrated_date", "next_due_date", "calibrated_by", "certificate_number", "result"):
+        if req_field in fset and getattr(body, req_field) is None:
+            raise HTTPException(422, f"{req_field} cannot be null.")
 
+    new_asset = None
     if body.asset_id is not None:
         new_asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+        if getattr(new_asset, "requires_calibration", True) is False:
+            raise HTTPException(422, "Calibration is marked as Not Required for this asset.")
+
+    merged_last = body.last_calibrated_date if "last_calibrated_date" in fset else cal.last_calibrated_date
+    merged_next = body.next_due_date if "next_due_date" in fset else cal.next_due_date
+    merged_by = body.calibrated_by if "calibrated_by" in fset else cal.calibrated_by
+    merged_cert = body.certificate_number if "certificate_number" in fset else cal.certificate_number
+    merged_res = body.result if "result" in fset else cal.result
+
+    clean_by, clean_cert, clean_res = _validate_calibration_fields(
+        last_calibrated_date=merged_last,
+        next_due_date=merged_next,
+        calibrated_by=merged_by,
+        certificate_number=merged_cert,
+        result=merged_res,
+    )
+
+    if new_asset is not None:
         cal.asset_id = new_asset.id
         cal.organization_id = new_asset.organization_id
         cal.site_id = new_asset.site_id
-    if body.last_calibrated_date is not None:
-        cal.last_calibrated_date = body.last_calibrated_date
-    if body.next_due_date is not None:
-        cal.next_due_date = body.next_due_date
-    if body.calibrated_by is not None:
-        cal.calibrated_by = body.calibrated_by.strip()
-    if body.certificate_number is not None:
-        cal.certificate_number = body.certificate_number.strip()
-    if body.standard_used is not None:
-        cal.standard_used = body.standard_used.strip()
-    if body.result is not None:
-        cal.result = body.result.strip().lower()
-    if body.notes is not None:
+    cal.last_calibrated_date = merged_last
+    cal.next_due_date = merged_next
+    cal.calibrated_by = clean_by
+    cal.certificate_number = clean_cert
+    cal.result = clean_res
+    if "standard_used" in fset:
+        cal.standard_used = body.standard_used.strip() if body.standard_used else None
+    if "notes" in fset and body.notes is not None:
         cal.notes = body.notes.strip()
 
     try:

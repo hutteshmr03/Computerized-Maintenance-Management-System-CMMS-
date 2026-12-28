@@ -460,7 +460,7 @@ def test_issue3_org_site_and_calibration_audit_persistence_and_rollback(client, 
     )
     assert cal_r.status_code == 201, cal_r.text
     cid = cal_r.json()["id"]
-    upd_cal_r = client.put(f"/api/calibrations/{cid}", headers=sa, json={"result": "adjusted", "notes": "Zero offset"})
+    upd_cal_r = client.put(f"/api/calibrations/{cid}", headers=sa, json={"result": "conditional", "notes": "Zero offset"})
     assert upd_cal_r.status_code == 200
 
     # Verify all 6 audit entries persisted in a brand-new database session with exact metadata

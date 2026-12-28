@@ -115,7 +115,9 @@ export default function Transfers() {
                     )}
                     <div className="small muted">{t.asset.code}</div>
                   </td>
-                  <td>{siteLabelForLocation(t.asset.from, allLocs)} to {siteLabelForLocation(t.to, allLocs)}</td>
+                  <td>
+                    {(siteLabelForLocation(t.asset?.from || t.from_location, allLocs) || 'Unknown')} to {siteLabelForLocation(t.to, allLocs)}
+                  </td>
                   <td>{t.requested_by}<div className="small muted">{fmtDateTime(t.created_at)}</div></td>
                   <td><Pill tone={TONE[t.status]}>{LABEL[t.status]}</Pill>{t.reason && <div className="small muted">{t.reason}</div>}</td>
                   <td>
