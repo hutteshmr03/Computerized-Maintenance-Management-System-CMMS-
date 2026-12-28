@@ -795,4 +795,187 @@ def test_assign_does_not_approve_and_separation_of_duties(client, admin, manager
     assert client.post(f"/api/jobs/{j_put['id']}/action/approve", headers=engineer, json={}).status_code == 200
 
 
+def test_returned_parts_excluded_from_all_costs(client, admin):
+    """Returned parts contribute 0 across job cost, cost-centre budget, costing summary, KPIs, and breakdown/CSV."""
+    import uuid
+    from sqlalchemy import select
+    from conftest import login
+    from app import models as m
+    from app.db import SessionLocal
+    from app.security import hash_password
+
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # Create an isolated org so costing/KPI totals match exact job math
+    org_res = client.post(
+        "/api/organizations",
+        headers=admin,
+        json={"code": f"ORGR-{tag}", "name": f"Returned Parts Org {tag}", "domain": f"ret-{tag.lower()}.local", "tax_id": f"27RET{tag}"},
+    )
+    assert org_res.status_code in (200, 201), org_res.text
+    org_id = org_res.json()["id"]
+
+    with SessionLocal() as db:
+        site = m.Site(organization_id=org_id, code=f"SR-{tag}", name=f"Ret Site {tag}", country="India", timezone="Asia/Kolkata")
+        db.add(site)
+        db.flush()
+        loc = m.Location(organization_id=org_id, site_id=site.id, name=f"Ret Bay {tag}")
+        db.add(loc)
+        cc = m.CostCentre(organization_id=org_id, code=f"CCR-{tag}", name="Return Test CC", budget_annual=10000.0, budget_spent=0.0)
+        db.add(cc)
+        wh = m.Warehouse(organization_id=org_id, site_id=site.id, code=f"WHR-{tag}", name=f"Ret Store {tag}")
+        db.add(wh)
+        mgr_u = m.User(
+            name=f"Ret Mgr {tag}", full_name=f"Ret Mgr {tag}", username=f"retmgr_{tag}",
+            email=f"retmgr_{tag.lower()}@cmms.test", password_hash=hash_password("Pass@12345"),
+            role="maintenance_manager", organization_id=org_id, site_id=site.id, status="active", must_reset_password=False,
+        )
+        tech_u = m.User(
+            name=f"Ret Tech {tag}", full_name=f"Ret Tech {tag}", username=f"rettech_{tag}",
+            email=f"rettech_{tag.lower()}@cmms.test", password_hash=hash_password("Pass@12345"),
+            role="technician", organization_id=org_id, site_id=site.id, status="active", must_reset_password=False,
+        )
+        db.add_all([mgr_u, tech_u])
+        db.flush()
+        asset = m.Asset(
+            organization_id=org_id, site_id=site.id, code=f"AR-{tag}", name="Return Test Lathe",
+            location_id=loc.id, cost_centre_id=cc.id, tier="asset", criticality="B",
+        )
+        part = m.SparePart(
+            organization_id=org_id, sku=f"PR-{tag}", name="Bearing Unit", category="Mechanical",
+            unit="pcs", stock=20, min_level=2, max_level=30, unit_cost=100.0,
+        )
+        db.add_all([asset, part])
+        db.flush()
+        db.add(m.InventoryStock(organization_id=org_id, warehouse_id=wh.id, part_id=part.id, on_hand=20, reserved_qty=0))
+        db.commit()
+        aid, pid, wh_id, cc_id = asset.id, part.id, wh.id, cc.id
+
+    try:
+        h_mgr = login(client, f"retmgr_{tag.lower()}@cmms.test", "Pass@12345")
+        h_tech = login(client, f"rettech_{tag.lower()}@cmms.test", "Pass@12345")
+
+        # Job 1: 5 part rows of 1 unit @ ₹100 each; return 2 -> only 3 used parts (₹300) count
+        j1 = client.post(
+            "/api/jobs",
+            headers=h_tech,
+            json={"type": "repair", "asset_id": aid, "title": "5 parts, 2 returned", "priority": "medium", "cost_centre_id": cc_id},
+        ).json()
+        j1_id = j1["id"]
+        client.post(f"/api/jobs/{j1_id}/action/send", headers=h_tech, json={})
+        client.post(f"/api/jobs/{j1_id}/action/approve", headers=h_mgr, json={})
+        client.post(f"/api/jobs/{j1_id}/action/start", headers=h_tech, json={})
+
+        jp_ids = []
+        for _ in range(5):
+            r_p = client.post(f"/api/jobs/{j1_id}/parts", headers=h_tech, json={"part_id": pid, "qty": 1, "warehouse_id": wh_id})
+            assert r_p.status_code == 201
+            jp_ids = [x["id"] for x in r_p.json()["parts"]]
+        assert client.get(f"/api/jobs/{j1_id}", headers=h_tech).json()["parts_cost"] == 500.0
+
+        for ret_jp_id in jp_ids[:2]:
+            assert client.post(f"/api/jobs/{j1_id}/parts/{ret_jp_id}/return", headers=h_tech, json={}).status_code == 200
+
+        j1_after = client.get(f"/api/jobs/{j1_id}", headers=h_tech).json()
+        assert j1_after["parts_cost"] == 300.0
+        assert j1_after["total_cost"] == 300.0
+
+        for s in client.get(f"/api/jobs/{j1_id}", headers=h_tech).json()["checklists"]:
+            if s["is_mandatory"]:
+                client.post(f"/api/jobs/{j1_id}/checklists/{s['id']}/toggle", headers=h_tech, json={"completed": True})
+        client.put(f"/api/jobs/{j1_id}/work", headers=h_tech, json={"breakdown_reason": "Wear", "action_taken": "Replaced 3", "labour_hours": 1.0, "labour_rate": 50.0})
+        r_cls1 = client.post(
+            f"/api/jobs/{j1_id}/action/close",
+            headers=h_mgr,
+            json={"signature_password": "Pass@12345", "signature_meaning": "Closed partial return"},
+        )
+        assert r_cls1.status_code == 200
+        assert r_cls1.json()["parts_cost"] == 300.0
+        assert r_cls1.json()["total_cost"] == 350.0  # 300 parts + 50 labour
+
+        # Cost centre budget spent == 350.0 (not 550.0)
+        cc_row = next(c for c in client.get("/api/cost-centres", headers=h_mgr).json() if c["id"] == cc_id)
+        assert cc_row["budget_spent"] == 350.0
+
+        # Costing summary, EN 13306 KPI, and CSV export reflect 300.0 parts & 350.0 total
+        csum = client.get("/api/costing/summary", headers=h_mgr).json()
+        assert csum["summary"]["total_parts_cost"] == 300.0
+        assert csum["by_asset"][0]["parts_cost"] == 300.0
+        assert csum["by_asset"][0]["total_cost"] == 350.0
+
+        kpis = client.get("/api/reports/kpis", headers=h_mgr).json()
+        assert kpis["total_cost"] == 350.0
+        csv_kpis = client.get("/api/reports/export?report_type=kpis", headers=h_mgr).text
+        assert "350.0" in csv_kpis
+
+        bd_row = next(b for b in client.get("/api/breakdowns", headers=h_mgr).json()["items"] if b["id"] == j1_id)
+        assert bd_row["parts_cost"] == 300.0
+        assert client.get(f"/api/breakdowns/{j1_id}", headers=h_mgr).json()["parts_cost"] == 300.0
+
+        # Job 2: fully returned part costs 0
+        j2 = client.post(
+            "/api/jobs",
+            headers=h_tech,
+            json={"type": "repair", "asset_id": aid, "title": "Fully returned part", "priority": "medium", "cost_centre_id": cc_id},
+        ).json()
+        j2_id = j2["id"]
+        client.post(f"/api/jobs/{j2_id}/action/send", headers=h_tech, json={})
+        client.post(f"/api/jobs/{j2_id}/action/approve", headers=h_mgr, json={})
+        client.post(f"/api/jobs/{j2_id}/action/start", headers=h_tech, json={})
+        rp2 = client.post(f"/api/jobs/{j2_id}/parts", headers=h_tech, json={"part_id": pid, "qty": 4, "warehouse_id": wh_id})
+        jp2_id = rp2.json()["parts"][0]["id"]
+        assert client.post(f"/api/jobs/{j2_id}/parts/{jp2_id}/return", headers=h_tech, json={}).status_code == 200
+        j2_after = client.get(f"/api/jobs/{j2_id}", headers=h_tech).json()
+        assert j2_after["parts_cost"] == 0.0
+        for s in client.get(f"/api/jobs/{j2_id}", headers=h_tech).json()["checklists"]:
+            if s["is_mandatory"]:
+                client.post(f"/api/jobs/{j2_id}/checklists/{s['id']}/toggle", headers=h_tech, json={"completed": True})
+        client.put(f"/api/jobs/{j2_id}/work", headers=h_tech, json={"breakdown_reason": "False alarm", "action_taken": "No parts"})
+        assert client.post(
+            f"/api/jobs/{j2_id}/action/close",
+            headers=h_mgr,
+            json={"signature_password": "Pass@12345", "signature_meaning": "Closed full return"},
+        ).status_code == 200
+
+        # Job 3: job without returned parts counts full cost (2 * 100 = 200)
+        j3 = client.post(
+            "/api/jobs",
+            headers=h_tech,
+            json={"type": "repair", "asset_id": aid, "title": "Normal used part", "priority": "medium", "cost_centre_id": cc_id},
+        ).json()
+        j3_id = j3["id"]
+        client.post(f"/api/jobs/{j3_id}/action/send", headers=h_tech, json={})
+        client.post(f"/api/jobs/{j3_id}/action/approve", headers=h_mgr, json={})
+        client.post(f"/api/jobs/{j3_id}/action/start", headers=h_tech, json={})
+        assert client.post(f"/api/jobs/{j3_id}/parts", headers=h_tech, json={"part_id": pid, "qty": 2, "warehouse_id": wh_id}).status_code == 201
+        for s in client.get(f"/api/jobs/{j3_id}", headers=h_tech).json()["checklists"]:
+            if s["is_mandatory"]:
+                client.post(f"/api/jobs/{j3_id}/checklists/{s['id']}/toggle", headers=h_tech, json={"completed": True})
+        client.put(f"/api/jobs/{j3_id}/work", headers=h_tech, json={"breakdown_reason": "Worn", "action_taken": "Replaced"})
+        assert client.post(
+            f"/api/jobs/{j3_id}/action/close",
+            headers=h_mgr,
+            json={"signature_password": "Pass@12345", "signature_meaning": "Closed normal parts"},
+        ).status_code == 200
+
+        # Final totals across all 3 jobs: 300 + 0 + 200 = 500 parts, + 50 labour = 550 total
+        assert client.get("/api/costing/summary", headers=h_mgr).json()["summary"]["total_parts_cost"] == 500.0
+        assert client.get("/api/reports/kpis", headers=h_mgr).json()["total_cost"] == 550.0
+        assert next(c for c in client.get("/api/cost-centres", headers=h_mgr).json() if c["id"] == cc_id)["budget_spent"] == 550.0
+    finally:
+        with SessionLocal() as db:
+            uids = [u_id for (u_id,) in db.execute(select(m.User.id).where(m.User.organization_id == org_id)).all()]
+            if uids:
+                for tbl in reversed(m.Base.metadata.sorted_tables):
+                    if "user_id" in tbl.c and tbl.name != "users":
+                        db.execute(tbl.delete().where(tbl.c.user_id.in_(uids)))
+            for tbl in reversed(m.Base.metadata.sorted_tables):
+                if "organization_id" in tbl.c:
+                    db.execute(tbl.delete().where(tbl.c.organization_id == org_id))
+                elif tbl.name == "organizations":
+                    db.execute(tbl.delete().where(tbl.c.id == org_id))
+            db.commit()
+
+
+
 

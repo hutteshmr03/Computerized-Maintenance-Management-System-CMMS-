@@ -1980,8 +1980,17 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
     return acts
 
 
+def _job_parts_cost(job: m.Job) -> float:
+    """Sum qty * unit_cost for non-returned parts on a work order."""
+    return sum(
+        float(p.qty or 0) * float(p.unit_cost or 0.0)
+        for p in (job.parts or [])
+        if (getattr(p, "status", "reserved") or "reserved") != "returned"
+    )
+
+
 def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
-    parts_cost = sum(p.qty * p.unit_cost for p in job.parts)
+    parts_cost = _job_parts_cost(job)
     labour = job.labour_hours * job.labour_rate
     contractor_fee = job.contractor_invoice_amount or 0.0
     total = parts_cost + labour + contractor_fee
@@ -4524,7 +4533,7 @@ def perform_job_action(
                 )
 
         if job.cost_centre:
-            parts_cost = sum(p.qty * p.unit_cost for p in job.parts)
+            parts_cost = _job_parts_cost(job)
             labour_cost = job.labour_hours * job.labour_rate
             contractor_cost = job.contractor_invoice_amount or 0.0
             job.cost_centre.budget_spent += (parts_cost + labour_cost + contractor_cost)
@@ -7665,7 +7674,7 @@ def get_maintenance_costing_summary(db: Session = Depends(get_db), user: m.User 
     total_vendor = 0.0
 
     for j in jobs:
-        p_cost = sum((p.qty or 0) * (p.unit_cost or 0.0) for p in j.parts)
+        p_cost = _job_parts_cost(j)
         l_cost = (j.labour_hours or 0.0) * (j.labour_rate or 0.0)
         v_cost = j.contractor_invoice_amount or 0.0
         total_parts += p_cost
@@ -8472,7 +8481,7 @@ def _compute_en13306_kpis(
 
     # Total Maintenance Cost
     total_cost = sum(
-        sum(p.qty * p.unit_cost for p in j.parts) + (j.labour_hours * j.labour_rate) + (j.contractor_invoice_amount or 0.0)
+        _job_parts_cost(j) + (j.labour_hours * j.labour_rate) + (j.contractor_invoice_amount or 0.0)
         for j in completed_jobs
     )
 
@@ -9061,7 +9070,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
         )
     ).all()
     month_cost = sum(
-        sum(p.qty * p.unit_cost for p in j.parts) + (j.labour_hours * j.labour_rate) + (j.contractor_invoice_amount or 0.0)
+        _job_parts_cost(j) + (j.labour_hours * j.labour_rate) + (j.contractor_invoice_amount or 0.0)
         for j in month_jobs
     )
 
@@ -9898,7 +9907,7 @@ def breakdown_summary_dict(db: Session, job: m.Job) -> dict:
         "production_confirmed_by": getattr(job, "production_confirmed_by", "") or "",
         "production_confirmed_at": job.production_confirmed_at.isoformat() if getattr(job, "production_confirmed_at", None) else None,
         "rca_completed": rca_done,
-        "parts_cost": round(sum(p.qty * p.unit_cost for p in job.parts), 2),
+        "parts_cost": round(_job_parts_cost(job), 2),
         "labour_cost": round(job.labour_hours * job.labour_rate, 2),
     }
 
