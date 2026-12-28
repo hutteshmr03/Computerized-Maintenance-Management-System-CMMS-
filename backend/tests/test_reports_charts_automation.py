@@ -758,3 +758,98 @@ def test_breakdown_csv_export_all_rows_and_readable_status_labels(client):
         _cleanup_org(org["org_id"])
 
 
+def test_oee_and_failure_heatmap_year_filter_and_operating_window(client):
+    """OEE and failure heatmap filter by calendar year, use real year operating hours, and return assumed P/Q basis."""
+    tag = uuid.uuid4().hex[:6].upper()
+    org = _create_isolated_org_with_users(tag)
+    try:
+        h_mgr = _auth_header(client, org["users"]["maintenance_manager"]["email"], "Pass@12345")
+        mgr_id = org["users"]["maintenance_manager"]["id"]
+        yr = date.today().year
+        prev_yr = yr - 1
+        prev_win_h = (datetime(yr, 1, 1) - datetime(prev_yr, 1, 1)).total_seconds() / 3600.0
+        expected_prev_avail = round(round((prev_win_h - 876.0) / prev_win_h, 3) * 100, 1)
+
+        with _db.SessionLocal() as db:
+            asset = m.Asset(
+                organization_id=org["org_id"],
+                site_id=org["site_id"],
+                code=f"YR-{tag}",
+                name="Year Scoped Press",
+                category="Hydraulics",
+                tier="asset",
+                criticality="A",
+            )
+            db.add(asset)
+            db.flush()
+
+            db.add_all([
+                m.Job(
+                    organization_id=org["org_id"],
+                    site_id=org["site_id"],
+                    wo_number=f"WO-CUR-{tag}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title="Current year breakdown",
+                    status="closed",
+                    created_by=mgr_id,
+                    failure_mode="Current Year Fault",
+                    downtime_minutes=60.0,  # 1.0 h
+                    created_at=datetime(yr, 1, 1, 0, 30, 0),
+                ),
+                m.Job(
+                    organization_id=org["org_id"],
+                    site_id=org["site_id"],
+                    wo_number=f"WO-PRV-{tag}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title="Previous year breakdown",
+                    status="completed",
+                    created_by=mgr_id,
+                    failure_mode="Previous Year Fault",
+                    downtime_minutes=876.0 * 60.0,  # 876.0 h (10% of 8760h)
+                    created_at=datetime(prev_yr, 6, 15, 10, 0, 0),
+                ),
+            ])
+            db.commit()
+            aid = asset.id
+
+        # Default year (= current year): OEE sees 1.0h downtime & assumed P/Q basis
+        oee_default = client.get("/api/reports/oee", headers=h_mgr)
+        assert oee_default.status_code == 200
+        row_cur = next(r for r in oee_default.json() if r["asset_id"] == aid)
+        assert row_cur["downtime_hours"] == 1.0
+        assert row_cur["performance_pct"] == 94.0
+        assert row_cur["quality_pct"] == 98.5
+        assert row_cur["performance_quality_basis"] == "assumed"
+
+        # Previous year: OEE uses full year operating window (365*24=8760h) and 876h downtime
+        oee_prev = client.get(f"/api/reports/oee?year={prev_yr}", headers=h_mgr)
+        assert oee_prev.status_code == 200
+        row_prev = next(r for r in oee_prev.json() if r["asset_id"] == aid)
+        assert row_prev["downtime_hours"] == 876.0
+        assert row_prev["availability_pct"] == expected_prev_avail
+        assert row_prev["performance_quality_basis"] == "assumed"
+
+        # Year with no jobs: 0 downtime, 100% availability
+        oee_empty = client.get(f"/api/reports/oee?year={yr - 2}", headers=h_mgr)
+        row_empty = next(r for r in oee_empty.json() if r["asset_id"] == aid)
+        assert row_empty["downtime_hours"] == 0.0
+        assert row_empty["availability_pct"] == 100.0
+
+        # Failure Heatmap filters by year (default = current year)
+        hm_cur = client.get("/api/reports/failure-heatmap", headers=h_mgr).json()
+        assert [r["failure_mode"] for r in hm_cur] == ["Current Year Fault"]
+
+        hm_prev = client.get(f"/api/reports/failure-heatmap?year={prev_yr}", headers=h_mgr).json()
+        assert [r["failure_mode"] for r in hm_prev] == ["Previous Year Fault"]
+
+        hm_empty = client.get(f"/api/reports/failure-heatmap?year={yr - 2}", headers=h_mgr).json()
+        assert hm_empty == []
+    finally:
+        _cleanup_org(org["org_id"])
+
+
+

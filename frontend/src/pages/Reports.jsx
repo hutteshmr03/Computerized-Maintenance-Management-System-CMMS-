@@ -94,10 +94,10 @@ export default function Reports() {
         const kpis = await api.get(`/api/reports/kpis?year=${year}`)
         setReport(kpis)
       } else if (tab === 'oee') {
-        const oee = await api.get('/api/reports/oee')
+        const oee = await api.get(`/api/reports/oee?year=${year}`)
         setOeeData(oee)
       } else if (tab === 'heatmap') {
-        const hm = await api.get('/api/reports/failure-heatmap')
+        const hm = await api.get(`/api/reports/failure-heatmap?year=${year}`)
         setHeatmapData(hm)
       } else if (tab === 'downtime') {
         if (!assetId) return
@@ -432,6 +432,9 @@ export default function Reports() {
               )}
             </tbody>
           </table>
+          <div className="small muted" style={{ padding: '10px 14px', borderTop: '1px solid var(--bd)' }}>
+            Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.
+          </div>
         </div>
       )}
 

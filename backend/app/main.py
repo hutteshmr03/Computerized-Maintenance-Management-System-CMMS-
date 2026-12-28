@@ -4122,7 +4122,9 @@ def toggle_checklist_step(
     user: m.User = Depends(require("job.work")),
 ):
     payload = body or {}
-    load_in_tenant(db, m.Job, job_id, user)
+    job = load_in_tenant(db, m.Job, job_id, user)
+    if job.status in ("completed", "closed", "rejected", "cancelled"):
+        raise HTTPException(409, "This work order is closed; its checklist can no longer be changed.")
     step = load_in_tenant(db, m.WorkOrderChecklist, step_id, user)
     if step.job_id != job_id:
         raise HTTPException(404, "Checklist step not found.")
@@ -8302,15 +8304,36 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
 
 
 @app.get("/api/reports/oee")
-def get_oee_metrics(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """OEE = Availability x Performance x Quality per asset."""
+    now = utcnow()
+    y = year or now.year
+    y_start, y_end = datetime(y, 1, 1), datetime(y + 1, 1, 1)
+    if y == now.year:
+        end_window = now
+    elif y < now.year:
+        end_window = y_end
+    else:
+        end_window = y_start
+    operating_window = max(1.0, (end_window - y_start).total_seconds() / 3600.0)
+
     assets = db.scalars(tenant_scope(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"])), m.Asset, user)).all()
     res = []
     for a in assets:
-        # Calculate availability from logged downtime
-        jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.asset_id == a.id, m.Job.status.in_(["completed", "closed"])), m.Job, user)).all()
+        # Calculate availability from logged downtime in the selected year
+        jobs = db.scalars(
+            tenant_scope(
+                select(m.Job).where(
+                    m.Job.asset_id == a.id,
+                    m.Job.status.in_(["completed", "closed"]),
+                    m.Job.created_at >= y_start,
+                    m.Job.created_at < y_end,
+                ),
+                m.Job,
+                user,
+            )
+        ).all()
         downtime = sum(compute_job_downtime_hours(j) for j in jobs)
-        operating_window = 720.0  # 30 days * 24 hours
         availability = max(0.5, round((operating_window - min(operating_window, downtime)) / operating_window, 3))
         performance = 0.94  # standard rated speed achievement
         quality = 0.985  # first-pass yield
@@ -8325,16 +8348,24 @@ def get_oee_metrics(db: Session = Depends(get_db), user: m.User = Depends(curren
             "quality_pct": round(quality * 100, 1),
             "oee_pct": oee,
             "downtime_hours": round(downtime, 1),
+            "performance_quality_basis": "assumed",
         })
     return res
 
 
 @app.get("/api/reports/failure-heatmap")
-def get_failure_frequency_heatmap(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+def get_failure_frequency_heatmap(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """ISO 14224 Failure Frequency & Mode Heatmap."""
+    y = year or utcnow().year
+    y_start, y_end = datetime(y, 1, 1), datetime(y + 1, 1, 1)
     repairs = db.scalars(
         tenant_scope(
-            select(m.Job).where(m.Job.type == "repair", m.Job.status.in_(["completed", "closed"])),
+            select(m.Job).where(
+                m.Job.type == "repair",
+                m.Job.status.in_(["completed", "closed"]),
+                m.Job.created_at >= y_start,
+                m.Job.created_at < y_end,
+            ),
             m.Job,
             user,
         ).order_by(m.Job.id)
@@ -8709,7 +8740,7 @@ def export_reports_csv(
         csv_text = _build_breakdown_csv(analysis)
         return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=cmms_breakdown.csv"})
     if report_type == "oee":
-        data = get_oee_metrics(db, user)
+        data = get_oee_metrics(year, db, user)
         headers = ["Asset ID", "Asset Name", "Code", "Criticality", "Availability %", "Performance %", "Quality %", "OEE %", "Downtime (h)"]
         rows = [headers] + [[d["asset_id"], d["asset_name"], d["code"], d["criticality"], d["availability_pct"], d["performance_pct"], d["quality_pct"], d["oee_pct"], d["downtime_hours"]] for d in data]
     else:

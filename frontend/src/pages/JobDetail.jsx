@@ -411,6 +411,7 @@ export default function JobDetail() {
                     const isDone = Boolean(step.is_completed ?? step.completed)
                     const isMandatory = Boolean(step.is_mandatory ?? step.mandatory)
                     const stepText = step.task_description ?? step.description ?? ''
+                    const checklistLocked = !can('job.work') || ['completed', 'closed', 'rejected', 'cancelled'].includes(job.status)
                     return (
                       <label
                         key={step.id}
@@ -421,14 +422,14 @@ export default function JobDetail() {
                           padding: '10px',
                           borderRadius: '6px',
                           backgroundColor: isDone ? 'var(--ok-bg)' : 'var(--paper)',
-                          cursor: can('job.work') ? 'pointer' : 'default',
+                          cursor: checklistLocked ? 'default' : 'pointer',
                           border: '1px solid var(--line)',
                         }}
                       >
                         <input
                           type="checkbox"
                           checked={isDone}
-                          disabled={!can('job.work') || job.status === 'closed'}
+                          disabled={checklistLocked}
                           onChange={() => handleToggleChecklist(step.id)}
                           style={{ marginTop: '3px', width: '20px', height: '20px' }}
                         />

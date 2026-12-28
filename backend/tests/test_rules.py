@@ -527,5 +527,53 @@ def test_wo_checklist_gate_on_review_and_close(client, admin, manager, tech):
     assert client.post(f"/api/jobs/{j4_id}/action/revise", headers=tech, json={}).status_code == 200
 
 
+def test_checklist_locked_after_terminal_statuses(client, admin, manager, tech):
+    import uuid
+    from app import models as m
+    from app.db import SessionLocal
+
+    tag = uuid.uuid4().hex[:6]
+    a = new_asset(client, admin, f"Checklist Lock {tag}")
+    j = new_job(client, tech, a["id"]).json()
+    jid = j["id"]
+    steps = j["checklists"]
+    sid = steps[0]["id"]
+
+    # Toggling works in created, approved, in_progress, review
+    assert client.post(f"/api/jobs/{jid}/checklists/{sid}/toggle", headers=tech, json={"completed": True}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/approve", headers=manager, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/checklists/{sid}/toggle", headers=tech, json={"completed": False}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
+    for s in steps:
+        assert client.post(f"/api/jobs/{jid}/checklists/{s['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/review", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/checklists/{sid}/toggle", headers=tech, json={"completed": False}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/checklists/{sid}/toggle", headers=tech, json={"completed": True}).status_code == 200
+
+    client.put(f"/api/jobs/{jid}/work", headers=tech, json={"breakdown_reason": "Wear", "action_taken": "Replaced"})
+    assert (
+        client.post(
+            f"/api/jobs/{jid}/action/close",
+            headers=manager,
+            json={"signature_password": "Manager@123", "signature_meaning": "Close and lock checklist"},
+        ).status_code
+        == 200
+    )
+
+    # Toggling on completed/closed/rejected/cancelled returns 409 and leaves step unchanged
+    for term_status in ("completed", "closed", "rejected", "cancelled"):
+        with SessionLocal() as db:
+            job_row = db.get(m.Job, jid)
+            job_row.status = term_status
+            db.commit()
+        r = client.post(f"/api/jobs/{jid}/checklists/{sid}/toggle", headers=tech, json={"completed": False})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "This work order is closed; its checklist can no longer be changed."
+        with SessionLocal() as db:
+            assert db.get(m.WorkOrderChecklist, sid).is_completed is True
+
+
+
 
 
