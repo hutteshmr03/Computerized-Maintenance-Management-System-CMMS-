@@ -22,6 +22,7 @@ DEMO_ENG = ("engineer@cmms.test", "Engineer@123")
 DEMO_TECH = ("tech@cmms.test", "Tech@123")
 DEMO_PH = ("planthead@cmms.test", "PlantHead@123")
 DEMO_QA = ("quality@cmms.test", "Quality@123")
+DEMO_STORE = ("store@cmms.test", "Store@123")
 
 
 def _new_asset(client, admin_headers, name: str) -> dict:
@@ -108,6 +109,47 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     assert row["pending_revision"]["version"] == "1.1"
     assert row["pending_revision"]["status"] == "draft"
 
+    # Edit v1.1 working revision: v1.0 approved SOP stays unchanged; editing approved SOP directly returns 409
+    assert (
+        client.put(
+            f"/api/sops/{sop_id}",
+            headers=eng,
+            json={"title": "Direct mutation blocked"},
+        ).status_code
+        == 409
+    )
+    edit_v11 = client.put(
+        f"/api/sops/{sop_id}/revisions/{rev1_id}",
+        headers=eng,
+        json={
+            "title": f"Press LOTO Rev {tag} — Edited v1.1",
+            "purpose": "Updated LOTO isolation revision",
+            "safety_precautions": "Wear arc-flash suit and verify zero energy",
+            "procedure_steps": ["Isolate 415V breaker", "Verify zero voltage", "Apply personal lock", "Tag out"],
+        },
+    )
+    assert edit_v11.status_code == 200, edit_v11.text
+    assert edit_v11.json()["title"] == f"Press LOTO Rev {tag} — Edited v1.1"
+    row_after_edit = next(s for s in client.get("/api/sops", headers=qa).json() if s["id"] == sop_id)
+    assert row_after_edit["title"] == f"Spindle SOP {tag}"
+    assert row_after_edit["procedure_steps"] == ["Step 1", "Step 2"]
+    assert row_after_edit["pending_revision"]["title"] == f"Press LOTO Rev {tag} — Edited v1.1"
+    assert len(row_after_edit["pending_revision"]["procedure_steps"]) == 4
+
+    # Approving or rejecting without explicit revision_id when a working draft exists returns 422 (no auto-pick, no esig)
+    esig_before = len(client.get(f"/api/signatures?entity_type=sop_document&entity_id={sop_id}", headers=qa).json())
+    assert (
+        client.post(
+            f"/api/sops/{sop_id}/action/approve",
+            headers=qa,
+            json={"signature_password": DEMO_QA[1], "signature_meaning": "Missing rev id"},
+        ).status_code
+        == 422
+    )
+    assert client.post(f"/api/sops/{sop_id}/action/reject", headers=ph, json={"reason": "Missing rev id"}).status_code == 422
+    esig_after = len(client.get(f"/api/signatures?entity_type=sop_document&entity_id={sop_id}", headers=qa).json())
+    assert esig_after == esig_before
+
     # Admin starts a new SOP revision on another approved SOP -> even Admin cannot self-approve own revision
     c_adm = client.post(
         "/api/sops",
@@ -149,6 +191,16 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     assert row_after_rej["pending_revision"]["status"] == "rejected"
     assert row_after_rej["pending_revision"]["rejection_reason"] == "Add torque table"
 
+    # Editing a rejected working revision must fail with 409
+    assert (
+        client.put(
+            f"/api/sops/{sop_id}/revisions/{rev1_id}",
+            headers=eng,
+            json={"title": "Cannot edit rejected"},
+        ).status_code
+        == 409
+    )
+
     # Approving a rejected revision explicitly must fail with 409
     assert (
         client.post(
@@ -159,11 +211,20 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
         == 409
     )
 
-    # Open v1.2 after v1.1 rejection, then explicitly approve v1.2 -> v1.2 promoted, v1.0 archived snapshot preserved
+    # Open v1.2 after v1.1 rejection (inherits v1.1 edits), refine v1.2, then explicitly approve v1.2
     rev2 = client.post(f"/api/sops/{sop_id}/action/revise", headers=eng, json={})
     assert rev2.status_code == 200, rev2.text
     rev2_id = rev2.json()["revision_id"]
     assert rev2.json()["version"] == "1.2"
+    edit_v12 = client.put(
+        f"/api/sops/{sop_id}/revisions/{rev2_id}",
+        headers=eng,
+        json={
+            "title": f"Press LOTO Rev {tag} — Final v1.2",
+            "procedure_steps": ["Isolate 415V breaker", "Verify zero energy", "Torque bolts to 45 Nm"],
+        },
+    )
+    assert edit_v12.status_code == 200
 
     # Wrong revision_id pointing to another SOP -> 404
     assert (
@@ -191,6 +252,8 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     row_promoted = next(s for s in client.get("/api/sops", headers=qa).json() if s["id"] == sop_id)
     assert row_promoted["status"] == "approved"
     assert row_promoted["version"] == "1.2"
+    assert row_promoted["title"] == f"Press LOTO Rev {tag} — Final v1.2"
+    assert row_promoted["procedure_steps"] == ["Isolate 415V breaker", "Verify zero energy", "Torque bolts to 45 Nm"]
     assert row_promoted["pending_revision"] is None
 
     vers = client.get(f"/api/sops/{sop_id}/versions", headers=qa).json()
@@ -404,6 +467,84 @@ def test_cancel_work_order_reservation_safety_cases_a_to_f(client):
     assert client.get(f"/api/jobs/{job_f['id']}", headers=mgr).json()["status"] == "created"
     st_after_f = next(s for s in client.get(f"/api/inventory/stock?part_id={part['id']}", headers=store).json() if s["warehouse_id"] == wh_id)
     assert st_after_f["reserved_qty"] == 2
+
+
+def test_close_work_order_bom_recommended_and_reserved_stock_safety(client):
+    """
+    Closing a WO with unreserved BOM recommendations must never consume physical stock
+    or stock reserved for another work order:
+      - Physical stock on_hand = 5
+      - Job A genuinely reserves 5 (available = 0)
+      - Job B has 2 recommended BOM parts (unreserved)
+      - Close Job B -> on_hand stays 5 and reserved_qty stays 5!
+      - Close Job A -> issues Job A's 5 -> on_hand = 0, reserved_qty = 0!
+    """
+    admin = login(client, *DEMO_ADMIN)
+    mgr = login(client, *DEMO_MGR)
+    eng = login(client, *DEMO_ENG)
+    tech = login(client, *DEMO_TECH)
+    store = login(client, *DEMO_STORE)
+
+    wh_list = client.get("/api/warehouses", headers=store).json()
+    wh_id = wh_list[0]["id"]
+
+    part = client.post(
+        "/api/parts",
+        headers=store,
+        json={
+            "sku": f"CLOSE-INV-{uuid.uuid4().hex[:6]}",
+            "name": "Close Safety Seal",
+            "category": "Seals",
+            "stock": 5,
+            "warehouse_id": wh_id,
+            "min_level": 1,
+            "unit_cost": 120.0,
+        },
+    ).json()
+
+    asset_a = _new_asset(client, admin, f"CloseA {uuid.uuid4().hex[:4]}")
+    job_a = client.post("/api/jobs", headers=eng, json={"asset_id": asset_a["id"], "type": "repair", "title": "Close Job A", "priority": "high"}).json()
+    assert client.post(
+        f"/api/jobs/{job_a['id']}/parts",
+        headers=tech,
+        json={"part_id": part["id"], "qty": 5, "warehouse_id": wh_id},
+    ).status_code == 201
+
+    asset_b = _new_asset(client, admin, f"CloseB {uuid.uuid4().hex[:4]}")
+    assert client.post(f"/api/assets/{asset_b['id']}/bom", headers=admin, json={"part_id": part["id"], "qty_recommended": 2}).status_code == 201
+    job_b = client.post("/api/jobs", headers=tech, json={"asset_id": asset_b["id"], "type": "repair", "title": "Close Job B Recommended", "priority": "medium"}).json()
+
+    # Progress Job B to close (send -> approve by mgr -> start -> complete checklists -> work -> close)
+    assert client.post(f"/api/jobs/{job_b['id']}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job_b['id']}/action/approve", headers=mgr, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job_b['id']}/action/start", headers=tech, json={}).status_code == 200
+    for step in client.get(f"/api/jobs/{job_b['id']}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{job_b['id']}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+    assert client.put(f"/api/jobs/{job_b['id']}/work", headers=tech, json={"breakdown_reason": "Inspect only", "action_taken": "Cleaned housing", "labour_hours": 1, "labour_rate": 100}).status_code == 200
+    close_b = client.post(f"/api/jobs/{job_b['id']}/action/close", headers=tech, json={"signature_password": DEMO_TECH[1], "signature_meaning": "Close Job B"})
+    assert close_b.status_code == 200, close_b.text
+
+    st_after_b = next(s for s in client.get(f"/api/inventory/stock?part_id={part['id']}", headers=store).json() if s["warehouse_id"] == wh_id)
+    assert st_after_b["on_hand"] == 5, f"Expected on_hand=5, got {st_after_b['on_hand']}"
+    assert st_after_b["reserved_qty"] == 5, f"Expected reserved_qty=5, got {st_after_b['reserved_qty']}"
+    assert (st_after_b["on_hand"] - st_after_b["reserved_qty"]) == 0
+    assert close_b.json()["parts"][0]["status"] == "recommended"
+
+    # Progress Job A (genuinely reserved 5) -> close -> consumes ONLY its own 5 reserved units cleanly
+    assert client.post(f"/api/jobs/{job_a['id']}/action/send", headers=eng, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job_a['id']}/action/approve", headers=mgr, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{job_a['id']}/action/start", headers=tech, json={}).status_code == 200
+    for step in client.get(f"/api/jobs/{job_a['id']}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            assert client.post(f"/api/jobs/{job_a['id']}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True}).status_code == 200
+    assert client.put(f"/api/jobs/{job_a['id']}/work", headers=tech, json={"breakdown_reason": "Seal leak", "action_taken": "Replaced seals", "labour_hours": 2, "labour_rate": 100}).status_code == 200
+    close_a = client.post(f"/api/jobs/{job_a['id']}/action/close", headers=tech, json={"signature_password": DEMO_TECH[1], "signature_meaning": "Close Job A"})
+    assert close_a.status_code == 200, close_a.text
+
+    st_after_a = next(s for s in client.get(f"/api/inventory/stock?part_id={part['id']}", headers=store).json() if s["warehouse_id"] == wh_id)
+    assert st_after_a["on_hand"] == 0
+    assert st_after_a["reserved_qty"] == 0
 
 
 def test_migration_0026_legacy_inventory_reconciliation_and_upgrade_downgrade(tmp_path, monkeypatch):

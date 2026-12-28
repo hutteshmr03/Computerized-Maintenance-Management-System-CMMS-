@@ -124,8 +124,10 @@ def test_document_sop_builtin_roles_behavior(client):
     assert app_ph.status_code == 200, app_ph.text
     assert client.post(f"/api/sops/{sop_id}/action/revise", headers=plant_head, json={}).status_code == 403
 
-    # Engineer revises approved SOP -> draft
-    assert client.post(f"/api/sops/{sop_id}/action/revise", headers=engineer, json={}).status_code == 200
+    # Engineer revises approved SOP -> working draft revision (explicit revision_id required for approval)
+    rev_res = client.post(f"/api/sops/{sop_id}/action/revise", headers=engineer, json={})
+    assert rev_res.status_code == 200
+    rev_id = rev_res.json()["revision_id"]
 
     # Quality manager can upload, approve, and archive
     up_qa = client.post(
@@ -139,7 +141,7 @@ def test_document_sop_builtin_roles_behavior(client):
         client.post(
             f"/api/sops/{sop_id}/action/approve",
             headers=quality,
-            json={"signature_password": "Quality@123", "signature_meaning": "QA SOP sign-off"},
+            json={"revision_id": rev_id, "signature_password": "Quality@123", "signature_meaning": "QA SOP sign-off"},
         ).status_code
         == 200
     )
@@ -334,14 +336,15 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
     )
     assert peer_app.status_code == 200, peer_app.text
 
-    # Maintenance Manager revises v1.0 -> v1.1 draft -> now Maintenance Manager cannot self-approve v1.1, Plant Head can
+    # Maintenance Manager revises v1.0 -> v1.1 working draft -> now Maintenance Manager cannot self-approve v1.1, Plant Head can
     rev = client.post(f"/api/sops/{qa_sid}/action/revise", headers=manager, json={})
     assert rev.status_code == 200, rev.text
+    rev_id = rev.json()["revision_id"]
     assert (
         client.post(
             f"/api/sops/{qa_sid}/action/approve",
             headers=manager,
-            json={"signature_password": "Manager@123", "signature_meaning": "Self revise approval blocked"},
+            json={"revision_id": rev_id, "signature_password": "Manager@123", "signature_meaning": "Self revise approval blocked"},
         ).status_code
         == 403
     )
@@ -349,7 +352,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
         client.post(
             f"/api/sops/{qa_sid}/action/approve",
             headers=plant_head,
-            json={"signature_password": "PlantHead@123", "signature_meaning": "Independent Plant Head approval"},
+            json={"revision_id": rev_id, "signature_password": "PlantHead@123", "signature_meaning": "Independent Plant Head approval"},
         ).status_code
         == 200
     )

@@ -132,6 +132,8 @@ TENANT_SCOPED_ROUTES = {
     ("GET", "/api/sops"),
     ("GET", "/api/sops/{sop_id}/versions"),
     ("POST", "/api/sops"),
+    ("PUT", "/api/sops/{sop_id}"),
+    ("PUT", "/api/sops/{sop_id}/revisions/{revision_id}"),
     ("POST", "/api/sops/{sop_id}/action/{action}"),
     ("GET", "/api/signatures"),
     ("GET", "/api/vendors"),

@@ -62,6 +62,21 @@ test.describe('Four workflow integrity UI verification', () => {
     // Duplicate New Rev button must NOT appear while draft revision exists
     await expect(row.getByRole('button', { name: 'New Rev' })).toHaveCount(0)
 
+    // Author can edit the working draft revision without affecting the active v1.0 SOP
+    await row.getByRole('button', { name: 'Edit Draft' }).click()
+    const editModal = page.locator('.modal, [role="dialog"]').last()
+    await editModal.locator('input').first().fill('UI SOP Revision Check — Updated v1.1')
+    await editModal.locator('textarea').fill('Step 1: Verify zero energy\nStep 2: Apply lock')
+    await editModal.getByRole('button', { name: 'Save Draft Changes' }).click()
+    await expect(row).toContainText('UI SOP Revision Check')
+    await row.getByRole('button', { name: 'View Steps' }).click()
+    const viewModal = page.locator('.modal, [role="dialog"]').last()
+    await expect(viewModal).toContainText('Current Approved Version')
+    await expect(viewModal).toContainText('Draft Revision Pending Approval')
+    await expect(viewModal).toContainText('UI SOP Revision Check — Updated v1.1')
+    await expect(viewModal).toContainText('Verify zero energy')
+    await viewModal.getByRole('button', { name: 'Close' }).last().click()
+
     await ctx.close()
 
     // Quality rejects v1.1 -> v1.0 stays approved
@@ -70,7 +85,9 @@ test.describe('Four workflow integrity UI verification', () => {
     const rowJson = sopsNow.find((x) => x.sop_code === code)
     expect(rowJson.status).toBe('approved')
     expect(rowJson.version).toBe('1.0')
+    expect(rowJson.title).toBe('UI SOP Revision Check')
     expect(rowJson.pending_revision.status).toBe('draft')
+    expect(rowJson.pending_revision.title).toBe('UI SOP Revision Check — Updated v1.1')
   })
 
   test('Jobs Open and Assigned to Me filters include planned and review statuses', async ({ browser, request }) => {
