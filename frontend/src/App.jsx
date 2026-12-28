@@ -256,7 +256,7 @@ const ROLE_LABELS = {
 }
 
 function Shell() {
-  const { user, ready, logout, can, setUser } = useAuth()
+  const { user, ready, logout, expireSession, can, setUser } = useAuth()
   const loc = useLocation()
   const navigate = useNavigate()
   const toast = useToast()
@@ -356,7 +356,7 @@ function Shell() {
       if (remainingMs <= 0) {
         setIdleWarnOpen(false)
         setSessionExpiredMessage(`Your session expired after ${timeoutMins} minutes of inactivity. Please log in again.`)
-        logout()
+        expireSession()
         navigate('/login', { replace: true })
         return
       }
@@ -379,7 +379,7 @@ function Shell() {
       window.removeEventListener('cmms_api_activity', onApiActivity)
       clearInterval(timer)
     }
-  }, [user, logout, navigate])
+  }, [user, expireSession, navigate])
 
   const handleStayLoggedIn = async () => {
     try {

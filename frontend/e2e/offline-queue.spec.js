@@ -1,0 +1,243 @@
+import { test, expect } from '@playwright/test'
+
+const MANAGER = { email: 'manager@cmms.test', password: 'Manager@123' }
+const ENGINEER = { email: 'engineer@cmms.test', password: 'Engineer@123' }
+const ADMIN = { email: 'superadmin@cmms.test', password: 'SuperAdmin@123' }
+
+async function apiLogin(request, creds) {
+  const res = await request.post('/api/login', { data: creds })
+  expect(res.ok()).toBe(true)
+  return res.json()
+}
+
+async function uiLogin(page, creds) {
+  await page.goto('/login', { waitUntil: 'networkidle' })
+  await page.fill('input[type="email"], input[name="email"]', creds.email)
+  await page.fill('input[type="password"]', creds.password)
+  await Promise.all([
+    page.waitForURL((u) => !u.pathname.endsWith('/login'), { timeout: 15000 }),
+    page.click('button[type="submit"]'),
+  ])
+  await page.waitForLoadState('networkidle')
+}
+
+async function createTestAsset(request, adminToken, name) {
+  const headers = { Authorization: `Bearer ${adminToken}` }
+  const locsRes = await request.get('/api/locations', { headers })
+  expect(locsRes.ok()).toBe(true)
+  const locs = await locsRes.json()
+  expect(locs.length).toBeGreaterThan(0)
+  const assetRes = await request.post('/api/assets', {
+    headers,
+    data: {
+      name,
+      category: 'Pump',
+      location_id: locs[0].id,
+      criticality: 'B',
+      requires_calibration: false,
+    },
+  })
+  expect(assetRes.ok()).toBe(true)
+  return assetRes.json()
+}
+
+test.describe('Offline queue hardening', () => {
+  test('never stores password in queue on failed offline close and scrubs dirty queue on load', async ({ browser, request }) => {
+    const { token: adminToken } = await apiLogin(request, ADMIN)
+    const asset = await createTestAsset(request, adminToken, `Offline Close Asset ${Date.now()}`)
+
+    const { token: engToken } = await apiLogin(request, ENGINEER)
+    const createRes = await request.post('/api/jobs', {
+      headers: { Authorization: `Bearer ${engToken}` },
+      data: {
+        asset_id: asset.id,
+        type: 'inspection',
+        din_type: 'inspection',
+        title: 'Offline close test WO',
+        priority: 'medium',
+        loto_required: false,
+      },
+    })
+    expect(createRes.ok(), `POST /api/jobs failed: ${createRes.status()} ${await createRes.text()}`).toBe(true)
+    const job = await createRes.json()
+
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    const mgrHeaders = { Authorization: `Bearer ${mgrToken}` }
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+
+    // Tick any default mandatory checklist steps before submitting/closing
+    for (const step of job.checklists || []) {
+      await request.post(`/api/jobs/${job.id}/checklists/${step.id}/toggle`, { headers: engHeaders, data: {} })
+    }
+
+    const r1 = await request.post(`/api/jobs/${job.id}/action/send`, { headers: engHeaders, data: {} })
+    expect(r1.ok(), `send failed: ${r1.status()} ${await r1.text()}`).toBe(true)
+    const r2 = await request.post(`/api/jobs/${job.id}/action/approve`, { headers: mgrHeaders, data: {} })
+    expect(r2.ok(), `approve failed: ${r2.status()} ${await r2.text()}`).toBe(true)
+    const r3 = await request.post(`/api/jobs/${job.id}/action/start`, { headers: engHeaders, data: {} })
+    expect(r3.ok(), `start failed: ${r3.status()} ${await r3.text()}`).toBe(true)
+    const r4 = await request.post(`/api/jobs/${job.id}/action/review`, { headers: engHeaders, data: {} })
+    expect(r4.ok(), `review failed: ${r4.status()} ${await r4.text()}`).toBe(true)
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await context.newPage()
+    await uiLogin(page, MANAGER)
+
+    // Verify dirty queue entries are scrubbed/stripped on load
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'cmms_offline_queue',
+        JSON.stringify([
+          { id: 'dirty-login', method: 'POST', url: '/api/login', body: { email: 'x@test', password: 'leaked' } },
+          { id: 'dirty-close', method: 'POST', url: '/api/jobs/1/action/close', body: { signature_password: 'leaked' } },
+        ]),
+      )
+    })
+    await page.goto(`/jobs/${job.id}`, { waitUntil: 'networkidle' })
+    const scrubbedRaw = await page.evaluate(() => localStorage.getItem('cmms_offline_queue'))
+    expect(scrubbedRaw).not.toContain('leaked')
+    expect(JSON.parse(scrubbedRaw || '[]')).toEqual([])
+
+    // Open Close & Complete modal, fill signature password, then go offline and submit
+    await page.getByRole('button', { name: 'Close job' }).click()
+    await page.getByPlaceholder('Re-enter your login password to close').fill(MANAGER.password)
+
+    await context.setOffline(true)
+    await page.getByRole('button', { name: 'Confirm Job Closure' }).click()
+
+    await expect(
+      page.locator('.toast', {
+        hasText: 'This action needs your password and cannot be saved offline. Reconnect and try again.',
+      }),
+    ).toBeVisible({ timeout: 5000 })
+
+    const queueAfterClose = await page.evaluate(() => localStorage.getItem('cmms_offline_queue'))
+    expect(queueAfterClose || '[]').not.toContain(MANAGER.password)
+    expect(queueAfterClose || '[]').not.toContain('signature_password')
+    expect(JSON.parse(queueAfterClose || '[]')).toEqual([])
+
+    await context.setOffline(false)
+    await context.close()
+  })
+
+  test('logout clears queue & cache; same-user relogin keeps queue; different-user login discards without replaying', async ({ browser, request }) => {
+    const { token: adminToken } = await apiLogin(request, ADMIN)
+    const asset = await createTestAsset(request, adminToken, `Offline Isolation Asset ${Date.now()}`)
+
+    const { token: engToken } = await apiLogin(request, ENGINEER)
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+    const mgrHeaders = { Authorization: `Bearer ${mgrToken}` }
+
+    const jobRes = await request.post('/api/jobs', {
+      headers: engHeaders,
+      data: {
+        asset_id: asset.id,
+        type: 'inspection',
+        din_type: 'inspection',
+        title: 'Offline queue user isolation WO',
+        priority: 'medium',
+        loto_required: false,
+      },
+    })
+    expect(jobRes.ok(), `POST /api/jobs failed: ${jobRes.status()} ${await jobRes.text()}`).toBe(true)
+    const job = await jobRes.json()
+
+    expect((await request.post(`/api/jobs/${job.id}/action/send`, { headers: engHeaders, data: {} })).ok()).toBe(true)
+    expect((await request.post(`/api/jobs/${job.id}/action/approve`, { headers: mgrHeaders, data: {} })).ok()).toBe(true)
+    expect((await request.post(`/api/jobs/${job.id}/action/start`, { headers: engHeaders, data: {} })).ok()).toBe(true)
+
+    // 1. Logout clears queue and cmms_cache_*
+    const ctx1 = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page1 = await ctx1.newPage()
+    await uiLogin(page1, ENGINEER)
+    await page1.goto(`/jobs/${job.id}`, { waitUntil: 'networkidle' })
+    await ctx1.setOffline(true)
+    await page1.getByPlaceholder('Detail repairs, alignment measurements, and verification testing performed...').fill('Queued before logout')
+    await page1.getByRole('button', { name: 'Save Work Details' }).click()
+    await page1.waitForFunction(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]').length === 1)
+
+    await ctx1.setOffline(false)
+    await page1.locator('.header-logout-btn').click()
+    await page1.waitForURL((u) => u.pathname.endsWith('/login'))
+    const afterLogout = await page1.evaluate(() => ({
+      queue: JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'),
+      cacheKeys: Object.keys(localStorage).filter((k) => k.startsWith('cmms_cache_')),
+    }))
+    expect(afterLogout.queue).toEqual([])
+    expect(afterLogout.cacheKeys).toEqual([])
+    await ctx1.close()
+
+    // 2. Same-user relogin preserves and replays queue after session expiry
+    const ctx2 = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page2 = await ctx2.newPage()
+    await uiLogin(page2, ENGINEER)
+    await page2.goto(`/jobs/${job.id}`, { waitUntil: 'networkidle' })
+    await ctx2.setOffline(true)
+    await page2.getByPlaceholder('Detail repairs, alignment measurements, and verification testing performed...').fill('Same user replay note')
+    await page2.getByRole('button', { name: 'Save Work Details' }).click()
+    await page2.waitForFunction(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]').length === 1)
+
+    // Simulate session expiry (token removed, NOT explicit logout) BEFORE reconnecting
+    await page2.evaluate(() => {
+      localStorage.removeItem('cmms_token')
+      localStorage.removeItem('cmms_user_id')
+    })
+    await ctx2.setOffline(false)
+    const queueBeforeRelogin = await page2.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))
+    expect(queueBeforeRelogin.length).toBe(1)
+
+    await uiLogin(page2, ENGINEER)
+
+    await expect(
+      page2.locator('.toast', { hasText: /Synced 1 queued offline update/i }),
+    ).toBeVisible({ timeout: 10000 })
+    await page2.waitForFunction(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]').length === 0)
+    const updatedJobRes = await request.get(`/api/jobs/${job.id}`, { headers: engHeaders })
+    const updatedJob = await updatedJobRes.json()
+    expect(updatedJob.action_taken).toBe('Same user replay note')
+    await ctx2.close()
+
+    // 3. Different user login discards User A's items without replaying them and shows toast
+    const ctx3 = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page3 = await ctx3.newPage()
+    await uiLogin(page3, ENGINEER)
+    await page3.goto(`/jobs/${job.id}`, { waitUntil: 'networkidle' })
+    await ctx3.setOffline(true)
+    await page3.getByPlaceholder('Detail repairs, alignment measurements, and verification testing performed...').fill('Must NEVER overwrite by Manager')
+    await page3.getByRole('button', { name: 'Save Work Details' }).click()
+    await page3.waitForFunction(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]').length === 1)
+
+    // Track any PUT /work requests sent after Manager logs in
+    const replayedWorkUrls = []
+    page3.on('request', (req) => {
+      if (req.method() === 'PUT' && req.url().includes(`/api/jobs/${job.id}/work`)) {
+        replayedWorkUrls.push(req.url())
+      }
+    })
+
+    // Simulate session expiry for Engineer BEFORE reconnecting, then Manager logs in
+    await page3.evaluate(() => {
+      localStorage.removeItem('cmms_token')
+      localStorage.removeItem('cmms_user_id')
+    })
+    await ctx3.setOffline(false)
+    await uiLogin(page3, MANAGER)
+
+    await expect(
+      page3.locator('.toast', { hasText: 'Offline changes from a different user were discarded.' }),
+    ).toBeVisible({ timeout: 10000 })
+
+    const afterDiffUser = await page3.evaluate(() => ({
+      queue: JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'),
+      cacheKeys: Object.keys(localStorage).filter((k) => k.startsWith('cmms_cache_')),
+    }))
+    expect(afterDiffUser.queue).toEqual([])
+    expect(replayedWorkUrls).toEqual([])
+
+    const jobAfterDiffRes = await request.get(`/api/jobs/${job.id}`, { headers: mgrHeaders })
+    const jobAfterDiff = await jobAfterDiffRes.json()
+    expect(jobAfterDiff.action_taken).toBe('Same user replay note')
+    await ctx3.close()
+  })
+})

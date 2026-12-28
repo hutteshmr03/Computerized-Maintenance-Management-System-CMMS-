@@ -242,11 +242,28 @@ export const useToast = () => useContext(ToastCtx)
 export function ToastProvider({ children }) {
   const [items, setItems] = useState([])
   const id = useRef(0)
+  const recentRef = useRef(new Map())
   const push = useCallback((message, tone = 'ok') => {
+    const sig = `${tone}:${message}`
+    const now = Date.now()
+    const prev = recentRef.current.get(sig) || 0
+    if (now - prev < 500) return
+    recentRef.current.set(sig, now)
     const k = ++id.current
     setItems((x) => [...x, { k, message, tone }])
     setTimeout(() => setItems((x) => x.filter((i) => i.k !== k)), 4000)
   }, [])
+
+  useEffect(() => {
+    const onToast = (e) => {
+      if (e?.detail?.message) {
+        push(e.detail.message, e.detail.tone || 'ok')
+      }
+    }
+    window.addEventListener('cmms_toast', onToast)
+    return () => window.removeEventListener('cmms_toast', onToast)
+  }, [push])
+
   return (
     <ToastCtx.Provider value={push}>
       {children}
@@ -305,6 +322,9 @@ export function Modal({ title, onClose, children, maxWidth }) {
 
 /* ---------- in-memory SWR cache & data hook ---------- */
 const memoryCache = new Map()
+if (typeof window !== 'undefined') {
+  window.addEventListener('cmms_clear_memory_cache', () => memoryCache.clear())
+}
 
 export function useLoad(fn, deps = [], cacheKey = '') {
   const key = cacheKey || (deps.length > 0 ? deps.map(String).join(':') : '')

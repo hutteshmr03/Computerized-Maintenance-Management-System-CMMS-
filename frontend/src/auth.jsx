@@ -1,5 +1,13 @@
 import { createContext, useContext, useEffect, useState, useCallback } from 'react'
-import { api, getToken, setToken, setSessionTimeoutMinutes } from './api'
+import {
+  api,
+  clearOfflineDataOnLogout,
+  getToken,
+  reconcileUserOnLogin,
+  setCurrentUserId,
+  setSessionTimeoutMinutes,
+  setToken,
+} from './api'
 
 const AuthCtx = createContext(null)
 export const useAuth = () => useContext(AuthCtx)
@@ -9,6 +17,10 @@ export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false)
 
   const setUser = useCallback((u) => {
+    if (u?.id != null) {
+      reconcileUserOnLogin(u.id)
+      setCurrentUserId(u.id)
+    }
     setUserState(u)
     if (u?.session_timeout_minutes) {
       setSessionTimeoutMinutes(u.session_timeout_minutes)
@@ -17,7 +29,14 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     if (!getToken()) { setReady(true); return }
-    api.get('/api/me').then(setUser).catch(() => setToken(null)).finally(() => setReady(true))
+    api.get('/api/me')
+      .then(setUser)
+      .catch(() => {
+        // Keep queue & cache on expired token so the same user retains offline items on re-login
+        setToken(null)
+        setCurrentUserId(null, { preserveLastUser: true })
+      })
+      .finally(() => setReady(true))
   }, [setUser])
 
   const login = useCallback(async (email, password) => {
@@ -27,7 +46,17 @@ export function AuthProvider({ children }) {
     return r.user
   }, [setUser])
 
-  const logout = useCallback(() => { setToken(null); setUserState(null) }, [])
+  const expireSession = useCallback(() => {
+    setToken(null)
+    setCurrentUserId(null, { preserveLastUser: true })
+    setUserState(null)
+  }, [])
+
+  const logout = useCallback(() => {
+    clearOfflineDataOnLogout()
+    setToken(null)
+    setUserState(null)
+  }, [])
   const can = useCallback(
     (p) => {
       if (!user) return false
@@ -38,5 +67,9 @@ export function AuthProvider({ children }) {
     [user]
   )
 
-  return <AuthCtx.Provider value={{ user, ready, login, logout, can, setUser }}>{children}</AuthCtx.Provider>
+  return (
+    <AuthCtx.Provider value={{ user, ready, login, logout, expireSession, can, setUser }}>
+      {children}
+    </AuthCtx.Provider>
+  )
 }

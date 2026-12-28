@@ -3,6 +3,100 @@ const QUEUE_KEY = 'cmms_offline_queue'
 const CACHE_PREFIX = 'cmms_cache_'
 const TIMEOUT_MINUTES_KEY = 'cmms_session_timeout_minutes'
 const SESSION_EXPIRED_MSG_KEY = 'cmms_session_expired_msg'
+const USER_ID_KEY = 'cmms_user_id'
+const LAST_USER_ID_KEY = 'cmms_last_user_id'
+
+export const OFFLINE_PASSWORD_ERROR =
+  'This action needs your password and cannot be saved offline. Reconnect and try again.'
+export const DIFFERENT_USER_QUEUE_DISCARDED_MSG =
+  'Offline changes from a different user were discarded.'
+
+const SENSITIVE_BODY_KEYS = new Set([
+  'password',
+  'signature_password',
+  'current_password',
+  'new_password',
+  'confirm_password',
+])
+
+function isSensitiveKey(key) {
+  const k = String(key || '').toLowerCase()
+  return SENSITIVE_BODY_KEYS.has(k) || k === 'signature_password' || k.endsWith('_password')
+}
+
+export function bodyHasSensitiveField(body) {
+  if (!body || typeof body !== 'object') return false
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    for (const [k] of body.entries()) {
+      if (isSensitiveKey(k)) return true
+    }
+    return false
+  }
+  if (Array.isArray(body)) {
+    return body.some((item) => bodyHasSensitiveField(item))
+  }
+  for (const key of Object.keys(body)) {
+    if (isSensitiveKey(key)) return true
+    const val = body[key]
+    if (val && typeof val === 'object' && bodyHasSensitiveField(val)) return true
+  }
+  return false
+}
+
+export function isSensitiveUrl(url) {
+  const path = String(url || '').split('?')[0].toLowerCase()
+  if (!path) return false
+  if (/\/login(?:\/|$)/.test(path) || /\/(?:[^/]*-)?password(?:\/|$)/.test(path)) return true
+  if (/\/loto\/sign(?:\/|$)/.test(path) || /\/sign(?:\/|$)/.test(path)) return true
+  if (/\/jobs\/\d+\/action\/close(?:\/|$)/.test(path)) return true
+  if (/\/sops\/\d+\/action\/approve(?:\/|$)/.test(path)) return true
+  return false
+}
+
+export function isSensitiveRequest(url, body) {
+  return isSensitiveUrl(url) || bodyHasSensitiveField(body)
+}
+
+function stripSensitiveFields(val) {
+  if (!val || typeof val !== 'object') return { value: val, stripped: false }
+  if (Array.isArray(val)) {
+    let changed = false
+    const next = val.map((el) => {
+      const r = stripSensitiveFields(el)
+      if (r.stripped) changed = true
+      return r.value
+    })
+    return { value: next, stripped: changed }
+  }
+  let changed = false
+  const next = {}
+  for (const key of Object.keys(val)) {
+    if (isSensitiveKey(key)) {
+      changed = true
+      continue
+    }
+    const child = stripSensitiveFields(val[key])
+    if (child.stripped) changed = true
+    next[key] = child.value
+  }
+  return { value: next, stripped: changed }
+}
+
+function emitToast(message, tone = 'ok') {
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cmms_toast', { detail: { message, tone } }))
+    }
+  } catch { /* ignore in non-DOM envs */ }
+}
+
+function emitClearMemoryCache() {
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cmms_clear_memory_cache'))
+    }
+  } catch { /* ignore in non-DOM envs */ }
+}
 
 export const getSessionTimeoutMinutes = () => {
   try {
@@ -47,10 +141,113 @@ export const setToken = (t) => {
   try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY) } catch { /* storage blocked */ }
 }
 
+function normalizeUserId(uid) {
+  if (uid === null || uid === undefined || uid === '') return null
+  const s = String(uid).trim()
+  if (!s) return null
+  const n = Number(s)
+  return Number.isFinite(n) && String(n) === s ? n : s
+}
+
+function parseUserIdFromToken(token) {
+  try {
+    if (!token) return null
+    const parts = String(token).split('.')
+    if (parts.length < 2) return null
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const json = atob(b64)
+    const payload = JSON.parse(json)
+    return normalizeUserId(payload?.sub)
+  } catch {
+    return null
+  }
+}
+
+export const getCurrentUserId = () => {
+  try {
+    const stored = normalizeUserId(localStorage.getItem(USER_ID_KEY))
+    if (stored !== null) return stored
+    return parseUserIdFromToken(getToken())
+  } catch {
+    return null
+  }
+}
+
+export const setCurrentUserId = (uid, { preserveLastUser = false } = {}) => {
+  try {
+    const norm = normalizeUserId(uid)
+    if (norm !== null) {
+      localStorage.setItem(USER_ID_KEY, String(norm))
+      localStorage.setItem(LAST_USER_ID_KEY, String(norm))
+    } else {
+      localStorage.removeItem(USER_ID_KEY)
+      if (!preserveLastUser) {
+        localStorage.removeItem(LAST_USER_ID_KEY)
+      }
+    }
+  } catch { /* storage blocked */ }
+}
+
+export const clearApiCache = () => {
+  try {
+    const keysToRemove = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k && k.startsWith(CACHE_PREFIX)) {
+        keysToRemove.push(k)
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k)
+    }
+  } catch { /* storage blocked */ }
+  emitClearMemoryCache()
+}
+
+function sanitizeOfflineQueueItems(rawItems) {
+  if (!Array.isArray(rawItems)) return { items: [], changed: true }
+  let changed = false
+  const cleaned = []
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object' || !item.url || !item.method) {
+      changed = true
+      continue
+    }
+    // Any login, password, or Part 11 e-signature call cannot work without password/auth
+    if (isSensitiveUrl(item.url)) {
+      changed = true
+      continue
+    }
+    const hadSensitive = bodyHasSensitiveField(item.body)
+    const path = String(item.url || '').split('?')[0].toLowerCase()
+    const requiresPassword =
+      (String(item.method).toUpperCase() === 'POST' && /\/admin\/users\/?$/.test(path)) ||
+      (item.body && typeof item.body === 'object' && 'signature_meaning' in item.body)
+    if (hadSensitive && requiresPassword) {
+      changed = true
+      continue
+    }
+    if (hadSensitive) {
+      const stripped = stripSensitiveFields(item.body)
+      cleaned.push({ ...item, body: stripped.value })
+      changed = true
+    } else {
+      cleaned.push(item)
+    }
+  }
+  return { items: cleaned, changed }
+}
+
 export const getOfflineQueue = () => {
   try {
     const raw = localStorage.getItem(QUEUE_KEY)
-    return raw ? JSON.parse(raw) : []
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    const { items, changed } = sanitizeOfflineQueueItems(parsed)
+    if (changed) {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(items))
+    }
+    return items
   } catch {
     return []
   }
@@ -58,17 +255,28 @@ export const getOfflineQueue = () => {
 
 export const saveOfflineQueue = (queue) => {
   try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue))
-    window.dispatchEvent(new CustomEvent('cmms_queue_change', { detail: { count: queue.length } }))
+    const { items } = sanitizeOfflineQueueItems(queue)
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(items))
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cmms_queue_change', { detail: { count: items.length } }))
+    }
   } catch { /* storage failed */ }
 }
 
 export const enqueueOfflineAction = (action) => {
+  if (isSensitiveRequest(action?.url, action?.body)) {
+    emitToast(OFFLINE_PASSWORD_ERROR, 'bad')
+    const err = new Error(OFFLINE_PASSWORD_ERROR)
+    err.offlineBlocked = true
+    throw err
+  }
   const queue = getOfflineQueue()
+  const currentUserId = getCurrentUserId()
   const item = {
     id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
     timestamp: new Date().toISOString(),
     ...action,
+    user_id: action?.user_id !== undefined ? normalizeUserId(action.user_id) : currentUserId,
   }
   queue.push(item)
   saveOfflineQueue(queue)
@@ -84,17 +292,80 @@ export const clearOfflineQueue = () => {
   saveOfflineQueue([])
 }
 
+export const clearOfflineDataOnLogout = () => {
+  clearOfflineQueue()
+  clearApiCache()
+  setCurrentUserId(null, { preserveLastUser: false })
+}
+
+export const reconcileUserOnLogin = (newUserId) => {
+  const normNew = normalizeUserId(newUserId)
+  if (normNew === null) return { discarded: 0 }
+  const queue = getOfflineQueue()
+  let lastUserId = null
+  try {
+    lastUserId = normalizeUserId(localStorage.getItem(LAST_USER_ID_KEY))
+  } catch { /* ignore */ }
+
+  const foreignItems = queue.filter((item) => {
+    const itemUid = normalizeUserId(item.user_id)
+    return itemUid === null || String(itemUid) !== String(normNew)
+  })
+  const userSwitched = lastUserId !== null && String(lastUserId) !== String(normNew)
+
+  if (foreignItems.length > 0 || userSwitched) {
+    clearOfflineQueue()
+    clearApiCache()
+    if (foreignItems.length > 0) {
+      emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+    }
+    return { discarded: foreignItems.length, cacheCleared: true }
+  }
+  return { discarded: 0, cacheCleared: false }
+}
+
 // Replays queued actions when connection is restored
 export async function flushOfflineQueue(onProgress) {
   const queue = getOfflineQueue()
-  if (!queue.length) return { processed: 0, failed: 0 }
+  if (!queue.length) return { processed: 0, failed: 0, remaining: 0, discardedOtherUser: 0 }
+
+  const token = getToken()
+  const currentUserId = getCurrentUserId()
+  if (currentUserId === null && !token) {
+    return { processed: 0, failed: 0, remaining: queue.length, skippedNoUser: true, discardedOtherUser: 0 }
+  }
+
+  const ownQueue = []
+  let discardedOtherUser = 0
+  for (const item of queue) {
+    const itemUid = normalizeUserId(item.user_id)
+    if (currentUserId !== null) {
+      if (itemUid !== null && String(itemUid) === String(currentUserId)) {
+        ownQueue.push(item)
+      } else {
+        discardedOtherUser++
+      }
+    } else if (token && itemUid === null) {
+      ownQueue.push(item)
+    } else {
+      discardedOtherUser++
+    }
+  }
+
+  if (discardedOtherUser > 0) {
+    emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+    if (!ownQueue.length) {
+      clearOfflineQueue()
+      return { processed: 0, failed: 0, remaining: 0, discardedOtherUser }
+    }
+  }
 
   let processed = 0
   let failed = 0
   const remaining = []
 
-  for (let i = 0; i < queue.length; i++) {
-    const item = queue[i]
+  for (let i = 0; i < ownQueue.length; i++) {
+    const item = ownQueue[i]
     try {
       if (onProgress) onProgress(item)
       await request(item.method, item.url, item.body, false, true, { 'X-Idempotency-Key': item.id }, true)
@@ -104,11 +375,12 @@ export async function flushOfflineQueue(onProgress) {
       failed++
       // Preserve queued items on session expiry so they replay after re-login
       if (err?.status === 401) {
-        const preserved = [...remaining, ...queue.slice(i)]
+        const preserved = [...remaining, ...ownQueue.slice(i)]
         saveOfflineQueue(preserved)
         setToken(null)
-        window.location.href = '/login'
-        return { processed, failed, remaining: preserved.length, authExpired: true }
+        setCurrentUserId(null, { preserveLastUser: true })
+        if (typeof window !== 'undefined' && window.location) window.location.href = '/login'
+        return { processed, failed, remaining: preserved.length, authExpired: true, discardedOtherUser }
       }
       // Discard permanent 4xx errors (e.g. 400 Bad Request, 404 Not Found, 422 Unprocessable)
       // Retain network failures and 5xx server errors for background retry
@@ -120,7 +392,7 @@ export async function flushOfflineQueue(onProgress) {
   }
 
   saveOfflineQueue(remaining)
-  return { processed, failed, remaining: remaining.length }
+  return { processed, failed, remaining: remaining.length, discardedOtherUser }
 }
 
 async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
@@ -129,10 +401,18 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
   if (token) headers.Authorization = `Bearer ${token}`
   if (body && !isForm) headers['Content-Type'] = 'application/json'
 
-  // If client is known to be offline and it's a mutation, queue it
-  if (!navigator.onLine && !skipQueue && method !== 'GET') {
-    enqueueOfflineAction({ method, url, body })
-    return { _offlineQueued: true, message: 'Saved to offline sync queue.' }
+  // If client is known to be offline and it's a mutation, block sensitive actions or queue safe ones
+  if (typeof navigator !== 'undefined' && !navigator.onLine && !skipQueue && method !== 'GET') {
+    if (isSensitiveRequest(url, body)) {
+      emitToast(OFFLINE_PASSWORD_ERROR, 'bad')
+      const err = new Error(OFFLINE_PASSWORD_ERROR)
+      err.offlineBlocked = true
+      throw err
+    }
+    if (!isForm) {
+      enqueueOfflineAction({ method, url, body })
+      return { _offlineQueued: true, message: 'Saved to offline sync queue.' }
+    }
   }
 
   let res
@@ -143,9 +423,15 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
       headers,
       body: body ? (isForm ? body : JSON.stringify(body)) : undefined,
     })
-  } catch (err) {
+  } catch {
     // Network failure while trying to request
     if (!skipQueue && method !== 'GET' && !isForm) {
+      if (isSensitiveRequest(url, body)) {
+        emitToast(OFFLINE_PASSWORD_ERROR, 'bad')
+        const sensErr = new Error(OFFLINE_PASSWORD_ERROR)
+        sensErr.offlineBlocked = true
+        throw sensErr
+      }
       enqueueOfflineAction({ method, url, body })
       return { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }
     }
@@ -167,6 +453,7 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
     }
     if (!skipAuthRedirect) {
       setToken(null)
+      setCurrentUserId(null, { preserveLastUser: true })
       window.location.href = '/login'
     }
     const authErr = new Error('Your session has expired. Please log in again.')
@@ -210,4 +497,9 @@ export const api = {
   del: (u) => request('DELETE', u),
   delete: (u) => request('DELETE', u),
   upload: (u, form) => request('POST', u, form, true),
+}
+
+// Sanitize any pre-existing queued items immediately on module load
+if (typeof localStorage !== 'undefined') {
+  getOfflineQueue()
 }

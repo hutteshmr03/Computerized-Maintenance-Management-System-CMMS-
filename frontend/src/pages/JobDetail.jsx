@@ -101,6 +101,10 @@ export default function JobDetail() {
     setErr('')
     try {
       const j = await fn()
+      if (j?._offlineQueued) {
+        toast(j.message || okMsg || 'Saved to offline sync queue.', 'ok')
+        return j
+      }
       setData(j)
       if (okMsg) toast(okMsg, 'ok')
       return j
@@ -975,8 +979,12 @@ export default function JobDetail() {
                   assigned_to: assigneeId ? Number(assigneeId) : null,
                   contractor_id: contractorId ? Number(contractorId) : null,
                 })
-                setData(updated)
-                toast('Work order assigned successfully.', 'ok')
+                if (updated?._offlineQueued) {
+                  toast(updated.message || 'Saved to offline sync queue.', 'ok')
+                } else {
+                  setData(updated)
+                  toast('Work order assigned successfully.', 'ok')
+                }
                 setShowAssignModal(false)
               } catch (err) {
                 toast(err.message || 'Failed to assign work order.', 'bad')
