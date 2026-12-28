@@ -574,6 +574,131 @@ def test_checklist_locked_after_terminal_statuses(client, admin, manager, tech):
             assert db.get(m.WorkOrderChecklist, sid).is_completed is True
 
 
+def test_pm_last_performed_duplicate_trigger_guard_and_cancel_workflow(client, admin, manager, tech, engineer, production):
+    import uuid
+    from datetime import date, timedelta
+    from app import models as m
+    from app.db import SessionLocal
+    from app.main import run_scheduled_pm_sweep
+
+    tag = uuid.uuid4().hex[:6].upper()
+    a = new_asset(client, admin, f"PM Cancel Asset {tag}")
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+
+    # 1. Generating a PM WO (scheduler or manual) does NOT set last_performed_at or advance next_due_date; closing does
+    plan = client.post(
+        "/api/plans",
+        headers=manager,
+        json={
+            "asset_id": a["id"],
+            "title": f"Calendar Guard {tag}",
+            "trigger_type": "calendar",
+            "frequency_preset": "weekly",
+            "next_due_date": yesterday,
+        },
+    ).json()
+    pid = plan["id"]
+    assert plan["last_performed_at"] is None
+
+    # Scheduler generates 1 open WO, keeps last_performed_at=None and next_due_date unchanged
+    with SessionLocal() as db:
+        run_scheduled_pm_sweep(db)
+
+    plan_after_gen = next(p for p in client.get("/api/plans", headers=manager).json() if p["id"] == pid)
+    assert plan_after_gen["last_performed_at"] is None
+    assert plan_after_gen["next_due_date"] == yesterday
+    wo1_num = plan_after_gen["open_wo_number"]
+    wo1_id = plan_after_gen["open_wo_id"]
+    assert wo1_num and wo1_id
+
+    # Second scheduler run & manual trigger while open do NOT duplicate (manual returns 409 naming open WO)
+    with SessionLocal() as db:
+        run_scheduled_pm_sweep(db)
+    all_plan_jobs = [j for j in client.get(f"/api/jobs?asset_id={a['id']}", headers=manager).json() if f"[{plan['code']}]" in j["title"]]
+    assert len(all_plan_jobs) == 1
+
+    r_dup = client.post(f"/api/plans/{pid}/trigger", headers=manager, json={})
+    assert r_dup.status_code == 409
+    assert f"An open work order already exists for this plan: {wo1_num}." in r_dup.json()["detail"]
+
+    # Complete & close wo1 -> NOW last_performed_at is populated and next_due_date advances
+    assert client.post(f"/api/jobs/{wo1_id}/action/start", headers=tech, json={}).status_code == 200
+    assert (
+        client.post(
+            f"/api/jobs/{wo1_id}/action/close",
+            headers=manager,
+            json={"signature_password": "Manager@123", "signature_meaning": "PM done"},
+        ).status_code
+        == 200
+    )
+    plan_after_close = next(p for p in client.get("/api/plans", headers=manager).json() if p["id"] == pid)
+    assert plan_after_close["last_performed_at"] is not None
+    assert plan_after_close["next_due_date"] == (date.today() + timedelta(days=7)).isoformat()
+    assert plan_after_close["open_wo_id"] is None
+
+    # Now manual trigger works again, then blocks second manual trigger with 409
+    r_man = client.post(f"/api/plans/{pid}/trigger", headers=manager, json={})
+    assert r_man.status_code == 200
+    wo2_num = r_man.json()["wo_number"]
+    r_man_dup = client.post(f"/api/plans/{pid}/trigger", headers=manager, json={})
+    assert r_man_dup.status_code == 409
+    assert wo2_num in r_man_dup.json()["detail"]
+
+    # 2. Cancel workflow: created + planned allowed (creator or job.approve), releases reserved parts, notifies assignee, audits reason; in_progress blocked (409)
+    a_cancel = new_asset(client, admin, f"Cancel Target Asset {tag}")
+    part = next(p for p in client.get("/api/parts", headers=tech).json() if p["stock"] >= 5)
+    whs = client.get("/api/warehouses", headers=manager).json()
+    wh_id = whs[0]["id"]
+    inv_before = next(s for s in client.get(f"/api/inventory/stock?part_id={part['id']}", headers=manager).json() if s["warehouse_id"] == wh_id)
+
+    j_cr = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={"type": "repair", "asset_id": a_cancel["id"], "title": f"Cancel Created {tag}", "priority": "low", "assigned_to": tech_id},
+    ).json()
+    # Non-creator without job.approve gets 403
+    assert client.post(f"/api/jobs/{j_cr['id']}/action/cancel", headers=production, json={"reason": "No perm"}).status_code == 403
+    # Missing reason gets 422
+    assert client.post(f"/api/jobs/{j_cr['id']}/action/cancel", headers=tech, json={"reason": "  "}).status_code == 422
+
+    # Reserve 2 parts on j_cr then cancel by creator -> parts unreserved, status cancelled, audit recorded
+    assert client.post(f"/api/jobs/{j_cr['id']}/parts", headers=tech, json={"part_id": part["id"], "qty": 2, "warehouse_id": wh_id}).status_code == 201
+    r_c1 = client.post(f"/api/jobs/{j_cr['id']}/action/cancel", headers=tech, json={"reason": "Duplicate fault report"})
+    assert r_c1.status_code == 200
+    assert r_c1.json()["status"] == "cancelled"
+    assert r_c1.json()["rejection_reason"] == "Duplicate fault report"
+    inv_after = next(s for s in client.get(f"/api/inventory/stock?part_id={part['id']}", headers=manager).json() if s["warehouse_id"] == wh_id)
+    assert inv_after["reserved_qty"] == inv_before["reserved_qty"]
+
+    # Cancel from planned status by manager (job.approve) notifies assignee and records reason in audit log
+    j_pl = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={"type": "repair", "asset_id": a_cancel["id"], "title": f"Cancel Planned {tag}", "priority": "low", "assigned_to": tech_id},
+    ).json()
+    assert client.post(f"/api/jobs/{j_pl['id']}/action/plan", headers=admin, json={}).status_code == 200
+    r_c2 = client.post(f"/api/jobs/{j_pl['id']}/action/cancel", headers=manager, json={"reason": "Machine decommissioned"})
+    assert r_c2.status_code == 200
+    assert r_c2.json()["status"] == "cancelled"
+    tech_notifs = client.get("/api/notifications", headers=tech).json()["items"]
+    assert any("cancelled" in n["message"].lower() and "Machine decommissioned" in n["message"] for n in tech_notifs)
+    audits = client.get("/api/audit?q=cancel", headers=admin).json()
+    assert any(au["action"] == "job_cancel" and "Machine decommissioned" in au["detail"] for au in audits)
+
+    # Cancel from in_progress returns 409 (even for admin/manager)
+    j_ip = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={"type": "repair", "asset_id": a_cancel["id"], "title": f"Cancel InProgress {tag}", "priority": "low"},
+    ).json()
+    client.post(f"/api/jobs/{j_ip['id']}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{j_ip['id']}/action/approve", headers=manager, json={})
+    client.post(f"/api/jobs/{j_ip['id']}/action/start", headers=tech, json={})
+    assert client.post(f"/api/jobs/{j_ip['id']}/action/cancel", headers=admin, json={"reason": "Too late"}).status_code == 409
+
+
+
 
 
 

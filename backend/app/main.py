@@ -497,6 +497,131 @@ def _schedule_is_due(sched: m.ReportSchedule, now: datetime) -> bool:
     return delta >= timedelta(days=7)
 
 
+def _build_kpis_csv(kpis: dict) -> str:
+    headers = ["Metric", "Value", "Standard Reference"]
+    rows = [
+        headers,
+        ["PM Compliance %", f"{kpis['pm_compliance_pct']}%", "DIN 31051"],
+        ["Backlog Hours", f"{kpis['backlog_hours']} h", "EN 13306"],
+        ["Wrench Time %", f"{kpis['wrench_time_pct']}%", "EN 13306"],
+        ["MTBF", f"{kpis['mtbf_hours']} h", "ISO 14224 / EN 13306"],
+        ["MTTR", f"{kpis['mttr_hours']} h", "ISO 14224 / EN 13306"],
+        ["MTTA", f"{kpis['mtta_hours']} h", "EN 13306"],
+        ["Total Maintenance Cost", f"₹{kpis['total_cost']}", "ISO 55001"],
+    ]
+    return "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in r]) for r in rows])
+
+
+def _build_oee_csv(data: list[dict]) -> str:
+    headers = ["Asset ID", "Asset Name", "Code", "Criticality", "Availability %", "Performance %", "Quality %", "OEE %", "Downtime (h)"]
+    rows = [headers] + [
+        [d["asset_id"], d["asset_name"], d["code"], d["criticality"], d["availability_pct"], d["performance_pct"], d["quality_pct"], d["oee_pct"], d["downtime_hours"]]
+        for d in data
+    ]
+    return "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in r]) for r in rows])
+
+
+def _build_scheduled_report_payload(db: Session, org_id: int, report_type: str, now: datetime) -> tuple[str, str, str]:
+    rtype = (report_type or "breakdown").strip().lower()
+    generated_str = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if rtype == "kpis":
+        kpis = _compute_en13306_kpis(db, None, organization_id=org_id)
+        title = "EN 13306 Maintenance KPIs"
+        body_txt = (
+            f"Hello,\n\n"
+            f"Report: {title} ({kpis['year']})\n\n"
+            f"- PM Compliance: {kpis['pm_compliance_pct']}% ({kpis['pm_on_time']}/{kpis['pm_total']} on time)\n"
+            f"- Backlog Hours: {kpis['backlog_hours']} h ({kpis['open_orders_count']} open work orders)\n"
+            f"- Wrench Time: {kpis['wrench_time_pct']}%\n"
+            f"- MTBF: {kpis['mtbf_hours']} h\n"
+            f"- MTTR: {kpis['mttr_hours']} h\n"
+            f"- MTTA: {kpis['mtta_hours']} h\n"
+            f"- Total Maintenance Cost: ₹{kpis['total_cost']}\n\n"
+            f"EN 13306 KPI CSV report attached.\nGenerated: {generated_str}\n"
+        )
+        return title, body_txt, _build_kpis_csv(kpis)
+
+    if rtype == "oee":
+        oee_rows = _compute_oee_metrics(db, None, organization_id=org_id)
+        title = "OEE Equipment Effectiveness Report"
+        lines = [
+            f"- {row['code']} ({row['asset_name']}): Availability {row['availability_pct']}%, Performance {row['performance_pct']}%, Quality {row['quality_pct']}%, OEE {row['oee_pct']}%"
+            for row in oee_rows[:15]
+        ]
+        table_txt = "\n".join(lines) if lines else "- No active equipment records found."
+        body_txt = (
+            f"Hello,\n\n"
+            f"Report: {title} ({now.year}, {len(oee_rows)} asset(s))\n\n"
+            f"{table_txt}\n\n"
+            f"Note: Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.\n"
+            f"OEE table CSV report attached.\nGenerated: {generated_str}\n"
+        )
+        return title, body_txt, _build_oee_csv(oee_rows)
+
+    if rtype == "summary":
+        analysis = _compute_breakdown_analysis(db, None, organization_id=org_id, recent_limit=None)
+        kpi = analysis["kpi"]
+        today = date.today()
+        open_wo_count = int(
+            db.scalar(select(func.count(m.Job.id)).where(m.Job.organization_id == org_id, m.Job.status.in_(OPEN_STATES))) or 0
+        )
+        overdue_pm_count = int(
+            db.scalar(
+                select(func.count(m.MaintenancePlan.id)).where(
+                    m.MaintenancePlan.organization_id == org_id,
+                    m.MaintenancePlan.active == True,  # noqa: E712
+                    m.MaintenancePlan.trigger_type == "calendar",
+                    m.MaintenancePlan.next_due_date < today,
+                )
+            )
+            or 0
+        )
+        title = "Executive Maintenance Summary"
+        body_txt = (
+            f"Hello,\n\n"
+            f"Report: {title} ({analysis['year']})\n\n"
+            f"Executive Highlights:\n"
+            f"- Open Work Orders: {open_wo_count}\n"
+            f"- Overdue PM Plans: {overdue_pm_count}\n"
+            f"- Total Breakdown Downtime: {kpi['total_downtime_hours']} h\n"
+            f"- MTTR: {kpi['mttr_hours']} h\n"
+            f"- MTBF: {kpi['mtbf_hours']} h\n"
+            f"- Open Breakdowns: {kpi['open_breakdowns']}\n"
+            f"- Completed Breakdowns: {kpi['breakdown_count']}\n\n"
+            f"Executive summary CSV report attached.\nGenerated: {generated_str}\n"
+        )
+        summary_rows = [
+            ["Metric", "Value"],
+            ["Open Work Orders", open_wo_count],
+            ["Overdue PM Plans", overdue_pm_count],
+            ["Total Downtime (h)", kpi["total_downtime_hours"]],
+            ["MTTR (h)", kpi["mttr_hours"]],
+            ["MTBF (h)", kpi["mtbf_hours"]],
+            ["Open Breakdowns", kpi["open_breakdowns"]],
+            ["Completed Breakdowns", kpi["breakdown_count"]],
+        ]
+        csv_text = "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in r]) for r in summary_rows])
+        return title, body_txt, csv_text
+
+    # Default / breakdown
+    analysis = _compute_breakdown_analysis(db, None, organization_id=org_id, recent_limit=None)
+    kpi = analysis["kpi"]
+    title = "Breakdown Analysis"
+    body_txt = (
+        f"Hello,\n\n"
+        f"Report: {title} ({analysis['year']})\n\n"
+        f"Breakdown KPI Summary ({analysis['year']}):\n"
+        f"- Total Downtime: {kpi['total_downtime_hours']} h\n"
+        f"- MTTR: {kpi['mttr_hours']} h\n"
+        f"- MTBF: {kpi['mtbf_hours']} h\n"
+        f"- Open Breakdowns: {kpi['open_breakdowns']}\n"
+        f"- Completed Breakdowns: {kpi['breakdown_count']}\n\n"
+        f"Breakdown CSV report attached.\nGenerated: {generated_str}\n"
+    )
+    return title, body_txt, _build_breakdown_csv(analysis)
+
+
 def _run_scheduled_email_reports(db: Session, org_id: int, now: datetime) -> int:
     schedules = db.scalars(
         select(m.ReportSchedule)
@@ -518,29 +643,20 @@ def _run_scheduled_email_reports(db: Session, org_id: int, now: datetime) -> int
         )
         return 0
 
-    analysis = _compute_breakdown_analysis(db, None, organization_id=org_id)
-    csv_text = _build_breakdown_csv(analysis)
-    kpi = analysis["kpi"]
+    cached_payloads: dict[str, tuple[str, str, str]] = {}
     sent = 0
     for sched in due:
+        rtype = (sched.report_type or "breakdown").strip().lower()
+        if rtype not in cached_payloads:
+            cached_payloads[rtype] = _build_scheduled_report_payload(db, org_id, rtype, now)
+        title, body_txt, csv_text = cached_payloads[rtype]
         tmp_path = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", prefix="cmms_report_", delete=False, encoding="utf-8") as tf:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", prefix=f"cmms_{rtype}_", delete=False, encoding="utf-8") as tf:
                 tf.write(csv_text)
                 tmp_path = tf.name
-            body_txt = (
-                f"Hello,\n\n"
-                f"Here is your scheduled {sched.frequency} CMMS {sched.report_type} report.\n\n"
-                f"Breakdown KPI Summary ({analysis['year']}):\n"
-                f"- Total Downtime: {kpi['total_downtime_hours']} h\n"
-                f"- MTTR: {kpi['mttr_hours']} h\n"
-                f"- MTBF: {kpi['mtbf_hours']} h\n"
-                f"- Open Breakdowns: {kpi['open_breakdowns']}\n"
-                f"- Completed Breakdowns: {kpi['breakdown_count']}\n\n"
-                f"CSV report attached.\nGenerated: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
-            )
             msg = MessageSchema(
-                subject=f"CMMS Scheduled {sched.frequency.capitalize()} Report ({sched.report_type})",
+                subject=f"CMMS Scheduled {sched.frequency.capitalize()} Report — {title}",
                 recipients=[sched.recipient_email],
                 body=body_txt,
                 attachments=[tmp_path],
@@ -1770,7 +1886,7 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
         if job.status == "created":
             acts += ["send", "plan", "edit", "cancel"]
         elif job.status == "planned":
-            acts += ["send", "approve", "reject", "edit"]
+            acts += ["send", "approve", "reject", "edit", "cancel"]
         elif job.status == "sent_for_approval":
             acts += ["approve", "reject"]
         elif job.status == "approved":
@@ -1781,6 +1897,8 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
             acts += ["close", "revise"]
         elif job.status == "rejected":
             acts += ["revise"]
+        if "approve" in acts and job.created_by == user.id and role not in ("admin", "super_admin"):
+            acts = [a for a in acts if a != "approve"]
         return acts
 
     # Maintenance Engineer
@@ -1849,6 +1967,12 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
                 acts.append("revise")
             elif job.status == "rejected":
                 acts.append("revise")
+
+    if job.status in ("created", "planned") and (
+        job.created_by == user.id or "job.approve" in perms_set or "job.decide" in perms_set or "*" in perms_set or role == "super_admin"
+    ):
+        if "cancel" not in acts:
+            acts.append("cancel")
 
     if "approve" in acts and job.created_by == user.id and role not in ("admin", "super_admin"):
         acts = [a for a in acts if a != "approve"]
@@ -3105,12 +3229,9 @@ def _generate_wo_from_plan(
         db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=2, hazard_description="Residual hydraulic/pneumatic pressure drained to zero", loto_type="hydraulic"))
 
     now_ts = utcnow()
-    plan.last_performed_at = now_ts
     plan.last_triggered_at = now_ts
     if plan.asset:
         plan.last_reading_value = float(plan.asset.running_hours or 0.0)
-    if plan.trigger_type == "calendar" and plan.interval_days:
-        plan.next_due_date = date.today() + timedelta(days=plan.interval_days)
 
     audit(db, user, "auto_generate_wo", "job", wo.id, f"Generated {wo.wo_number} from {plan.code} ({trigger_source})", organization_id=org_id)
     if getattr(plan, "requires_approval", False):
@@ -3785,6 +3906,12 @@ def trigger_plan_work_order(plan_id: int, db: Session = Depends(get_db), user: m
     )
     assert_same_tenant(user, plan)
 
+    existing_open = open_wo_for_plan(db, plan.id)
+    if existing_open or not _claim_plan_trigger(db, plan):
+        existing = existing_open or open_wo_for_plan(db, plan.id)
+        wo_ref = existing.wo_number if existing else f"plan #{plan.id}"
+        raise HTTPException(409, f"An open work order already exists for this plan: {wo_ref}.")
+
     wo = _generate_wo_from_plan(db, plan, user, trigger_source="manual")
     db.commit()
     db.refresh(wo)
@@ -4186,6 +4313,13 @@ def perform_job_action(
     if action == "approve" and job.created_by == user.id and user.role not in ("admin", "super_admin"):
         raise HTTPException(403, "You cannot approve a work order that you created. Another authorized approver must approve it.")
 
+    if action == "cancel":
+        has_approve = "job.approve" in user_perms or "job.decide" in user_perms or "*" in user_perms or user.role == "super_admin"
+        if job.created_by != user.id and not has_approve:
+            raise HTTPException(403, "Only the work order creator or an authorized approver can cancel this work order.")
+        if job.status not in ("created", "planned"):
+            raise HTTPException(409, f"Cannot cancel a work order in '{job.status}' status.")
+
     allowed = job_actions(job, user, db)
     if action not in allowed and "*" not in user_perms and user.role != "super_admin":
         raise HTTPException(409, f"Cannot '{action}' a job that is in '{job.status}'.")
@@ -4410,7 +4544,63 @@ def perform_job_action(
     elif action == "revise":
         job.status = "created"
 
-    audit(db, user, f"job_{action}", "job", job.id, f"Transitioned {job.wo_number} to {job.status}", organization_id=job.organization_id)
+    elif action == "cancel":
+        reason = (body.get("reason") or "").strip()
+        if not reason:
+            raise HTTPException(422, "Please state the reason for cancelling.")
+        job.status = "cancelled"
+        job.rejection_reason = reason
+        default_wh = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
+        for jp in job.parts:
+            if (getattr(jp, "status", "reserved") or "reserved") != "reserved":
+                continue
+            wh_id = getattr(jp, "warehouse_id", None) or default_wh.id
+            stock_row = get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
+            jp_rel = db.execute(
+                update(m.JobPart)
+                .where(m.JobPart.id == jp.id, func.coalesce(m.JobPart.status, "reserved") == "reserved")
+                .values(status="returned")
+            )
+            if (jp_rel.rowcount or 0) > 0:
+                qty_i = int(jp.qty or 0)
+                db.execute(
+                    update(m.InventoryStock)
+                    .where(m.InventoryStock.id == stock_row.id)
+                    .values(
+                        reserved_qty=case(
+                            (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
+                            else_=0,
+                        ),
+                        updated_at=now,
+                    )
+                )
+                db.refresh(stock_row)
+                if jp.part:
+                    sync_part_total_stock(db, jp.part)
+                record_inventory_tx(
+                    db,
+                    "unreserve",
+                    jp.part_id,
+                    wh_id,
+                    jp.qty,
+                    user.name,
+                    job_id=job.id,
+                    reference=job.wo_number or f"WO-{job.id}",
+                    notes=f"Released upon work order cancellation: {reason}",
+                    organization_id=job.organization_id,
+                )
+        notify(
+            db,
+            [job.assigned_to, job.contractor_id],
+            f"Work order {job.wo_number or f'#{job.id}'} was cancelled: {reason}",
+            f"/jobs/{job.id}",
+            organization_id=job.organization_id,
+        )
+
+    audit_detail = f"Transitioned {job.wo_number} to {job.status}"
+    if action in ("reject", "cancel") and job.rejection_reason:
+        audit_detail = f"{audit_detail}: {job.rejection_reason}"
+    audit(db, user, f"job_{action}", "job", job.id, audit_detail, organization_id=job.organization_id)
     db.commit()
     return job_dict(db, job, user)
 
@@ -8219,31 +8409,31 @@ def gdpr_export_user_data(user_id: int, db: Session = Depends(get_db), user: m.U
 
 
 # ---------------------------------------------------------------- EN 13306 REPORTING & KPIs
-@app.get("/api/reports/kpis")
-def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    """
-    EN 13306 Maintenance Standard KPIs:
-    - PM Compliance %
-    - Backlog Hours
-    - Wrench Time %
-    - MTBF (Mean Time Between Failures)
-    - MTTR (Mean Time To Repair)
-    - MTTA (Mean Time To Acknowledge)
-    - Total maintenance cost per asset
-    """
+def _compute_en13306_kpis(
+    db: Session,
+    user: m.User | None,
+    *,
+    year: int | None = None,
+    organization_id: int | None = None,
+) -> dict:
+    """Compute EN 13306 Maintenance KPIs for a tenant user or explicit organization."""
     now = utcnow()
     target_year = year or now.year
     y_start, y_end = datetime(target_year, 1, 1), datetime(target_year + 1, 1, 1)
 
+    def _scope(q, model):
+        if organization_id is not None:
+            return q.where(model.organization_id == int(organization_id))
+        return tenant_scope(q, model, user)
+
     completed_jobs = db.scalars(
-        tenant_scope(
+        _scope(
             select(m.Job).where(
                 m.Job.status.in_(["completed", "closed"]),
                 m.Job.created_at >= y_start,
                 m.Job.created_at < y_end,
             ),
             m.Job,
-            user,
         )
     ).all()
 
@@ -8254,7 +8444,7 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
     pm_compliance = round((pm_on_time / pm_total * 100), 1) if pm_total > 0 else 100.0
 
     # Backlog Hours: Remaining estimated hours of open planned work orders
-    open_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)).all()
+    open_jobs = db.scalars(_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job)).all()
     backlog_hours = round(sum(j.estimated_hours for j in open_jobs), 1)
 
     # Wrench Time %: Active repair hands-on hours vs total elapsed time
@@ -8303,9 +8493,20 @@ def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), use
     }
 
 
-@app.get("/api/reports/oee")
-def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    """OEE = Availability x Performance x Quality per asset."""
+@app.get("/api/reports/kpis")
+def get_en13306_kpis(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """EN 13306 Maintenance Standard KPIs."""
+    return _compute_en13306_kpis(db, user, year=year)
+
+
+def _compute_oee_metrics(
+    db: Session,
+    user: m.User | None,
+    *,
+    year: int | None = None,
+    organization_id: int | None = None,
+) -> list[dict]:
+    """Compute OEE = Availability x Performance x Quality per asset for a tenant user or organization."""
     now = utcnow()
     y = year or now.year
     y_start, y_end = datetime(y, 1, 1), datetime(y + 1, 1, 1)
@@ -8317,12 +8518,17 @@ def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user
         end_window = y_start
     operating_window = max(1.0, (end_window - y_start).total_seconds() / 3600.0)
 
-    assets = db.scalars(tenant_scope(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"])), m.Asset, user)).all()
+    def _scope(q, model):
+        if organization_id is not None:
+            return q.where(model.organization_id == int(organization_id))
+        return tenant_scope(q, model, user)
+
+    assets = db.scalars(_scope(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"])), m.Asset)).all()
     res = []
     for a in assets:
         # Calculate availability from logged downtime in the selected year
         jobs = db.scalars(
-            tenant_scope(
+            _scope(
                 select(m.Job).where(
                     m.Job.asset_id == a.id,
                     m.Job.status.in_(["completed", "closed"]),
@@ -8330,7 +8536,6 @@ def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user
                     m.Job.created_at < y_end,
                 ),
                 m.Job,
-                user,
             )
         ).all()
         downtime = sum(compute_job_downtime_hours(j) for j in jobs)
@@ -8351,6 +8556,12 @@ def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user
             "performance_quality_basis": "assumed",
         })
     return res
+
+
+@app.get("/api/reports/oee")
+def get_oee_metrics(year: int | None = None, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    """OEE = Availability x Performance x Quality per asset."""
+    return _compute_oee_metrics(db, user, year=year)
 
 
 @app.get("/api/reports/failure-heatmap")
@@ -8740,24 +8951,9 @@ def export_reports_csv(
         csv_text = _build_breakdown_csv(analysis)
         return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=cmms_breakdown.csv"})
     if report_type == "oee":
-        data = get_oee_metrics(year, db, user)
-        headers = ["Asset ID", "Asset Name", "Code", "Criticality", "Availability %", "Performance %", "Quality %", "OEE %", "Downtime (h)"]
-        rows = [headers] + [[d["asset_id"], d["asset_name"], d["code"], d["criticality"], d["availability_pct"], d["performance_pct"], d["quality_pct"], d["oee_pct"], d["downtime_hours"]] for d in data]
-    else:
-        kpis = get_en13306_kpis(year, db, user)
-        headers = ["Metric", "Value", "Standard Reference"]
-        rows = [
-            headers,
-            ["PM Compliance %", f"{kpis['pm_compliance_pct']}%", "DIN 31051"],
-            ["Backlog Hours", f"{kpis['backlog_hours']} h", "EN 13306"],
-            ["Wrench Time %", f"{kpis['wrench_time_pct']}%", "EN 13306"],
-            ["MTBF", f"{kpis['mtbf_hours']} h", "ISO 14224 / EN 13306"],
-            ["MTTR", f"{kpis['mttr_hours']} h", "ISO 14224 / EN 13306"],
-            ["MTTA", f"{kpis['mtta_hours']} h", "EN 13306"],
-            ["Total Maintenance Cost", f"₹{kpis['total_cost']}", "ISO 55001"],
-        ]
-
-    csv_text = "\n".join([",".join([f'"{str(cell)}"' for cell in r]) for r in rows])
+        csv_text = _build_oee_csv(get_oee_metrics(year, db, user))
+        return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=cmms_oee.csv"})
+    csv_text = _build_kpis_csv(get_en13306_kpis(year, db, user))
     return PlainTextResponse(csv_text, media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=cmms_{report_type}.csv"})
 
 

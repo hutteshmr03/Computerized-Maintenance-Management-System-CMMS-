@@ -27,6 +27,7 @@ const ACTION_LABEL = {
   send: 'Send for approval',
   approve: 'Approve',
   reject: 'Reject',
+  cancel: 'Cancel',
   assign: 'Assign',
   start: 'Start work',
   review: 'Submit for Review',
@@ -48,6 +49,8 @@ export default function JobDetail() {
   const [err, setErr] = useState('')
   const [rejecting, setRejecting] = useState(false)
   const [rejectionReason, setRejectionReason] = useState('')
+  const [cancelling, setCancelling] = useState(false)
+  const [cancellationReason, setCancellationReason] = useState('')
   const [signingLoto, setSigningLoto] = useState(false)
   const [showCloseModal, setShowCloseModal] = useState(false)
   const [showLotoSignModal, setShowLotoSignModal] = useState(false)
@@ -317,6 +320,7 @@ export default function JobDetail() {
                   }
                   onClick={() => {
                     if (a === 'reject') setRejecting(true)
+                    else if (a === 'cancel') setCancelling(true)
                     else if (a === 'close') setShowCloseModal(true)
                     else if (a === 'assign') {
                       setAssigneeId(job.assigned_to ? String(job.assigned_to) : '')
@@ -823,6 +827,37 @@ export default function JobDetail() {
                 }}
               >
                 Confirm Rejection
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Cancel Modal */}
+      {cancelling && (
+        <Modal title="Cancel Work Order" onClose={() => setCancelling(false)}>
+          <div className="stack">
+            <div>
+              <label>State Reason for Cancellation *</label>
+              <textarea
+                rows="3"
+                value={cancellationReason}
+                onChange={(e) => setCancellationReason(e.target.value)}
+                autoFocus
+              />
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button onClick={() => setCancelling(false)}>Close</button>
+              <button
+                className="danger"
+                disabled={!cancellationReason.trim()}
+                onClick={async () => {
+                  await act('cancel', { reason: cancellationReason })
+                  setCancellationReason('')
+                  setCancelling(false)
+                }}
+              >
+                Confirm Cancellation
               </button>
             </div>
           </div>

@@ -852,4 +852,129 @@ def test_oee_and_failure_heatmap_year_filter_and_operating_window(client):
         _cleanup_org(org["org_id"])
 
 
+def test_scheduled_email_report_types_distinct_bodies_and_csvs(client, monkeypatch):
+    """Scheduled email reports honour report_type (breakdown, kpis, oee, summary) with matching CSV & title."""
+    from pathlib import Path
+    from app import main as app_main
+
+    tag = uuid.uuid4().hex[:6].upper()
+    org = _create_isolated_org_with_users(tag)
+    try:
+        h_mgr = _auth_header(client, org["users"]["maintenance_manager"]["email"], "Pass@12345")
+        mgr_id = org["users"]["maintenance_manager"]["id"]
+        yr = date.today().year
+
+        with _db.SessionLocal() as db:
+            asset = m.Asset(
+                organization_id=org["org_id"],
+                site_id=org["site_id"],
+                code=f"EM-{tag}",
+                name="Scheduled Email Lathe",
+                category="Machining",
+                tier="asset",
+                criticality="A",
+            )
+            db.add(asset)
+            db.flush()
+            db.add_all([
+                m.Job(
+                    organization_id=org["org_id"],
+                    site_id=org["site_id"],
+                    wo_number=f"WO-EM1-{tag}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title="Lathe spindle fault",
+                    status="closed",
+                    created_by=mgr_id,
+                    downtime_minutes=120.0,
+                    created_at=datetime(yr, 2, 10, 9, 0, 0),
+                ),
+                m.Job(
+                    organization_id=org["org_id"],
+                    site_id=org["site_id"],
+                    wo_number=f"WO-EM2-{tag}",
+                    type="repair",
+                    din_type="repair",
+                    asset_id=asset.id,
+                    title="Open guard repair",
+                    status="in_progress",
+                    created_by=mgr_id,
+                    created_at=datetime(yr, 2, 12, 9, 0, 0),
+                ),
+                m.MaintenancePlan(
+                    organization_id=org["org_id"],
+                    site_id=org["site_id"],
+                    code=f"PM-OVD-{tag}",
+                    title="Overdue Spindle Check",
+                    asset_id=asset.id,
+                    trigger_type="calendar",
+                    interval_days=30,
+                    next_due_date=date.today() - timedelta(days=3),
+                    active=True,
+                ),
+            ])
+            db.commit()
+
+        for rtype in ("breakdown", "kpis", "oee", "summary"):
+            res = client.post(
+                "/api/reports/schedule-email",
+                headers=h_mgr,
+                json={"email": f"{rtype}_{tag.lower()}@example.com", "frequency": "daily", "report_type": rtype},
+            )
+            assert res.status_code == 200, res.text
+
+        captured: dict[str, dict] = {}
+
+        async def fake_send(self, message):
+            recips = [str(r) for r in message.recipients]
+            rtype = recips[0].split("_")[0]
+            att_text = ""
+            if message.attachments:
+                att = message.attachments[0]
+                uf = att[0] if isinstance(att, tuple) else att
+                att_file = getattr(uf, "file", uf)
+                raw = att_file.read()
+                att_text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            captured[rtype] = {"subject": message.subject, "body": message.body, "csv": att_text}
+
+        monkeypatch.setenv("MAIL_SERVER", "smtp.example.com")
+        monkeypatch.setenv("MAIL_FROM", "noreply@example.com")
+        monkeypatch.setenv("MAIL_PORT", "587")
+        monkeypatch.setattr(app_main.FastMail, "send_message", fake_send)
+
+        with _db.SessionLocal() as db:
+            app_main.run_scheduled_pm_sweep(db)
+
+        assert set(captured.keys()) == {"breakdown", "kpis", "oee", "summary"}
+
+        assert "Breakdown Analysis" in captured["breakdown"]["subject"]
+        assert "Breakdown Analysis" in captured["breakdown"]["body"]
+        assert captured["breakdown"]["csv"].startswith('"WO Number","Asset Code"')
+        assert f"WO-EM1-{tag}" in captured["breakdown"]["csv"]
+
+        assert "EN 13306 Maintenance KPIs" in captured["kpis"]["subject"]
+        assert "PM Compliance" in captured["kpis"]["body"]
+        assert captured["kpis"]["csv"].startswith('"Metric","Value","Standard Reference"')
+        assert "Wrench Time %" in captured["kpis"]["csv"]
+
+        assert "OEE Equipment Effectiveness" in captured["oee"]["subject"]
+        assert f"EM-{tag}" in captured["oee"]["body"]
+        assert captured["oee"]["csv"].startswith('"Asset ID","Asset Name","Code"')
+        assert f"EM-{tag}" in captured["oee"]["csv"]
+
+        assert "Executive Maintenance Summary" in captured["summary"]["subject"]
+        assert "Open Work Orders:" in captured["summary"]["body"]
+        assert "Overdue PM Plans:" in captured["summary"]["body"]
+        assert '"Open Work Orders"' in captured["summary"]["csv"]
+        assert '"Overdue PM Plans"' in captured["summary"]["csv"]
+
+        # Distinct payloads across all 4 types
+        assert len({v["body"] for v in captured.values()}) == 4
+        assert len({v["csv"] for v in captured.values()}) == 4
+    finally:
+        _cleanup_org(org["org_id"])
+
+
+
 
