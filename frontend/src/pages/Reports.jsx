@@ -403,7 +403,11 @@ export default function Reports() {
                 </tr>
               ) : (
                 oeeData.map((item) => {
-                  const isWorldClass = item.oee >= 85
+                  const availVal = item.availability ?? item.availability_pct
+                  const perfVal = item.performance ?? item.performance_pct
+                  const qualVal = item.quality ?? item.quality_pct
+                  const oeeVal = item.oee ?? item.oee_pct
+                  const isWorldClass = oeeVal >= 85
                   return (
                     <tr key={item.asset_id}>
                       <td style={{ fontWeight: 600, fontFamily: 'monospace' }}>
@@ -416,17 +420,17 @@ export default function Reports() {
                         <CriticalityBadge grade={item.criticality} />
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        {pct(item.availability)}
+                        {pct(availVal)}
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        {pct(item.performance)}
+                        {pct(perfVal)}
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        {pct(item.quality)}
+                        {pct(qualVal)}
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <strong style={{ fontSize: '1.05rem', color: isWorldClass ? 'var(--grn)' : 'var(--amb)' }}>
-                          {pct(item.oee)}
+                          {pct(oeeVal)}
                         </strong>
                         {isWorldClass && <span className="small text-ok" style={{ marginLeft: '4px', color: 'var(--grn)' }}>★ World Class</span>}
                       </td>
@@ -436,9 +440,11 @@ export default function Reports() {
               )}
             </tbody>
           </table>
-          <div className="small muted" style={{ padding: '10px 14px', borderTop: '1px solid var(--bd)' }}>
-            Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.
-          </div>
+          {(!oeeData || oeeData.length === 0 || oeeData.some((r) => r.performance_quality_basis !== 'recorded')) && (
+            <div className="small muted" style={{ padding: '10px 14px', borderTop: '1px solid var(--bd)' }}>
+              Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.
+            </div>
+          )}
         </div>
       )}
 
@@ -807,7 +813,7 @@ export default function Reports() {
 }
 
 function ScheduleEmailModal({ onClose, onSuccess }) {
-  const { can } = useAuth()
+  const { user, can } = useAuth()
   const [email, setEmail] = useState('')
   const [frequency, setFrequency] = useState('weekly')
   const [reportType, setReportType] = useState('breakdown')
@@ -925,7 +931,7 @@ function ScheduleEmailModal({ onClose, onSuccess }) {
                     {s.last_sent_at ? ` • Last sent ${fmtDateTime(s.last_sent_at)}` : ' • Pending'}
                   </div>
                 </div>
-                {can('report.schedule') && (
+                {can('report.schedule') && (s.created_by === user?.id || user?.role === 'admin' || user?.role === 'super_admin') && (
                   <button
                     type="button"
                     className="bt"

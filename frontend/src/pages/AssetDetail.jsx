@@ -40,6 +40,7 @@ export default function AssetDetail() {
   // Modals
   const [showUploadDoc, setShowUploadDoc] = useState(false)
   const [showAddBom, setShowAddBom] = useState(false)
+  const [editingAsset, setEditingAsset] = useState(false)
 
   if (!canViewDetails) {
     return (
@@ -116,7 +117,14 @@ export default function AssetDetail() {
         <div>
             <div className="ad-card-head">
               <h2>Equipment Specification (ISO 55001)</h2>
-              <span className="badge grey small">Technical Specs</span>
+              <div className="row" style={{ gap: '8px', alignItems: 'center' }}>
+                {can('asset.edit') && (
+                  <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => setEditingAsset(true)}>
+                    Edit Specs
+                  </button>
+                )}
+                <span className="badge grey small">Technical Specs</span>
+              </div>
             </div>
             <dl className="facts">
               <div>
@@ -404,7 +412,138 @@ export default function AssetDetail() {
           }}
         />
       )}
+      {editingAsset && (
+        <EditAssetModal
+          asset={a}
+          locations={locs.data || []}
+          onClose={() => setEditingAsset(false)}
+          onSaved={() => {
+            setEditingAsset(false)
+            reload()
+            toast('Asset specification updated.', 'ok')
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+function EditAssetModal({ asset, locations, onClose, onSaved }) {
+  const siteLocations = primarySiteLocations(locations)
+  const [f, setF] = useState({
+    name: asset.name || '',
+    location_id: asset.location_id ? String(asset.location_id) : '',
+    criticality: asset.criticality || 'B',
+    requires_calibration: asset.requires_calibration !== false,
+    under_warranty: Boolean(asset.under_warranty),
+    oee_performance_pct: asset.oee_performance_pct ?? '',
+    oee_quality_pct: asset.oee_quality_pct ?? '',
+  })
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    setErr('')
+    try {
+      await api.put(`/api/assets/${asset.id}`, {
+        name: f.name.trim(),
+        location_id: f.location_id ? Number(f.location_id) : undefined,
+        criticality: f.criticality,
+        requires_calibration: f.requires_calibration,
+        under_warranty: f.under_warranty,
+        oee_performance_pct: f.oee_performance_pct !== '' ? Number(f.oee_performance_pct) : null,
+        oee_quality_pct: f.oee_quality_pct !== '' ? Number(f.oee_quality_pct) : null,
+      })
+      onSaved()
+    } catch (ex) {
+      setErr(ex.message || 'Failed to update asset')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title={`Edit Asset — ${asset.code}`} onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <ErrorNote error={err} />
+        <div>
+          <label>Asset Name *</label>
+          <input required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+        </div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div>
+            <label>Location *</label>
+            <select value={f.location_id} onChange={(e) => setF({ ...f, location_id: e.target.value })}>
+              {siteLocations.map((l) => (
+                <option key={l.id} value={l.id}>{l.displayName}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label>Criticality</label>
+            <select value={f.criticality} onChange={(e) => setF({ ...f, criticality: e.target.value })}>
+              <option value="A">A — Critical</option>
+              <option value="B">B — Important</option>
+              <option value="C">C — Standard</option>
+            </select>
+          </div>
+        </div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div>
+            <label>OEE Performance % (Optional)</label>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              placeholder="94.0 (assumed)"
+              value={f.oee_performance_pct}
+              onChange={(e) => setF({ ...f, oee_performance_pct: e.target.value })}
+            />
+          </div>
+          <div>
+            <label>OEE Quality % (Optional)</label>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              placeholder="98.5 (assumed)"
+              value={f.oee_quality_pct}
+              onChange={(e) => setF({ ...f, oee_quality_pct: e.target.value })}
+            />
+          </div>
+        </div>
+        <div className="row" style={{ gap: '16px', flexWrap: 'wrap' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
+            <input
+              type="checkbox"
+              style={{ width: 'auto', minHeight: 0, margin: 0 }}
+              checked={f.requires_calibration}
+              onChange={(e) => setF({ ...f, requires_calibration: e.target.checked })}
+            />
+            Requires Calibration
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', margin: 0 }}>
+            <input
+              type="checkbox"
+              style={{ width: 'auto', minHeight: 0, margin: 0 }}
+              checked={f.under_warranty}
+              onChange={(e) => setF({ ...f, under_warranty: e.target.checked })}
+            />
+            Under Warranty
+          </label>
+        </div>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '0.5rem' }}>
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="primary" disabled={saving}>
+            {saving ? 'Saving…' : 'Save Changes'}
+          </button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 

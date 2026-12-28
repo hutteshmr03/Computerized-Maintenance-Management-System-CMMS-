@@ -596,6 +596,14 @@ def current_user(
         raise HTTPException(401, "Account not found.")
     if user.status == "inactive":
         raise HTTPException(403, "Your account has been deactivated.")
+    offline_uid_hdr = request.headers.get("X-Offline-User-Id")
+    if offline_uid_hdr is not None and offline_uid_hdr.strip() != "":
+        try:
+            claimed_uid = int(offline_uid_hdr.strip())
+        except ValueError:
+            raise HTTPException(409, "Queued action belongs to a different user.")
+        if claimed_uid != int(user.id):
+            raise HTTPException(409, "Queued action belongs to a different user.")
     set_request_user_context(user.id, getattr(user, "organization_id", None))
     is_admin = is_admin_user(user)
     if not is_admin and not getattr(user, "organization_id", None):

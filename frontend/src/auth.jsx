@@ -28,7 +28,9 @@ export function AuthProvider({ children }) {
   }, [])
 
   useEffect(() => {
-    if (!getToken()) { setReady(true); return }
+    const onCrossTabLogout = () => setUserState(null)
+    window.addEventListener('cmms_cross_tab_logout', onCrossTabLogout)
+    if (!getToken()) { setReady(true); return () => window.removeEventListener('cmms_cross_tab_logout', onCrossTabLogout) }
     api.get('/api/me')
       .then(setUser)
       .catch(() => {
@@ -37,6 +39,7 @@ export function AuthProvider({ children }) {
         setCurrentUserId(null, { preserveLastUser: true })
       })
       .finally(() => setReady(true))
+    return () => window.removeEventListener('cmms_cross_tab_logout', onCrossTabLogout)
   }, [setUser])
 
   const login = useCallback(async (email, password) => {

@@ -767,10 +767,15 @@ function RejectSopModal({ sop, onClose, onConfirm }) {
 
   const submit = async (e) => {
     e.preventDefault()
+    const trimmed = reason.trim()
+    if (!trimmed) {
+      setErr('Please provide a reason for rejecting this SOP.')
+      return
+    }
     setSaving(true)
     setErr('')
     try {
-      await onConfirm(reason)
+      await onConfirm(trimmed)
     } catch (ex) {
       setErr(ex.message || 'Failed to reject SOP')
     } finally {
@@ -786,9 +791,10 @@ function RejectSopModal({ sop, onClose, onConfirm }) {
           {sop.title} (v{sop._targetVersion || sop.version || '1.0'})
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
-          <label>Rejection Reason (Optional)</label>
+          <label>Rejection Reason *</label>
           <textarea
             rows="3"
+            required
             placeholder="e.g. Missing LOTO isolation step, update safety precautions..."
             value={reason}
             onChange={(e) => setReason(e.target.value)}

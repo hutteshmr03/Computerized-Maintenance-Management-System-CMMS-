@@ -145,6 +145,8 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("purchased_from", "VARCHAR(140) DEFAULT ''"),
             ("purchase_cost", "FLOAT DEFAULT 0"),
             ("requires_calibration", bool_true_def),
+            ("oee_performance_pct", "FLOAT"),
+            ("oee_quality_pct", "FLOAT"),
         ])
 
         add_missing_columns("locations", [
@@ -187,6 +189,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("is_stock_reserved", bool_false_def),
             ("reservation_source", "VARCHAR(30) DEFAULT 'bom_recommended'"),
             ("status", "VARCHAR(20) DEFAULT 'recommended'"),
+            ("budget_credited_on_return", bool_false_def),
         ])
 
         add_missing_columns("contracts", [

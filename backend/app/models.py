@@ -147,6 +147,8 @@ class Asset(Base):
     cost_centre: Mapped[CostCentre | None] = relationship()
     # Utility type enum or custom label: compressor | boiler | chiller | generator | <custom> | None
     utility_type: Mapped[str | None] = mapped_column(String(60), nullable=True, default=None)
+    oee_performance_pct: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    oee_quality_pct: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     parent: Mapped["Asset | None"] = relationship("Asset", remote_side=[id], back_populates="children")
@@ -764,6 +766,7 @@ class JobPart(Base):
     qty: Mapped[int] = mapped_column(Integer)
     unit_cost: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(20), default="recommended")  # recommended | reserved | issued | returned
+    budget_credited_on_return: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class JobPhoto(Base):

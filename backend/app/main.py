@@ -2316,6 +2316,8 @@ def asset_dict(db: Session, a: m.Asset) -> dict:
         "cost_centre_id": a.cost_centre_id,
         "cost_centre": a.cost_centre.code if a.cost_centre else None,
         "utility_type": a.utility_type,
+        "oee_performance_pct": getattr(a, "oee_performance_pct", None),
+        "oee_quality_pct": getattr(a, "oee_quality_pct", None),
         "open_job_id": oj.id if oj else None,
         "open_job_status": oj.status if oj else None,
         "open_job_priority": oj.priority if oj else None,
@@ -3044,6 +3046,37 @@ class AssetIn(BaseModel):
     criticality: str = "B"
     parent_id: int | None = None
     utility_type: str | None = None
+    oee_performance_pct: float | None = None
+    oee_quality_pct: float | None = None
+
+
+class AssetUpdateIn(BaseModel):
+    name: str | None = None
+    category: str | None = None
+    is_movable: bool | None = None
+    under_warranty: bool | None = None
+    replacement_value: float | None = None
+    purchase_date: date | None = None
+    purchased_from: str | None = None
+    purchase_cost: float | None = None
+    requires_calibration: bool | None = None
+    location_id: int | None = None
+    criticality: str | None = None
+    utility_type: str | None = None
+    oee_performance_pct: float | None = None
+    oee_quality_pct: float | None = None
+
+
+def _validate_optional_pct(val: float | None, label: str) -> float | None:
+    if val is None:
+        return None
+    try:
+        num_val = float(val)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"{label} must be a valid percentage between 0 and 100.")
+    if num_val < 0.0 or num_val > 100.0:
+        raise HTTPException(422, f"{label} must be between 0 and 100.")
+    return round(num_val, 2)
 
 
 @app.post("/api/assets", status_code=201)
@@ -3058,6 +3091,8 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
     site_id = resolve_create_site(user, parent_site_id=(parent.site_id if parent else loc.site_id))
     clean_vendor = body.purchased_from.strip()
     clean_utility = body.utility_type.strip() if body.utility_type else None
+    perf_pct = _validate_optional_pct(body.oee_performance_pct, "OEE Performance %")
+    qual_pct = _validate_optional_pct(body.oee_quality_pct, "OEE Quality %")
     asset = m.Asset(
         code=_next_unused_asset_code(db),
         name=body.name.strip(),
@@ -3078,11 +3113,64 @@ def create_asset(body: AssetIn, db: Session = Depends(get_db), user: m.User = De
         criticality=body.criticality,
         parent_id=parent.id if parent else None,
         utility_type=clean_utility or None,
+        oee_performance_pct=perf_pct,
+        oee_quality_pct=qual_pct,
     )
     db.add(asset)
     db.flush()
     db.add(m.LocationHistory(organization_id=org_id, site_id=site_id, asset_id=asset.id, from_location="", to_location=loc.name))
     audit(db, user, "create", "asset", asset.id, f"{asset.code} {asset.name} at {loc.name}", organization_id=org_id)
+    db.commit()
+    db.refresh(asset)
+    return asset_dict(db, asset)
+
+
+@app.put("/api/assets/{asset_id}")
+def update_asset(
+    asset_id: int,
+    body: AssetUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("asset.edit")),
+):
+    asset = load_in_tenant(db, m.Asset, asset_id, user)
+    if body.name is not None:
+        clean_name = body.name.strip()
+        if not clean_name:
+            raise HTTPException(422, "Please enter the asset name.")
+        asset.name = clean_name
+    if body.category is not None:
+        asset.category = body.category.strip()
+    if body.is_movable is not None:
+        asset.is_movable = bool(body.is_movable)
+    if body.under_warranty is not None:
+        asset.under_warranty = bool(body.under_warranty)
+    if body.replacement_value is not None:
+        asset.replacement_value = max(0.0, float(body.replacement_value or 0.0))
+    if "purchase_date" in body.model_fields_set:
+        asset.purchase_date = body.purchase_date
+    if body.purchased_from is not None:
+        asset.purchased_from = body.purchased_from.strip()
+        asset.manufacturer = asset.purchased_from
+    if body.purchase_cost is not None:
+        asset.purchase_cost = max(0.0, float(body.purchase_cost or 0.0))
+    if body.requires_calibration is not None:
+        asset.requires_calibration = bool(body.requires_calibration)
+    if body.location_id is not None:
+        loc = load_in_tenant(db, m.Location, body.location_id, user)
+        if not _location_allowed_for_user(loc, user, db=db):
+            raise HTTPException(403, f"You are not assigned to manage assets at '{loc.name}'.")
+        asset.location_id = loc.id
+        asset.site_id = loc.site_id
+    if body.criticality is not None:
+        asset.criticality = body.criticality
+    if "utility_type" in body.model_fields_set:
+        clean_utility = body.utility_type.strip() if body.utility_type else None
+        asset.utility_type = clean_utility or None
+    if "oee_performance_pct" in body.model_fields_set:
+        asset.oee_performance_pct = _validate_optional_pct(body.oee_performance_pct, "OEE Performance %")
+    if "oee_quality_pct" in body.model_fields_set:
+        asset.oee_quality_pct = _validate_optional_pct(body.oee_quality_pct, "OEE Quality %")
+    audit(db, user, "update", "asset", asset.id, f"Updated {asset.code} {asset.name}", organization_id=asset.organization_id)
     db.commit()
     db.refresh(asset)
     return asset_dict(db, asset)
@@ -5782,6 +5870,38 @@ def return_job_part(
             notes="Returned unused material to store",
             organization_id=job.organization_id,
         )
+        if job.status in ("completed", "closed") and job.cost_centre_id:
+            credit_amt = float(jp.qty or 0) * float(jp.unit_cost or 0.0)
+            credit_claim = db.execute(
+                update(m.JobPart)
+                .where(
+                    m.JobPart.id == jp.id,
+                    m.JobPart.status == "returned",
+                    m.JobPart.budget_credited_on_return == False,  # noqa: E712
+                )
+                .values(budget_credited_on_return=True)
+            )
+            if (credit_claim.rowcount or 0) > 0:
+                if credit_amt > 0:
+                    db.execute(
+                        update(m.CostCentre)
+                        .where(m.CostCentre.id == job.cost_centre_id)
+                        .values(
+                            budget_spent=case(
+                                (m.CostCentre.budget_spent >= credit_amt, m.CostCentre.budget_spent - credit_amt),
+                                else_=0.0,
+                            )
+                        )
+                    )
+                audit(
+                    db,
+                    user,
+                    "cost_centre_credit_return",
+                    "cost_centre",
+                    job.cost_centre_id,
+                    f"Credited {credit_amt:.2f} back for returned part #{jp.id} on closed {job.wo_number or f'WO-{job.id}'}",
+                    organization_id=job.organization_id,
+                )
     else:
         _release_genuine_job_part(
             db,
@@ -7995,6 +8115,8 @@ def sop_workflow_action(
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
 
         reason = (payload.get("reason") or "").strip()[:300]
+        if not reason:
+            raise HTTPException(422, "Please provide a reason for rejecting this SOP.")
         if target_rev is not None:
             upd_rev = db.execute(
                 update(m.SOPRevision)
@@ -9419,21 +9541,26 @@ def _compute_oee_metrics(
             )
         ).all()
         downtime = sum(compute_job_downtime_hours(j) for j in jobs)
-        availability = max(0.5, round((operating_window - min(operating_window, downtime)) / operating_window, 3))
-        performance = 0.94  # standard rated speed achievement
-        quality = 0.985  # first-pass yield
+        availability = max(0.0, round((operating_window - min(operating_window, downtime)) / operating_window, 3))
+        raw_perf = getattr(a, "oee_performance_pct", None)
+        raw_qual = getattr(a, "oee_quality_pct", None)
+        perf_pct = float(raw_perf) if raw_perf is not None else 94.0
+        qual_pct = float(raw_qual) if raw_qual is not None else 98.5
+        performance = perf_pct / 100.0
+        quality = qual_pct / 100.0
         oee = round(availability * performance * quality * 100, 1)
+        basis = "recorded" if (raw_perf is not None and raw_qual is not None) else "assumed"
         res.append({
             "asset_id": a.id,
             "asset_name": a.name,
             "code": a.code,
             "criticality": a.criticality,
             "availability_pct": round(availability * 100, 1),
-            "performance_pct": round(performance * 100, 1),
-            "quality_pct": round(quality * 100, 1),
+            "performance_pct": round(perf_pct, 1),
+            "quality_pct": round(qual_pct, 1),
             "oee_pct": oee,
             "downtime_hours": round(downtime, 1),
-            "performance_quality_basis": "assumed",
+            "performance_quality_basis": basis,
         })
     return res
 

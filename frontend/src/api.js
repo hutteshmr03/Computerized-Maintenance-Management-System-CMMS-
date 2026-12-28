@@ -329,9 +329,10 @@ export async function flushOfflineQueue(onProgress) {
   const queue = getOfflineQueue()
   if (!queue.length) return { processed: 0, failed: 0, remaining: 0, discardedOtherUser: 0 }
 
-  const token = getToken()
-  const currentUserId = getCurrentUserId()
-  if (currentUserId === null && !token) {
+  const startToken = getToken()
+  const startTokenUid = parseUserIdFromToken(startToken)
+  const startUserId = getCurrentUserId() ?? startTokenUid
+  if (startUserId === null && !startToken) {
     return { processed: 0, failed: 0, remaining: queue.length, skippedNoUser: true, discardedOtherUser: 0 }
   }
 
@@ -339,13 +340,13 @@ export async function flushOfflineQueue(onProgress) {
   let discardedOtherUser = 0
   for (const item of queue) {
     const itemUid = normalizeUserId(item.user_id)
-    if (currentUserId !== null) {
-      if (itemUid !== null && String(itemUid) === String(currentUserId)) {
+    if (startUserId !== null) {
+      if (itemUid !== null && String(itemUid) === String(startUserId)) {
         ownQueue.push(item)
       } else {
         discardedOtherUser++
       }
-    } else if (token && itemUid === null) {
+    } else if (startToken && itemUid === null) {
       ownQueue.push(item)
     } else {
       discardedOtherUser++
@@ -365,10 +366,33 @@ export async function flushOfflineQueue(onProgress) {
   const remaining = []
 
   for (let i = 0; i < ownQueue.length; i++) {
+    const liveToken = getToken()
+    const liveUserId = getCurrentUserId()
+    const tokenUserId = parseUserIdFromToken(liveToken)
+    const userOrTokenMismatch =
+      !liveToken ||
+      (startUserId === null
+        ? liveUserId !== null || tokenUserId !== null
+        : liveUserId === null ||
+          String(liveUserId) !== String(startUserId) ||
+          (tokenUserId !== null && String(tokenUserId) !== String(startUserId)) ||
+          (startTokenUid !== null && tokenUserId === null))
+    if (userOrTokenMismatch) {
+      const preserved = [...remaining, ...ownQueue.slice(i)]
+      saveOfflineQueue(preserved)
+      emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+      return { processed, failed, remaining: preserved.length, userChanged: true, discardedOtherUser }
+    }
+
     const item = ownQueue[i]
+    const replayUid = normalizeUserId(item.user_id) ?? startUserId
+    const replayHeaders = { 'X-Idempotency-Key': item.id }
+    if (replayUid !== null) {
+      replayHeaders['X-Offline-User-Id'] = String(replayUid)
+    }
     try {
       if (onProgress) onProgress(item)
-      await request(item.method, item.url, item.body, false, true, { 'X-Idempotency-Key': item.id }, true)
+      await request(item.method, item.url, item.body, false, true, replayHeaders, true)
       processed++
     } catch (err) {
       console.warn('Failed to replay offline item', item, err)
@@ -502,4 +526,25 @@ export const api = {
 // Sanitize any pre-existing queued items immediately on module load
 if (typeof localStorage !== 'undefined') {
   getOfflineQueue()
+}
+
+// Clear offline queue & API cache in this tab if another tab logs out
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    try {
+      const hasLastUser = Boolean(localStorage.getItem(LAST_USER_ID_KEY))
+      const loggedOutInOtherTab =
+        (e.key === LAST_USER_ID_KEY && e.newValue === null) ||
+        (e.key === TOKEN_KEY && e.newValue === null && !hasLastUser)
+      if (loggedOutInOtherTab) {
+        if (localStorage.getItem(QUEUE_KEY) && localStorage.getItem(QUEUE_KEY) !== '[]') {
+          localStorage.setItem(QUEUE_KEY, '[]')
+          window.dispatchEvent(new CustomEvent('cmms_queue_change', { detail: { count: 0 } }))
+        }
+        clearApiCache()
+        localStorage.removeItem(USER_ID_KEY)
+        window.dispatchEvent(new CustomEvent('cmms_cross_tab_logout'))
+      }
+    } catch { /* ignore storage errors */ }
+  })
 }

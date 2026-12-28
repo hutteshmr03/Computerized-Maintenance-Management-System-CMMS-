@@ -67,6 +67,7 @@ TENANT_SCOPED_ROUTES = {
     ("POST", "/api/assets"),
     ("GET", "/api/assets/by-code/{code}"),
     ("GET", "/api/assets/{asset_id}"),
+    ("PUT", "/api/assets/{asset_id}"),
     ("GET", "/api/plans"),
     ("GET", "/api/plans/calendar"),
     ("POST", "/api/plans/evaluate-triggers"),
@@ -620,6 +621,7 @@ def test_route_sweep_mutations_reject_org_a_targets(client, two_tenant_fixture):
         ("PUT", f"/api/admin/users/{org_a['user_id']}/status", {"json": {"status": "inactive"}}),
         ("DELETE", f"/api/admin/users/{org_a['user_id']}", {}),
         ("PUT", f"/api/calibrations/{org_a['cal_id']}", {"json": {"result": "fail"}}),
+        ("PUT", f"/api/assets/{org_a['asset_id']}", {"json": {"name": "Hijacked Asset"}}),
         ("PUT", f"/api/breakdowns/{org_a['job_id']}/rca", {"json": {"breakdown_reason": "Tampered"}}),
         # POST actions / creates targeting or referencing ORG-A IDs -> expect 404 or 403
         ("POST", "/api/hierarchy/nodes", {"json": {"name": "Cross Node", "parent_id": org_a["asset_id"], "location_id": org_a["loc_id"]}}),
