@@ -103,6 +103,7 @@ TENANT_SCOPED_ROUTES = {
     ("POST", "/api/warehouses"),
     ("GET", "/api/inventory/stock"),
     ("GET", "/api/inventory/transactions"),
+    ("GET", "/api/inventory/reconciliation"),
     ("POST", "/api/inventory/transfer"),
     ("GET", "/api/spare_parts"),
     ("GET", "/api/parts"),
