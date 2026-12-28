@@ -1081,6 +1081,21 @@ async def offline_sync_idempotency_middleware(request: Request, call_next):
         # Never cache or deduplicate unauthenticated / invalid-token calls
         return await call_next(request)
 
+    offline_uid_hdr = request.headers.get("X-Offline-User-Id")
+    if offline_uid_hdr is not None and offline_uid_hdr.strip() != "":
+        try:
+            claimed_uid = int(offline_uid_hdr.strip())
+        except ValueError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Queued action belongs to a different user."},
+            )
+        if claimed_uid != int(user_id):
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Queued action belongs to a different user."},
+            )
+
     req_bytes = await request.body()
 
     async def _rearm_receive():
@@ -8114,7 +8129,13 @@ def sop_workflow_action(
         elif sop.status != "draft":
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
 
-        reason = (payload.get("reason") or "").strip()[:300]
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = ""
+        elif isinstance(raw_reason, str):
+            reason = raw_reason.strip()[:300]
+        else:
+            raise HTTPException(422, "Please provide a valid text reason for rejecting this SOP.")
         if not reason:
             raise HTTPException(422, "Please provide a reason for rejecting this SOP.")
         if target_rev is not None:

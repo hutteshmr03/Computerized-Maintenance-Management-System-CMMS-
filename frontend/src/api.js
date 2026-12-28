@@ -406,6 +406,25 @@ export async function flushOfflineQueue(onProgress) {
         if (typeof window !== 'undefined' && window.location) window.location.href = '/login'
         return { processed, failed, remaining: preserved.length, authExpired: true, discardedOtherUser }
       }
+      // Treat 409 ownership mismatch as a user mismatch: keep remaining items, stop sync, show toast
+      const isOwnershipMismatch =
+        err?.status === 409 &&
+        (err?.detail === 'Queued action belongs to a different user.' ||
+          (typeof err?.message === 'string' &&
+            err.message.startsWith('Queued action belongs to a different user.')))
+      if (isOwnershipMismatch) {
+        const preserved = [...remaining, ...ownQueue.slice(i)]
+        saveOfflineQueue(preserved)
+        emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+        return {
+          processed,
+          failed,
+          remaining: preserved.length,
+          userChanged: true,
+          ownershipMismatch: true,
+          discardedOtherUser,
+        }
+      }
       // Discard permanent 4xx errors (e.g. 400 Bad Request, 404 Not Found, 422 Unprocessable)
       // Retain network failures and 5xx server errors for background retry
       const isPermanentError = err?.status >= 400 && err?.status < 500 && err?.status !== 408 && err?.status !== 429
@@ -494,6 +513,7 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
     const finalMsg = data?.request_id ? `${baseMsg} (Ref: ${data.request_id})` : baseMsg
     const err = new Error(finalMsg)
     err.status = res.status
+    err.detail = typeof data?.detail === 'string' ? data.detail : undefined
     err.code = data?.code
     err.requestId = data?.request_id
     throw err

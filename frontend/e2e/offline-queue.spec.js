@@ -240,4 +240,56 @@ test.describe('Offline queue hardening', () => {
     expect(jobAfterDiff.action_taken).toBe('Same user replay note')
     await ctx3.close()
   })
+
+  test('flushOfflineQueue stops, preserves all items, and shows toast on 409 ownership mismatch', async ({ browser, request }) => {
+    const { token: adminToken } = await apiLogin(request, ADMIN)
+    const asset = await createTestAsset(request, adminToken, `Offline 409 Asset ${Date.now()}`)
+    const { token: engToken, user: engUser } = await apiLogin(request, ENGINEER)
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+    const mgrHeaders = { Authorization: `Bearer ${mgrToken}` }
+
+    const job = await (await request.post('/api/jobs', {
+      headers: engHeaders,
+      data: { asset_id: asset.id, type: 'repair', title: '409 Ownership Stop WO', priority: 'medium', loto_required: false },
+    })).json()
+    await request.post(`/api/jobs/${job.id}/action/send`, { headers: engHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/approve`, { headers: mgrHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/start`, { headers: engHeaders, data: {} })
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    await uiLogin(page, ENGINEER)
+
+    let requestCount = 0
+    await page.route(`**/api/jobs/${job.id}/work`, async (route) => {
+      requestCount++
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: 'Queued action belongs to a different user.' }),
+      })
+    })
+
+    await page.evaluate(({ jId, eId }) => {
+      localStorage.setItem(
+        'cmms_offline_queue',
+        JSON.stringify([
+          { id: 'item-409-first', method: 'PUT', url: `/api/jobs/${jId}/work`, body: { action_taken: 'First fails 409' }, user_id: eId },
+          { id: 'item-409-second', method: 'PUT', url: `/api/jobs/${jId}/work`, body: { action_taken: 'Second must stay queued' }, user_id: eId },
+        ]),
+      )
+    }, { jId: job.id, eId: engUser.id })
+    await page.evaluate(() => window.dispatchEvent(new Event('cmms_queue_change')))
+
+    await expect(
+      page.locator('.toast', { hasText: 'Offline changes from a different user were discarded.' }),
+    ).toBeVisible({ timeout: 10000 })
+
+    // Only the first request ran; both the 409 item and subsequent item remain queued
+    expect(requestCount).toBe(1)
+    const remainingIds = await page.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]').map((x) => x.id))
+    expect(remainingIds).toEqual(['item-409-first', 'item-409-second'])
+    await ctx.close()
+  })
 })

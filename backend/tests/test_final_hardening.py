@@ -42,6 +42,64 @@ def test_offline_replay_header_rejects_mismatched_user(client):
     assert bad_non_int.json()["detail"] == "Queued action belongs to a different user."
 
 
+def test_offline_idempotency_middleware_rejects_mismatched_header_before_cached_replay(client):
+    """Idempotent replay cache must never mask X-Offline-User-Id mismatch in middleware."""
+    admin = login(client, *DEMO_ADMIN)
+    eng = login(client, *DEMO_ENG)
+    mgr = login(client, *DEMO_MGR)
+    eng_id = client.get("/api/me", headers=eng).json()["id"]
+    mgr_id = client.get("/api/me", headers=mgr).json()["id"]
+    locs = client.get("/api/locations", headers=admin).json()
+    asset = client.post(
+        "/api/assets",
+        headers=admin,
+        json={"name": f"Idem Mismatch {uuid.uuid4().hex[:5]}", "location_id": locs[0]["id"], "requires_calibration": False},
+    ).json()
+
+    idem_key = f"idem-hdr-check-{uuid.uuid4().hex[:8]}"
+    payload = {
+        "asset_id": asset["id"],
+        "title": "Cached offline request",
+        "category": "breakdown",
+        "severity": "medium",
+    }
+
+    # First replay with matching X-Offline-User-Id populates idempotency cache (201)
+    first = client.post(
+        "/api/requests",
+        headers={**eng, "X-Idempotency-Key": idem_key, "X-Offline-User-Id": str(eng_id)},
+        json=payload,
+    )
+    assert first.status_code == 201, first.text
+
+    # Re-sending same token + X-Idempotency-Key + body normally replays cached response (201 + X-Idempotent-Replay)
+    replay_ok = client.post(
+        "/api/requests",
+        headers={**eng, "X-Idempotency-Key": idem_key, "X-Offline-User-Id": str(eng_id)},
+        json=payload,
+    )
+    assert replay_ok.status_code == 201
+    assert replay_ok.headers.get("X-Idempotent-Replay") == "true"
+
+    # With a mismatched or invalid X-Offline-User-Id, middleware must reject BEFORE returning cached replay -> 409
+    replay_mismatch = client.post(
+        "/api/requests",
+        headers={**eng, "X-Idempotency-Key": idem_key, "X-Offline-User-Id": str(mgr_id)},
+        json=payload,
+    )
+    assert replay_mismatch.status_code == 409
+    assert replay_mismatch.json()["detail"] == "Queued action belongs to a different user."
+    assert replay_mismatch.headers.get("X-Idempotent-Replay") is None
+
+    replay_bad_hdr = client.post(
+        "/api/requests",
+        headers={**eng, "X-Idempotency-Key": idem_key, "X-Offline-User-Id": "bad-id"},
+        json=payload,
+    )
+    assert replay_bad_hdr.status_code == 409
+    assert replay_bad_hdr.json()["detail"] == "Queued action belongs to a different user."
+
+
 def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero(client):
     admin = login(client, *DEMO_ADMIN)
     mgr = login(client, *DEMO_MGR)
@@ -188,16 +246,18 @@ def test_sop_reject_requires_non_empty_reason(client):
     ).json()
     sid = sop["id"]
 
-    # Rejecting draft SOP without reason or whitespace-only reason -> 422
+    # Rejecting draft SOP with empty, null, or non-string reasons -> 422 (never 500)
     assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={}).status_code == 422
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": "   "}).status_code == 422
+    for invalid_reason in (5, [], {}, None, "  "):
+        bad_res = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": invalid_reason})
+        assert bad_res.status_code == 422, f"Expected 422 for {invalid_reason!r}, got {bad_res.status_code}: {bad_res.text}"
 
     # Valid reason succeeds -> 200
     ok_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": "Missing torque tolerance"})
     assert ok_rej.status_code == 200
     assert ok_rej.json()["rejection_reason"] == "Missing torque tolerance"
 
-    # Draft revision also enforces non-empty rejection reason -> 422
+    # Draft revision also enforces non-empty string rejection reason -> 422 (never 500)
     assert client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).status_code == 200
     assert client.post(
         f"/api/sops/{sid}/action/approve",
@@ -206,7 +266,13 @@ def test_sop_reject_requires_non_empty_reason(client):
     ).status_code == 200
     rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev_id = rev["revision_id"]
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"revision_id": rev_id, "reason": " "}).status_code == 422
+    for invalid_reason in (5, [], {}, None, "  "):
+        bad_rev_res = client.post(
+            f"/api/sops/{sid}/action/reject",
+            headers=qa,
+            json={"revision_id": rev_id, "reason": invalid_reason},
+        )
+        assert bad_rev_res.status_code == 422, f"Expected 422 on rev for {invalid_reason!r}, got {bad_rev_res.status_code}: {bad_rev_res.text}"
     assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"revision_id": rev_id, "reason": "Need PPE diagram"}).status_code == 200
 
 
