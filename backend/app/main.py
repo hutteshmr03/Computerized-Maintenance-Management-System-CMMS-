@@ -8091,20 +8091,9 @@ def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User =
 
 def _parse_positive_content_rev(payload: dict) -> int:
     raw = payload.get("content_rev")
-    if raw is None or isinstance(raw, bool):
-        raise HTTPException(422, "Valid positive integer content_rev is required.")
-    if isinstance(raw, int):
-        val = raw
-    elif isinstance(raw, str):
-        s = raw.strip()
-        if not s or not s.isdigit():
-            raise HTTPException(422, "Valid positive integer content_rev is required.")
-        val = int(s)
-    else:
-        raise HTTPException(422, "Valid positive integer content_rev is required.")
-    if val < 1:
-        raise HTTPException(422, "Valid positive integer content_rev is required.")
-    return val
+    if type(raw) is int and raw > 0:
+        return raw
+    raise HTTPException(422, "Valid positive integer content_rev is required.")
 
 
 @app.post("/api/sops/{sop_id}/action/{action}")

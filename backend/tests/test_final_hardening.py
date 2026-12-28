@@ -1145,32 +1145,46 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     with SessionLocal() as db:
         esig_before = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count()
 
-    # Missing or invalid content_rev -> 422 before esig on both approve & reject
-    for bad_payload in (
-        {"signature_password": DEMO_QA[1], "signature_meaning": "Missing content_rev"},
-        {"content_rev": None, "signature_password": DEMO_QA[1], "signature_meaning": "Null content_rev"},
-        {"content_rev": 0, "signature_password": DEMO_QA[1], "signature_meaning": "Zero content_rev"},
-        {"content_rev": -2, "signature_password": DEMO_QA[1], "signature_meaning": "Neg content_rev"},
-        {"content_rev": "abc", "signature_password": DEMO_QA[1], "signature_meaning": "Bad str content_rev"},
-        {"content_rev": 1.5, "signature_password": DEMO_QA[1], "signature_meaning": "Float content_rev"},
-        {"content_rev": True, "signature_password": DEMO_QA[1], "signature_meaning": "Bool content_rev"},
-    ):
+    # Missing or non-strictly-positive-integer content_rev -> 422 before esig on SOP approve & reject
+    invalid_crevs = [
+        None,
+        True,
+        False,
+        0,
+        -1,
+        -2,
+        1.0,
+        1.5,
+        "1",
+        " 2 ",
+        "²",
+        "",
+        "abc",
+        [],
+        [1],
+        {},
+        {"v": 1},
+    ]
+    bad_approve_payloads = [{"signature_password": DEMO_QA[1], "signature_meaning": "Missing crev"}] + [
+        {"content_rev": v, "signature_password": DEMO_QA[1], "signature_meaning": f"Invalid crev {v!r}"}
+        for v in invalid_crevs
+    ]
+    for bad_payload in bad_approve_payloads:
         r_bad = client.post(f"/api/sops/{sid}/action/approve", headers=qa, json=bad_payload)
-        assert r_bad.status_code == 422, f"Expected 422 for {bad_payload}: {r_bad.status_code} {r_bad.text}"
+        assert r_bad.status_code == 422, f"Expected 422 for {bad_payload!r}: {r_bad.status_code} {r_bad.text}"
 
-    for bad_rej in (
-        {"reason": "Missing crev"},
-        {"content_rev": 0, "reason": "Zero crev"},
-        {"content_rev": -1, "reason": "Neg crev"},
-        {"content_rev": "xyz", "reason": "Bad str"},
-        {"content_rev": 1.5, "reason": "Float"},
-        {"content_rev": False, "reason": "Bool"},
-    ):
+    bad_reject_payloads = [{"reason": "Missing crev"}] + [
+        {"content_rev": v, "reason": f"Invalid crev {v!r}"}
+        for v in invalid_crevs
+    ]
+    for bad_rej in bad_reject_payloads:
         r_bad_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json=bad_rej)
-        assert r_bad_rej.status_code == 422, f"Expected 422 on reject for {bad_rej}: {r_bad_rej.status_code} {r_bad_rej.text}"
+        assert r_bad_rej.status_code == 422, f"Expected 422 on reject for {bad_rej!r}: {r_bad_rej.status_code} {r_bad_rej.text}"
 
     with SessionLocal() as db:
         assert db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count() == esig_before
+        assert db.get(m.SOPDocument, sid).status == "draft"
+        assert db.get(m.SOPDocument, sid).content_rev == 2
 
     # Approve with stale content_rev=1 -> 409 before esig (no esig recorded, stays draft)
     stale_app = client.post(
@@ -1205,7 +1219,7 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     assert ok_app.status_code == 200, ok_app.text
     assert ok_app.json()["status"] == "approved"
 
-    # 2. Draft Revision: test missing/invalid (422), stale (409), matching (200) for both approve & reject
+    # 2. Draft Revision: test missing/invalid (422) for every invalid type, stale (409), matching (200) for both approve & reject
     rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev_id = rev["revision_id"]
     listed2 = next(x for x in client.get("/api/sops", headers=qa).json() if x["id"] == sid)
@@ -1213,16 +1227,21 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     edit_r = client.put(f"/api/sops/{sid}/revisions/{rev_id}", headers=eng, json={"title": "Rev v1.1 Edited"}).json()
     assert edit_r["content_rev"] == 2
 
-    assert client.post(
-        f"/api/sops/{sid}/action/approve",
-        headers=qa,
-        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Missing rev crev"},
-    ).status_code == 422
-    assert client.post(
-        f"/api/sops/{sid}/action/reject",
-        headers=qa,
-        json={"revision_id": rev_id, "reason": "Missing rev crev"},
-    ).status_code == 422
+    with SessionLocal() as db:
+        esig_rev_before = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count()
+
+    for bad_rev_app in [{"revision_id": rev_id, **p} for p in bad_approve_payloads]:
+        r_rev_bad = client.post(f"/api/sops/{sid}/action/approve", headers=qa, json=bad_rev_app)
+        assert r_rev_bad.status_code == 422, f"Expected 422 on rev approve for {bad_rev_app!r}: {r_rev_bad.status_code} {r_rev_bad.text}"
+
+    for bad_rev_rej in [{"revision_id": rev_id, **p} for p in bad_reject_payloads]:
+        r_rev_bad_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json=bad_rev_rej)
+        assert r_rev_bad_rej.status_code == 422, f"Expected 422 on rev reject for {bad_rev_rej!r}: {r_rev_bad_rej.status_code} {r_rev_bad_rej.text}"
+
+    with SessionLocal() as db:
+        assert db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count() == esig_rev_before
+        assert db.get(m.SOPRevision, rev_id).status == "draft"
+        assert db.get(m.SOPRevision, rev_id).content_rev == 2
     assert client.post(
         f"/api/sops/{sid}/action/reject",
         headers=qa,
