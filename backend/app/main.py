@@ -1932,8 +1932,16 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
         if job.status == "created":
             acts += ["send", "edit"]
 
+    # External Contractor: can start approved assigned jobs and submit in-progress work for review
+    elif role == "contractor":
+        if job.contractor_id == user.id:
+            if job.status == "approved":
+                acts.append("start")
+            elif job.status == "in_progress":
+                acts.append("review")
+
     # Dynamic custom roles and customized Admin with assigned work order privileges
-    if not acts and role not in ("super_admin", "maintenance_manager", "maintenance_engineer", "technician", "production_manager") and (role != "admin" or "*" not in perms_set):
+    if not acts and role not in ("super_admin", "maintenance_manager", "maintenance_engineer", "technician", "production_manager", "contractor") and (role != "admin" or "*" not in perms_set):
         job_perm_keys = ("*", "job.work", "job.create", "job.plan", "job.send", "job.approve", "job.decide", "job.start", "job.review", "job.close")
         if any(p in perms_set for p in job_perm_keys):
             if job.status == "created":
@@ -1980,6 +1988,63 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
     return acts
 
 
+def _assert_job_access(user: m.User, job: m.Job | None) -> m.Job:
+    """Enforce org isolation and restrict contractor users to jobs where contractor_id == user.id."""
+    assert_same_tenant(user, job)
+    if user.role == "contractor" and job.contractor_id != user.id:
+        raise HTTPException(404, "Resource not found.")
+    return job
+
+
+def _job_scope(query, user: m.User):
+    """Apply tenant_scope and contractor isolation on a Job query."""
+    q = tenant_scope(query, m.Job, user)
+    if user.role == "contractor":
+        q = q.where(m.Job.contractor_id == user.id)
+    return q
+
+
+def _contractor_own_job_ids(db: Session, user: m.User) -> list[int]:
+    """Return job IDs owned by a contractor user within their tenant."""
+    return list(db.scalars(_job_scope(select(m.Job.id), user)).all())
+
+
+def _contractor_allowed_assignee_ids(db: Session, user: m.User) -> set[int]:
+    """Return user IDs of the contractor and assignees on the contractor's own jobs."""
+    own_jobs = db.scalars(_job_scope(select(m.Job), user)).all()
+    allowed: set[int] = {user.id}
+    own_job_ids: list[int] = []
+    for j in own_jobs:
+        own_job_ids.append(j.id)
+        if j.assigned_to:
+            allowed.add(j.assigned_to)
+        if j.contractor_id:
+            allowed.add(j.contractor_id)
+    if own_job_ids:
+        for uid in db.scalars(
+            select(m.WorkOrderAssignment.user_id).where(m.WorkOrderAssignment.job_id.in_(own_job_ids))
+        ).all():
+            if uid:
+                allowed.add(uid)
+    return allowed
+
+
+def _require_any_perm(user: m.User, db: Session, *permissions: str) -> None:
+    """Imperative permission check matching security.require_any (403 on missing permission)."""
+    if user.role == "super_admin":
+        return
+    perms = set(get_user_permissions(user, db))
+    if "*" in perms:
+        return
+    for perm in permissions:
+        if perm in perms:
+            return
+    raise HTTPException(
+        403,
+        f"Your role ({user.role}) is not allowed to perform action: {' or '.join(permissions)}.",
+    )
+
+
 def _job_parts_cost(job: m.Job) -> float:
     """Sum qty * unit_cost for non-returned parts on a work order."""
     return sum(
@@ -2024,6 +2089,22 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         for l in sorted(job.loto_steps, key=lambda x: x.step_number)
     ]
 
+    is_contractor = user.role == "contractor"
+    assignee_ids = {user.id}
+    if job.assigned_to:
+        assignee_ids.add(job.assigned_to)
+    if job.contractor_id:
+        assignee_ids.add(job.contractor_id)
+    assignment_rows = db.scalars(
+        select(m.WorkOrderAssignment)
+        .options(joinedload(m.WorkOrderAssignment.user))
+        .where(m.WorkOrderAssignment.job_id == job.id)
+        .order_by(m.WorkOrderAssignment.id.asc())
+    ).all()
+    for a in assignment_rows:
+        if a.user_id:
+            assignee_ids.add(a.user_id)
+
     return {
         "id": job.id,
         "wo_number": job.wo_number or f"WO-{job.created_at.year}-{job.id:04d}",
@@ -2067,11 +2148,11 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "rejection_reason": job.rejection_reason,
         "warranty": job.warranty_at_creation,
         "sla_breached": job.sla_breached,
-        "created_by": user_name(db, job.created_by),
-        "created_by_id": job.created_by,
+        "created_by": "" if is_contractor else user_name(db, job.created_by),
+        "created_by_id": None if is_contractor else job.created_by,
         "assigned_to": job.assigned_to,
         "assigned_to_name": user_name(db, job.assigned_to),
-        "assigned_by_id": getattr(job, "assigned_by_id", None),
+        "assigned_by_id": None if is_contractor else getattr(job, "assigned_by_id", None),
         "contractor_id": job.contractor_id,
         "contractor_name": user_name(db, job.contractor_id),
         "created_at": job.created_at.isoformat(),
@@ -2079,7 +2160,7 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "end_time": job.end_time.isoformat() if job.end_time else None,
         "loto_required": job.loto_required,
         "loto_signed": job.loto_signed,
-        "loto_signed_by": job.loto_signed_by,
+        "loto_signed_by": (job.loto_signed_by if (not is_contractor or job.loto_signed_by == user.name) else ""),
         "loto_signed_at": job.loto_signed_at.isoformat() if job.loto_signed_at else None,
         "loto_pending": loto_pending,
         "loto_steps": loto_steps_data,
@@ -2120,33 +2201,37 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
         "root_cause_analysis": getattr(job, "root_cause_analysis", "") or "",
         "corrective_action": getattr(job, "corrective_action", "") or "",
         "preventive_action": getattr(job, "preventive_action", "") or "",
-        "production_confirmed_by": getattr(job, "production_confirmed_by", "") or "",
+        "production_confirmed_by": "" if is_contractor else (getattr(job, "production_confirmed_by", "") or ""),
         "production_confirmed_at": job.production_confirmed_at.isoformat() if getattr(job, "production_confirmed_at", None) else None,
         "assignments": [
             {
                 "id": a.id,
+                "job_id": a.job_id,
                 "user_id": a.user_id,
                 "user_name": a.user.name if a.user else user_name(db, a.user_id),
                 "role_in_job": a.role_in_job,
                 "shift_id": a.shift_id,
-                "assigned_by": a.assigned_by,
+                "assigned_by": "" if is_contractor else a.assigned_by,
                 "assigned_at": a.assigned_at.isoformat() if a.assigned_at else None,
                 "notes": a.notes,
             }
-            for a in db.scalars(
-                select(m.WorkOrderAssignment)
-                .options(joinedload(m.WorkOrderAssignment.user))
-                .where(m.WorkOrderAssignment.job_id == job.id)
-                .order_by(m.WorkOrderAssignment.id.asc())
-            ).all()
+            for a in assignment_rows
         ],
         "electronic_signatures": [
             {
                 "id": es.id,
                 "action": es.action,
                 "meaning": es.meaning,
-                "signer_name": es.signer_name,
-                "signer_email": es.signer_email,
+                "signer_name": (
+                    es.signer_name
+                    if (not is_contractor or es.signer_user_id in assignee_ids)
+                    else "Internal Verifier"
+                ),
+                "signer_email": (
+                    es.signer_email
+                    if (not is_contractor or es.signer_user_id == user.id)
+                    else ""
+                ),
                 "signer_role": es.signer_role,
                 "signature_hash": es.signature_hash,
                 "notes": es.notes,
@@ -2451,6 +2536,18 @@ def list_users(
     user: m.User = Depends(current_user),
 ):
     stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
+    if user.role == "contractor":
+        allowed_uids = _contractor_allowed_assignee_ids(db, user)
+        stmt = stmt.where(m.User.id.in_(allowed_uids))
+        rows = paginate(stmt, db, response, limit, offset, endpoint="/api/users")
+        return [
+            {
+                "id": u.id,
+                "name": u.name,
+                "role": u.role,
+            }
+            for u in rows
+        ]
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/users")
     user_perms = set(get_user_permissions(user, db))
     can_view_full = user.role == "super_admin" or "*" in user_perms or "user.view" in user_perms
@@ -2993,7 +3090,10 @@ def asset_detail(asset_id: int, db: Session = Depends(get_db), user: m.User = De
     history = db.scalars(
         select(m.LocationHistory).where(m.LocationHistory.asset_id == a.id).order_by(m.LocationHistory.moved_at.desc())
     )
-    jobs = db.scalars(select(m.Job).where(m.Job.asset_id == a.id).order_by(m.Job.created_at.desc()))
+    jobs_stmt = select(m.Job).where(m.Job.asset_id == a.id).order_by(m.Job.created_at.desc())
+    if user.role == "contractor":
+        jobs_stmt = jobs_stmt.where(m.Job.contractor_id == user.id)
+    jobs = db.scalars(jobs_stmt)
     pending = db.scalar(select(m.Transfer).where(m.Transfer.asset_id == a.id, m.Transfer.status == "pending"))
 
     # Parents hierarchy breadcrumbs
@@ -3787,9 +3887,8 @@ def get_plan_history(plan_id: int, db: Session = Depends(get_db), user: m.User =
     """SCR-025 / URS-023: PM execution history and checklist completion for a specific plan."""
     plan = load_in_tenant(db, m.MaintenancePlan, plan_id, user)
     wos = db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job).options(selectinload(m.Job.checklists)).where(m.Job.plan_id == plan.id),
-            m.Job,
             user,
         ).order_by(m.Job.created_at.desc())
     ).all()
@@ -3816,9 +3915,8 @@ def get_asset_pm_history(asset_id: int, db: Session = Depends(get_db), user: m.U
     """URS-023: Equipment-wise PM history and compliance summary."""
     asset = load_in_tenant(db, m.Asset, asset_id, user)
     wos = db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job).options(selectinload(m.Job.checklists)).where(m.Job.asset_id == asset.id, m.Job.type == "scheduled"),
-            m.Job,
             user,
         ).order_by(m.Job.created_at.desc())
     ).all()
@@ -3959,7 +4057,7 @@ def list_jobs(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).options(
             joinedload(m.Job.asset).joinedload(m.Asset.location),
             joinedload(m.Job.cost_centre),
@@ -3967,12 +4065,8 @@ def list_jobs(
             selectinload(m.Job.checklists),
             selectinload(m.Job.loto_steps),
         ),
-        m.Job,
         user,
     ).order_by(m.Job.created_at.desc())
-    # Contractors only see their assigned work orders
-    if user.role == "contractor":
-        stmt = stmt.where(m.Job.contractor_id == user.id)
 
     if status:
         stmt = stmt.where(m.Job.status == status)
@@ -3997,7 +4091,7 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
     columns = ["created", "planned", "sent_for_approval", "approved", "in_progress", "review", "closed"]
     board = {col: [] for col in columns}
 
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).options(
             joinedload(m.Job.asset).joinedload(m.Asset.location),
             joinedload(m.Job.cost_centre),
@@ -4005,11 +4099,8 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
             selectinload(m.Job.checklists),
             selectinload(m.Job.loto_steps),
         ),
-        m.Job,
         user,
     ).order_by(m.Job.created_at.desc())
-    if user.role == "contractor":
-        stmt = stmt.where(m.Job.contractor_id == user.id)
 
     for j in db.scalars(stmt).unique():
         if j.status in ("completed", "closed"):
@@ -4027,9 +4118,8 @@ def get_kanban_board(db: Session = Depends(get_db), user: m.User = Depends(curre
 @app.get("/api/jobs/gantt")
 def get_gantt_schedule(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     """Timeline data for drag-and-drop Gantt scheduler."""
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).where(m.Job.status.in_(OPEN_STATES)),
-        m.Job,
         user,
     ).order_by(m.Job.due_date)
     items = []
@@ -4058,10 +4148,12 @@ def reschedule_job(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.plan")),
+    user: m.User = Depends(current_user),
 ):
     """Drag-to-reschedule endpoint for Gantt view."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.plan")
     if "assigned_to" in body and body["assigned_to"]:
         load_in_tenant(db, m.User, int(body["assigned_to"]), user)
     start_val = body.get("scheduled_start") or body.get("start")
@@ -4172,7 +4264,7 @@ def get_job_detail(job_id: int, db: Session = Depends(get_db), user: m.User = De
         .where(m.Job.id == job_id)
     )
     job = db.scalar(stmt)
-    assert_same_tenant(user, job)
+    _assert_job_access(user, job)
     return job_dict(db, job, user)
 
 
@@ -4181,9 +4273,11 @@ def patch_job(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require_any("job.create", "job.approve")),
+    user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.create", "job.approve")
     perms = set(get_user_permissions(user, db))
     can_approve = user.role == "super_admin" or "*" in perms or "job.approve" in perms or "job.decide" in perms
     if job.created_by != user.id and not can_approve:
@@ -4210,10 +4304,12 @@ def sign_loto_permit(
     job_id: int,
     body: dict | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.loto_sign")),
+    user: m.User = Depends(current_user),
 ):
     """Mandatory safety permit sign-off. Technicians verify each physical lockout with 21 CFR Part 11 e-signature."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.loto_sign")
     esig = verify_and_record_esig(
         db,
         user,
@@ -4256,10 +4352,12 @@ def toggle_checklist_step(
     step_id: int,
     body: dict | None = None,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
     payload = body or {}
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
     if job.status in ("completed", "closed", "rejected", "cancelled"):
         raise HTTPException(409, "This work order is closed; its checklist can no longer be changed.")
     step = load_in_tenant(db, m.WorkOrderChecklist, step_id, user)
@@ -4314,6 +4412,7 @@ def perform_job_action(
     user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
 
     req_perms = ACTION_PERMS.get(action)
     user_perms = set(get_user_permissions(user, db))
@@ -4621,9 +4720,11 @@ def assign_job_direct(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("workforce.dispatch")),
+    user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "workforce.dispatch")
     if job.status in ("completed", "closed", "rejected", "cancelled"):
         raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
 
@@ -4809,6 +4910,8 @@ def list_technicians(
     if shift_id:
         load_in_tenant(db, m.Shift, shift_id, user)
     target_job = load_in_tenant(db, m.Job, job_id, user) if job_id else None
+    if target_job is not None:
+        _assert_job_access(user, target_job)
 
     profiles = db.scalars(
         tenant_scope(
@@ -4967,7 +5070,9 @@ class AssignmentIn(BaseModel):
 
 @app.get("/api/jobs/{job_id}/assignments")
 def list_job_assignments(job_id: int, db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    load_in_tenant(db, m.Job, job_id, user)
+    job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    is_contractor = user.role == "contractor"
     rows = db.scalars(
         tenant_scope(
             select(m.WorkOrderAssignment)
@@ -4985,7 +5090,7 @@ def list_job_assignments(job_id: int, db: Session = Depends(get_db), user: m.Use
             "user_name": a.user.name if a.user else user_name(db, a.user_id),
             "role_in_job": a.role_in_job,
             "shift_id": a.shift_id,
-            "assigned_by": a.assigned_by,
+            "assigned_by": "" if is_contractor else a.assigned_by,
             "assigned_at": a.assigned_at.isoformat() if a.assigned_at else None,
             "notes": a.notes,
         }
@@ -4998,10 +5103,12 @@ def assign_technician_to_job(
     job_id: int,
     body: AssignmentIn,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("workforce.dispatch")),
+    user: m.User = Depends(current_user),
 ):
     """SCR-035 / TC-005: Assign technician(s) to Work Order with shift tracking and instant notification."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "workforce.dispatch")
     if job.status in ("completed", "closed", "rejected", "cancelled"):
         raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
     tech_user = _load_assignable_user(db, body.user_id, user)
@@ -5054,9 +5161,10 @@ def remove_job_assignment(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
+    job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
     if user.role not in ("admin", "super_admin", "maintenance_manager", "plant_head", "maintenance_engineer"):
         raise HTTPException(403, "Not authorized to modify assignments.")
-    load_in_tenant(db, m.Job, job_id, user)
     row = load_in_tenant(db, m.WorkOrderAssignment, assign_id, user)
     if row.job_id == job_id:
         db.delete(row)
@@ -5070,9 +5178,11 @@ def update_work_details(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
     if job.status not in ("in_progress", "review"):
         raise HTTPException(409, "This work order is closed and cannot be edited.")
 
@@ -5235,9 +5345,11 @@ def add_job_part(
     job_id: int,
     body: dict,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
     part_id = int(body["part_id"])
     qty = int(body.get("qty", 1))
     if qty <= 0:
@@ -5308,9 +5420,11 @@ def remove_job_part(
     job_id: int,
     jp_id: int,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
-    load_in_tenant(db, m.Job, job_id, user)
+    job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
     if jp.job_id == job_id:
         if getattr(jp, "status", "reserved") == "reserved" and getattr(jp, "warehouse_id", None):
@@ -5356,10 +5470,12 @@ def return_job_part(
     job_id: int,
     jp_id: int,
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
     """Return reserved or issued spare parts back to warehouse store (SCR-031)."""
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
     if jp.job_id != job_id:
         raise HTTPException(404, "Work order part allocation not found.")
@@ -5431,9 +5547,11 @@ def upload_job_photo(
     file: UploadFile = File(...),
     note: str = Form(""),
     db: Session = Depends(get_db),
-    user: m.User = Depends(require("job.work")),
+    user: m.User = Depends(current_user),
 ):
     job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+    _require_any_perm(user, db, "job.work")
 
     filename, _ = save_validated_upload(file, f"wo_{job.id}", PHOTO_EXTENSIONS)
 
@@ -5595,8 +5713,14 @@ def list_inventory_transactions(
         stmt = stmt.where(m.InventoryTransaction.part_id == part_id)
     if tx_type and tx_type != "all":
         stmt = stmt.where(m.InventoryTransaction.tx_type == tx_type)
+    if user.role == "contractor":
+        own_job_ids = _contractor_own_job_ids(db, user)
+        if not own_job_ids:
+            return []
+        stmt = stmt.where(m.InventoryTransaction.job_id.in_(own_job_ids))
 
     txs = paginate(stmt, db, response, limit, offset, default=500, endpoint="/api/inventory/transactions")
+    is_contractor = user.role == "contractor"
     return [
         {
             "id": t.id,
@@ -5612,7 +5736,7 @@ def list_inventory_transactions(
             "job_id": t.job_id,
             "reference": t.reference,
             "notes": t.notes,
-            "performed_by": t.performed_by,
+            "performed_by": (t.performed_by if (not is_contractor or t.performed_by == user.name) else ""),
             "created_at": t.created_at.isoformat() if t.created_at else None,
         }
         for t in txs
@@ -7350,6 +7474,15 @@ def list_electronic_signatures(
         stmt = stmt.where(m.ElectronicSignature.entity_id == entity_id)
     if action:
         stmt = stmt.where(m.ElectronicSignature.action == action)
+    is_contractor = user.role == "contractor"
+    if is_contractor:
+        own_job_ids = _contractor_own_job_ids(db, user)
+        if not own_job_ids:
+            return []
+        stmt = stmt.where(
+            m.ElectronicSignature.entity_type == "job",
+            m.ElectronicSignature.entity_id.in_(own_job_ids),
+        )
     rows = paginate(stmt, db, response, limit, offset, default=500, endpoint="/api/signatures")
     return [
         {
@@ -7358,9 +7491,9 @@ def list_electronic_signatures(
             "entity_id": es.entity_id,
             "action": es.action,
             "meaning": es.meaning,
-            "signer_user_id": es.signer_user_id,
-            "signer_name": es.signer_name,
-            "signer_email": es.signer_email,
+            "signer_user_id": es.signer_user_id if (not is_contractor or es.signer_user_id == user.id) else None,
+            "signer_name": es.signer_name if (not is_contractor or es.signer_user_id == user.id) else "Internal Verifier",
+            "signer_email": es.signer_email if (not is_contractor or es.signer_user_id == user.id) else "",
             "signer_role": es.signer_role,
             "auth_method": es.auth_method,
             "signature_hash": es.signature_hash,
@@ -8436,6 +8569,8 @@ def _compute_en13306_kpis(
     def _scope(q, model):
         if organization_id is not None:
             return q.where(model.organization_id == int(organization_id))
+        if model is m.Job and user is not None:
+            return _job_scope(q, user)
         return tenant_scope(q, model, user)
 
     completed_jobs = db.scalars(
@@ -8533,6 +8668,8 @@ def _compute_oee_metrics(
     def _scope(q, model):
         if organization_id is not None:
             return q.where(model.organization_id == int(organization_id))
+        if model is m.Job and user is not None:
+            return _job_scope(q, user)
         return tenant_scope(q, model, user)
 
     assets = db.scalars(_scope(select(m.Asset).where(m.Asset.tier.in_(["asset", "system"])), m.Asset)).all()
@@ -8582,14 +8719,13 @@ def get_failure_frequency_heatmap(year: int | None = None, db: Session = Depends
     y = year or utcnow().year
     y_start, y_end = datetime(y, 1, 1), datetime(y + 1, 1, 1)
     repairs = db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job).where(
                 m.Job.type == "repair",
                 m.Job.status.in_(["completed", "closed"]),
                 m.Job.created_at >= y_start,
                 m.Job.created_at < y_end,
             ),
-            m.Job,
             user,
         ).order_by(m.Job.id)
     ).all()
@@ -8634,13 +8770,12 @@ def get_downtime_report(asset_id: int | None = None, year: int | None = None, db
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     monthly = {m_name: {"month": m_name, "repair": 0.0, "scheduled": 0.0, "total": 0.0} for m_name in months}
 
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).where(
             m.Job.status.in_(["completed", "closed"]),
             m.Job.created_at >= y_start,
             m.Job.created_at < y_end,
         ),
-        m.Job,
         user,
     )
     if asset_id:
@@ -8680,14 +8815,13 @@ def get_mtbf_report(asset_id: int | None = None, year: int | None = None, db: Se
     end_window = min(now, datetime(y, 12, 31, 23, 59, 59))
     elapsed_hours = max(1.0, (end_window - start_of_year).total_seconds() / 3600)
 
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).where(
             m.Job.type == "repair",
             m.Job.status.in_(["completed", "closed"]),
             m.Job.created_at >= start_of_year,
             m.Job.created_at < next_year_start,
         ),
-        m.Job,
         user,
     )
     if asset_id:
@@ -8736,6 +8870,8 @@ def _compute_breakdown_analysis(
     def _scope(q, model):
         if organization_id is not None:
             return q.where(model.organization_id == int(organization_id))
+        if model is m.Job and user is not None:
+            return _job_scope(q, user)
         return tenant_scope(q, model, user)
 
     if asset_id is not None:
@@ -9059,13 +9195,12 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     m_start = datetime(cur_year, cur_month, 1)
     m_end = datetime(cur_year + 1, 1, 1) if cur_month == 12 else datetime(cur_year, cur_month + 1, 1)
     month_jobs = db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job).where(
                 m.Job.status.in_(["completed", "closed"]),
                 m.Job.created_at >= m_start,
                 m.Job.created_at < m_end,
             ),
-            m.Job,
             user,
         )
     ).all()
@@ -9074,7 +9209,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
         for j in month_jobs
     )
 
-    open_jobs = db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)).all()
+    open_jobs = db.scalars(_job_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), user)).all()
     closed_jobs_month = len(month_jobs)
     warranty_month = sum(1 for j in month_jobs if j.warranty_at_creation)
     breakdown_month = sum(1 for j in month_jobs if j.type == "repair")
@@ -9082,7 +9217,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     # Manager view specific
     pending_approvals = [
         job_dict(db, j, user)
-        for j in db.scalars(tenant_scope(select(m.Job).where(m.Job.status.in_(["sent_for_approval", "review"])), m.Job, user).order_by(m.Job.created_at))
+        for j in db.scalars(_job_scope(select(m.Job).where(m.Job.status.in_(["sent_for_approval", "review"])), user).order_by(m.Job.created_at))
     ]
     pending_transfers = db.scalar(tenant_scope(select(func.count(m.Transfer.id)).where(m.Transfer.status == "pending"), m.Transfer, user)) or 0
 
@@ -9090,12 +9225,12 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     due_soon = [
         job_dict(db, j, user)
         for j in db.scalars(
-            tenant_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES), m.Job.due_date <= ten_days), m.Job, user).order_by(m.Job.due_date)
+            _job_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES), m.Job.due_date <= ten_days), user).order_by(m.Job.due_date)
         )
     ]
     ongoing = [
         job_dict(db, j, user)
-        for j in db.scalars(tenant_scope(select(m.Job).where(m.Job.status == "in_progress"), m.Job, user).order_by(m.Job.start_time.desc()))
+        for j in db.scalars(_job_scope(select(m.Job).where(m.Job.status == "in_progress"), user).order_by(m.Job.start_time.desc()))
     ]
 
     parts_all = list_spare_parts(db, user)
@@ -9105,12 +9240,11 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     my_tasks = [
         job_dict(db, j, user)
         for j in db.scalars(
-            tenant_scope(
+            _job_scope(
                 select(m.Job).where(
                     or_(m.Job.assigned_to == user.id, m.Job.contractor_id == user.id),
                     m.Job.status.in_(OPEN_STATES),
                 ),
-                m.Job,
                 user,
             ).order_by(m.Job.priority, m.Job.due_date)
         )
@@ -9121,27 +9255,25 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     # Equipment status distribution for donut chart
     all_assets = db.scalars(tenant_scope(select(m.Asset), m.Asset, user)).all()
     bd_asset_ids = set(db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job.asset_id).where(
                 or_(m.Job.din_type == "repair", m.Job.type == "repair"),
                 m.Job.status.in_(["in_progress", "approved"]),
             ),
-            m.Job,
             user,
         )
     ).all())
     pm_asset_ids = set(db.scalars(
-        tenant_scope(
+        _job_scope(
             select(m.Job.asset_id).where(
                 or_(m.Job.din_type.in_(["inspection", "servicing"]), m.Job.type == "scheduled"),
                 m.Job.status.in_(OPEN_STATES),
             ),
-            m.Job,
             user,
         )
     ).all()) - bd_asset_ids
     maint_asset_ids = set(db.scalars(
-        tenant_scope(select(m.Job.asset_id).where(m.Job.status.in_(OPEN_STATES)), m.Job, user)
+        _job_scope(select(m.Job.asset_id).where(m.Job.status.in_(OPEN_STATES)), user)
     ).all()) - bd_asset_ids - pm_asset_ids
 
     total_assets = len(all_assets)
@@ -9161,7 +9293,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     # Recent 8 jobs
     recent_jobs = [
         job_dict(db, j, user)
-        for j in db.scalars(tenant_scope(select(m.Job), m.Job, user).order_by(m.Job.created_at.desc()).limit(8))
+        for j in db.scalars(_job_scope(select(m.Job), user).order_by(m.Job.created_at.desc()).limit(8))
     ]
 
     return {
@@ -9314,13 +9446,32 @@ def get_notifications(
     user: m.User = Depends(current_user),
 ):
     base_stmt = tenant_scope(select(m.Notification).where(m.Notification.user_id == user.id), m.Notification, user)
-    unread = db.scalar(
-        tenant_scope(
-            select(func.count(m.Notification.id)).where(m.Notification.user_id == user.id, m.Notification.read == False),  # noqa: E712
-            m.Notification,
-            user,
-        )
-    ) or 0
+    unread_stmt = tenant_scope(
+        select(func.count(m.Notification.id)).where(m.Notification.user_id == user.id, m.Notification.read == False),  # noqa: E712
+        m.Notification,
+        user,
+    )
+    if user.role == "contractor":
+        all_user_notes = db.scalars(base_stmt).all()
+        job_link_re = re.compile(r"^/(?:jobs|breakdowns)/(\d+)(?:[/?#]|$)")
+        ref_job_ids: set[int] = set()
+        parsed_links: list[tuple[int, int]] = []
+        for n in all_user_notes:
+            match = job_link_re.match((n.link or "").strip())
+            if match:
+                jid = int(match.group(1))
+                ref_job_ids.add(jid)
+                parsed_links.append((n.id, jid))
+        if parsed_links:
+            allowed_job_ids = set(
+                db.scalars(_job_scope(select(m.Job.id).where(m.Job.id.in_(ref_job_ids)), user)).all()
+            )
+            blocked_ids = [nid for nid, jid in parsed_links if jid not in allowed_job_ids]
+            if blocked_ids:
+                base_stmt = base_stmt.where(m.Notification.id.notin_(blocked_ids))
+                unread_stmt = unread_stmt.where(m.Notification.id.notin_(blocked_ids))
+
+    unread = db.scalar(unread_stmt) or 0
     notes = paginate(
         base_stmt.order_by(m.Notification.created_at.desc()),
         db,
@@ -9519,12 +9670,11 @@ def get_calibration(
 def get_live_downtime(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
     now = utcnow()
     # Assets currently in breakdown (open repair jobs with status in_progress or approved)
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job).where(
             or_(m.Job.din_type == "repair", m.Job.type == "repair"),
             m.Job.status.in_(["in_progress", "approved"]),
         ),
-        m.Job,
         user,
     ).order_by(m.Job.created_at.asc())
     jobs = db.scalars(stmt).all()
@@ -9628,6 +9778,14 @@ def list_maintenance_requests(
         m.MaintenanceRequest,
         user,
     ).order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
+    if user.role == "contractor":
+        own_job_ids = _contractor_own_job_ids(db, user)
+        if own_job_ids:
+            stmt = stmt.where(
+                or_(m.MaintenanceRequest.requested_by == user.id, m.MaintenanceRequest.job_id.in_(own_job_ids))
+            )
+        else:
+            stmt = stmt.where(m.MaintenanceRequest.requested_by == user.id)
     if status and status != "all":
         stmt = stmt.where(m.MaintenanceRequest.status == status)
     if asset_id:
@@ -9690,6 +9848,10 @@ def get_maintenance_request(
     user: m.User = Depends(current_user),
 ):
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
+    if user.role == "contractor" and req.requested_by != user.id:
+        own_job_ids = set(_contractor_own_job_ids(db, user))
+        if not req.job_id or req.job_id not in own_job_ids:
+            raise HTTPException(404, "Resource not found.")
     return request_dict(db, req)
 
 
@@ -9701,6 +9863,10 @@ def upload_request_photo(
     user: m.User = Depends(current_user),
 ):
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
+    if user.role == "contractor" and req.requested_by != user.id:
+        own_job_ids = set(_contractor_own_job_ids(db, user))
+        if not req.job_id or req.job_id not in own_job_ids:
+            raise HTTPException(404, "Resource not found.")
 
     filename, _ = save_validated_upload(file, f"req_{req.id}", PHOTO_EXTENSIONS)
 
@@ -9923,11 +10089,10 @@ def list_breakdown_register(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(
+    stmt = _job_scope(
         select(m.Job)
         .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
         .where(or_(m.Job.din_type == "repair", m.Job.type == "repair")),
-        m.Job,
         user,
     ).order_by(m.Job.created_at.desc())
     if asset_id:
@@ -9984,7 +10149,7 @@ def get_breakdown_detail(
         .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
         .where(m.Job.id == job_id)
     )
-    assert_same_tenant(user, job)
+    _assert_job_access(user, job)
     return breakdown_summary_dict(db, job)
 
 
@@ -9995,10 +10160,11 @@ def update_breakdown_rca(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
+    job = load_in_tenant(db, m.Job, job_id, user)
+    _assert_job_access(user, job)
+
     if user.role in ("auditor", "store_manager", "purchase_manager"):
         raise HTTPException(403, "Read-only role cannot update breakdown Root Cause Analysis.")
-
-    job = load_in_tenant(db, m.Job, job_id, user)
 
     if body.breakdown_start_at is not None:
         job.breakdown_start_at = body.breakdown_start_at.replace(tzinfo=None)

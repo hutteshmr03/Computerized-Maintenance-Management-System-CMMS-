@@ -244,6 +244,7 @@ PERMISSIONS = {
     "purchase_manager": {"procurement.view", "procurement.approve", "procurement.order", "contract.view"},
     "quality_manager": {"calibration.view", "calibration.manage", "contract.view", "reading.view", "report.view", "report.export", "report.schedule", "audit.view", "asset.view", "asset.details", "job.view", "plan.view", "doc.view", "doc.manage", "sop.approve"},
     "auditor": {"report.view", "report.export", "audit.view", "asset.view", "asset.details", "job.view", "part.view", "plan.view", "contract.view", "doc.view"},
+    "contractor": {"job.view", "job.work", "job.loto_sign"},
 }
 
 MENUS = {
@@ -258,6 +259,7 @@ MENUS = {
     "purchase_manager": ["dashboard", "procurement"],
     "quality_manager": ["dashboard", "assets", "jobs", "reports", "audit", "calibration"],
     "auditor": ["dashboard", "assets", "jobs", "parts", "reports", "audit"],
+    "contractor": ["dashboard", "jobs"],
 }
 
 PRIVILEGE_GROUPS = {
