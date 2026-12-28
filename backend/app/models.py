@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from sqlalchemy import String, Integer, Float, Boolean, DateTime, Date, ForeignKey, Text, CheckConstraint, JSON, Column, LargeBinary, UniqueConstraint, Index
+from sqlalchemy import String, Integer, Float, Boolean, DateTime, Date, ForeignKey, Text, CheckConstraint, JSON, Column, LargeBinary, UniqueConstraint, Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from .db import Base, utcnow
 
@@ -227,6 +227,40 @@ class SOPVersion(Base):
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     change_notes: Mapped[str] = mapped_column(String(240), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SOPRevision(Base):
+    """Linked working revision (draft/rejected) for an approved SOPDocument, preserving the active approved SOP."""
+    __tablename__ = "sop_revisions"
+    __table_args__ = (
+        Index("ix_sop_revisions_org_sop", "organization_id", "sop_id"),
+        Index(
+            "uq_sop_revisions_active_draft",
+            "sop_id",
+            unique=True,
+            sqlite_where=text("status = 'draft'"),
+            postgresql_where=text("status = 'draft'"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    sop_id: Mapped[int] = mapped_column(ForeignKey("sop_documents.id", ondelete="CASCADE"), index=True)
+    version: Mapped[str] = mapped_column(String(20))
+    title: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(60), default="Maintenance")
+    asset_id: Mapped[int | None] = mapped_column(ForeignKey("assets.id"), nullable=True)
+    asset: Mapped[Asset | None] = relationship()
+    purpose: Mapped[str] = mapped_column(Text, default="")
+    safety_precautions: Mapped[str] = mapped_column(Text, default="")
+    procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft | rejected | superseded | promoted
+    author_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
+    rejected_by: Mapped[str] = mapped_column(String(100), default="")
+    rejection_reason: Mapped[str] = mapped_column(String(300), default="")
+    review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Vendor(Base):
@@ -723,9 +757,13 @@ class JobPart(Base):
     part: Mapped[SparePart] = relationship()
     warehouse_id: Mapped[int | None] = mapped_column(ForeignKey("warehouses.id"), nullable=True)
     warehouse: Mapped[Warehouse | None] = relationship()
+    reserved_stock_id: Mapped[int | None] = mapped_column(ForeignKey("inventory_stock.id"), nullable=True)
+    reserved_qty: Mapped[int] = mapped_column(Integer, default=0)
+    is_stock_reserved: Mapped[bool] = mapped_column(Boolean, default=False)
+    reservation_source: Mapped[str] = mapped_column(String(30), default="bom_recommended")  # bom_recommended | warehouse_reservation | legacy_ambiguous | legacy_settled
     qty: Mapped[int] = mapped_column(Integer)
     unit_cost: Mapped[float] = mapped_column(Float, default=0.0)
-    status: Mapped[str] = mapped_column(String(20), default="reserved")  # reserved | issued | returned
+    status: Mapped[str] = mapped_column(String(20), default="recommended")  # recommended | reserved | issued | returned
 
 
 class JobPhoto(Base):

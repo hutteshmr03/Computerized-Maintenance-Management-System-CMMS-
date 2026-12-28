@@ -182,7 +182,11 @@ def _run_schema_self_heal_with_engine(target_engine):
 
         add_missing_columns("job_parts", [
             ("warehouse_id", "INTEGER"),
-            ("status", "VARCHAR(20) DEFAULT 'reserved'"),
+            ("reserved_stock_id", "INTEGER"),
+            ("reserved_qty", "INTEGER DEFAULT 0"),
+            ("is_stock_reserved", bool_false_def),
+            ("reservation_source", "VARCHAR(30) DEFAULT 'bom_recommended'"),
+            ("status", "VARCHAR(20) DEFAULT 'recommended'"),
         ])
 
         add_missing_columns("contracts", [
@@ -244,6 +248,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             "audit_log",
             "notifications",
             "report_schedules",
+            "sop_revisions",
         ):
             add_missing_columns(tbl_with_org_only, [
                 ("organization_id", "INTEGER DEFAULT 1"),
@@ -254,6 +259,171 @@ def _run_schema_self_heal_with_engine(target_engine):
         ])
 
         conn.commit()
+
+
+def reconcile_legacy_job_parts(conn) -> dict:
+    """
+    Conservatively classify pre-existing job_parts rows (reservation_source = 'legacy_pending')
+    using inventory_transactions + inventory_stock + bom_items provenance without modifying stock balances.
+    """
+    inspector = sa_inspect(conn)
+    tables = set(inspector.get_table_names())
+    if "job_parts" not in tables:
+        return {"verified": 0, "bom_recommended": 0, "settled": 0, "ambiguous_ids": []}
+
+    rows = conn.execute(
+        text_sql(
+            "SELECT id, organization_id, job_id, part_id, warehouse_id, qty, status "
+            "FROM job_parts WHERE reservation_source = 'legacy_pending' ORDER BY id ASC"
+        )
+    ).fetchall()
+    if not rows:
+        return {"verified": 0, "bom_recommended": 0, "settled": 0, "ambiguous_ids": []}
+
+    has_tx = "inventory_transactions" in tables
+    has_stock = "inventory_stock" in tables
+    has_bom = "bom_items" in tables and "jobs" in tables
+
+    claimed_stock: dict[int, int] = {}
+    claimed_tx: dict[tuple[int, int, int], int] = {}
+    verified_cnt = 0
+    bom_cnt = 0
+    settled_cnt = 0
+    ambiguous_ids: list[int] = []
+
+    for jp_id, org_id, job_id, part_id, warehouse_id, qty, status in rows:
+        st = (status or "reserved").strip()
+        q = int(qty or 0)
+        if st in ("issued", "returned"):
+            conn.execute(
+                text_sql(
+                    "UPDATE job_parts SET reservation_source = 'legacy_settled', "
+                    "is_stock_reserved = :f, reserved_qty = 0, reserved_stock_id = NULL WHERE id = :id"
+                ),
+                {"f": False, "id": jp_id},
+            )
+            settled_cnt += 1
+            continue
+
+        if st == "recommended":
+            conn.execute(
+                text_sql(
+                    "UPDATE job_parts SET reservation_source = 'bom_recommended', "
+                    "is_stock_reserved = :f, reserved_qty = 0, reserved_stock_id = NULL WHERE id = :id"
+                ),
+                {"f": False, "id": jp_id},
+            )
+            bom_cnt += 1
+            continue
+
+        if warehouse_id is None:
+            has_any_res_tx = False
+            if has_tx:
+                tx_cnt = conn.execute(
+                    text_sql(
+                        "SELECT COUNT(*) FROM inventory_transactions "
+                        "WHERE job_id = :jid AND part_id = :pid AND tx_type = 'reserve'"
+                    ),
+                    {"jid": job_id, "pid": part_id},
+                ).scalar() or 0
+                has_any_res_tx = tx_cnt > 0
+            in_bom = False
+            if not has_any_res_tx and has_bom:
+                bom_cnt_row = conn.execute(
+                    text_sql(
+                        "SELECT COUNT(*) FROM bom_items b JOIN jobs j ON j.asset_id = b.asset_id "
+                        "WHERE j.id = :jid AND b.part_id = :pid"
+                    ),
+                    {"jid": job_id, "pid": part_id},
+                ).scalar() or 0
+                in_bom = bom_cnt_row > 0
+            if not has_any_res_tx and in_bom:
+                conn.execute(
+                    text_sql(
+                        "UPDATE job_parts SET status = 'recommended', reservation_source = 'bom_recommended', "
+                        "is_stock_reserved = :f, reserved_qty = 0, reserved_stock_id = NULL WHERE id = :id"
+                    ),
+                    {"f": False, "id": jp_id},
+                )
+                bom_cnt += 1
+            else:
+                conn.execute(
+                    text_sql(
+                        "UPDATE job_parts SET reservation_source = 'legacy_ambiguous', "
+                        "is_stock_reserved = :f, reserved_qty = 0, reserved_stock_id = NULL WHERE id = :id"
+                    ),
+                    {"f": False, "id": jp_id},
+                )
+                ambiguous_ids.append(int(jp_id))
+            continue
+
+        # warehouse_id is NOT NULL and status == 'reserved': verify net tx & available stock.reserved_qty
+        stock_row = None
+        if has_stock:
+            stock_row = conn.execute(
+                text_sql(
+                    "SELECT id, reserved_qty FROM inventory_stock "
+                    "WHERE warehouse_id = :wid AND part_id = :pid AND organization_id = :oid"
+                ),
+                {"wid": warehouse_id, "pid": part_id, "oid": org_id},
+            ).fetchone()
+
+        net_tx = 0
+        if has_tx:
+            net_tx = int(
+                conn.execute(
+                    text_sql(
+                        "SELECT COALESCE(SUM(CASE "
+                        "WHEN tx_type = 'reserve' THEN qty "
+                        "WHEN tx_type IN ('unreserve', 'issue', 'return') THEN -qty "
+                        "ELSE 0 END), 0) "
+                        "FROM inventory_transactions "
+                        "WHERE job_id = :jid AND part_id = :pid AND warehouse_id = :wid"
+                    ),
+                    {"jid": job_id, "pid": part_id, "wid": warehouse_id},
+                ).scalar()
+                or 0
+            )
+
+        tx_key = (int(job_id), int(part_id), int(warehouse_id))
+        avail_tx = net_tx - claimed_tx.get(tx_key, 0)
+        if stock_row is not None and q > 0 and avail_tx >= q:
+            st_id = int(stock_row[0])
+            st_res = int(stock_row[1] or 0) - claimed_stock.get(st_id, 0)
+            if st_res >= q:
+                conn.execute(
+                    text_sql(
+                        "UPDATE job_parts SET reservation_source = 'warehouse_reservation', "
+                        "is_stock_reserved = :t, reserved_stock_id = :sid, reserved_qty = :q WHERE id = :id"
+                    ),
+                    {"t": True, "sid": st_id, "q": q, "id": jp_id},
+                )
+                claimed_tx[tx_key] = claimed_tx.get(tx_key, 0) + q
+                claimed_stock[st_id] = claimed_stock.get(st_id, 0) + q
+                verified_cnt += 1
+                continue
+
+        conn.execute(
+            text_sql(
+                "UPDATE job_parts SET reservation_source = 'legacy_ambiguous', "
+                "is_stock_reserved = :f, reserved_qty = 0, reserved_stock_id = NULL WHERE id = :id"
+            ),
+            {"f": False, "id": jp_id},
+        )
+        ambiguous_ids.append(int(jp_id))
+
+    if ambiguous_ids:
+        _logger.warning(
+            "Inventory legacy reconciliation flagged %d ambiguous job_parts row(s) requiring manual review: %s",
+            len(ambiguous_ids),
+            ambiguous_ids,
+        )
+    return {
+        "verified": verified_cnt,
+        "bom_recommended": bom_cnt,
+        "settled": settled_cnt,
+        "ambiguous_ids": ambiguous_ids,
+    }
 
 
 def run_all_migrations():
