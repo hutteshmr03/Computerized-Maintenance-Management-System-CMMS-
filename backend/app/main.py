@@ -7673,6 +7673,54 @@ def _next_sop_version(version_str: str) -> str:
         return f"{version_str or '1.0'}.1"
 
 
+def _record_sop_contributor(
+    db: Session,
+    organization_id: int,
+    user_id: int | None,
+    *,
+    sop_id: int | None = None,
+    revision_id: int | None = None,
+) -> None:
+    """Idempotently record a contributor on a draft SOP or draft revision."""
+    if not user_id:
+        return
+    if revision_id is not None:
+        exists = db.scalar(
+            select(m.SOPContributor.id).where(
+                m.SOPContributor.revision_id == revision_id,
+                m.SOPContributor.user_id == user_id,
+            )
+        )
+        target_sop_id = None
+    elif sop_id is not None:
+        exists = db.scalar(
+            select(m.SOPContributor.id).where(
+                m.SOPContributor.sop_id == sop_id,
+                m.SOPContributor.revision_id.is_(None),
+                m.SOPContributor.user_id == user_id,
+            )
+        )
+        target_sop_id = sop_id
+    else:
+        return
+    if exists is not None:
+        return
+    try:
+        with db.begin_nested():
+            db.add(
+                m.SOPContributor(
+                    organization_id=organization_id,
+                    sop_id=target_sop_id,
+                    revision_id=revision_id,
+                    user_id=user_id,
+                    first_edited_at=utcnow(),
+                )
+            )
+            db.flush()
+    except IntegrityError:
+        pass
+
+
 @app.get("/api/sops")
 def list_sops(
     status: str = "",
@@ -7818,10 +7866,17 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
     )
     db.add(sop)
     db.flush()
+    _record_sop_contributor(db, org_id, user.id, sop_id=sop.id)
     _snapshot_sop_version(db, sop, change_notes=f"Authored initial draft v{sop.version} by {user.name}")
     audit(db, user, "create_sop", "sop_document", sop.id, f"Created {sop.sop_code} v{sop.version}", organization_id=org_id)
     db.commit()
-    return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version}
+    return {
+        "id": sop.id,
+        "sop_code": sop.sop_code,
+        "status": sop.status,
+        "version": sop.version,
+        "content_rev": int(getattr(sop, "content_rev", 1) or 1),
+    }
 
 
 class SOPDraftUpdateIn(BaseModel):
@@ -7882,6 +7937,10 @@ def _apply_sop_draft_edits(
         raise HTTPException(409, "This SOP is no longer a draft.")
     db.expire(target)
     db.refresh(target)
+    if isinstance(target, m.SOPRevision):
+        _record_sop_contributor(db, target.organization_id, user.id, revision_id=target.id)
+    else:
+        _record_sop_contributor(db, target.organization_id, user.id, sop_id=target.id)
 
 
 @app.put("/api/sops/{sop_id}")
@@ -8018,12 +8077,23 @@ def sop_workflow_action(
         if not target_rev or target_rev.sop_id != sop.id or target_rev.organization_id != sop.organization_id:
             raise HTTPException(404, "SOP revision not found.")
 
+    expected_content_rev: int | None = None
+    if "content_rev" in payload and payload.get("content_rev") is not None:
+        raw_crev = payload.get("content_rev")
+        if isinstance(raw_crev, bool):
+            raise HTTPException(422, "Invalid content_rev.")
+        try:
+            expected_content_rev = int(raw_crev)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Invalid content_rev.")
+
     esig = None
     res_revision_id: int | None = None
     res_status = sop.status
     res_version = sop.version
     res_rejected_by = getattr(sop, "rejected_by", "") or ""
     res_rejection_reason = getattr(sop, "rejection_reason", "") or ""
+    res_content_rev = int(getattr(sop, "content_rev", 1) or 1)
 
     if action == "approve":
         if "sop.approve" not in perms and "*" not in perms:
@@ -8051,18 +8121,47 @@ def sop_workflow_action(
             raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
 
         auth_obj = target_rev if target_rev is not None else sop
-        seen_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
+        current_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
         author_id = getattr(auth_obj, "author_id", None)
         last_edited_by_id = getattr(auth_obj, "last_edited_by_id", None)
+        if target_rev is not None:
+            is_contributor = (
+                db.scalar(
+                    select(m.SOPContributor.id).where(
+                        m.SOPContributor.revision_id == target_rev.id,
+                        m.SOPContributor.user_id == user.id,
+                    )
+                )
+                is not None
+            )
+        else:
+            is_contributor = (
+                db.scalar(
+                    select(m.SOPContributor.id).where(
+                        m.SOPContributor.sop_id == sop.id,
+                        m.SOPContributor.revision_id.is_(None),
+                        m.SOPContributor.user_id == user.id,
+                    )
+                )
+                is not None
+            )
         norm = lambda s: " ".join((s or "").split()).lower()
         user_names = {norm(n) for n in (user.name, getattr(user, "full_name", None)) if norm(n)}
         is_self_author = (
             (author_id is not None and author_id == user.id)
             or (last_edited_by_id is not None and last_edited_by_id == user.id)
+            or is_contributor
             or (author_id is None and norm(auth_obj.author_name) in user_names)
         )
         if is_self_author:
             raise HTTPException(403, "You cannot approve an SOP that you authored or revised. Another authorized approver must sign off.")
+
+        if expected_content_rev is not None and expected_content_rev != current_content_rev:
+            raise HTTPException(
+                409,
+                "This SOP was changed since you opened it. Review the latest version and try again.",
+            )
+        seen_content_rev = expected_content_rev if expected_content_rev is not None else current_content_rev
 
         target_ver = target_rev.version if target_rev is not None else sop.version
         esig = verify_and_record_esig(
@@ -8152,6 +8251,7 @@ def sop_workflow_action(
             res_version = sop.version
             res_rejected_by = ""
             res_rejection_reason = ""
+            res_content_rev = int(target_rev.content_rev or 1)
         else:
             upd_sop = db.execute(
                 update(m.SOPDocument)
@@ -8186,6 +8286,7 @@ def sop_workflow_action(
             res_version = sop.version
             res_rejected_by = ""
             res_rejection_reason = ""
+            res_content_rev = int(sop.content_rev or 1)
     elif action == "reject":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to reject SOPs.")
@@ -8209,7 +8310,13 @@ def sop_workflow_action(
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
 
         auth_obj = target_rev if target_rev is not None else sop
-        seen_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
+        current_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
+        if expected_content_rev is not None and expected_content_rev != current_content_rev:
+            raise HTTPException(
+                409,
+                "This SOP was changed since you opened it. Review the latest version and try again.",
+            )
+        seen_content_rev = expected_content_rev if expected_content_rev is not None else current_content_rev
         raw_reason = payload.get("reason")
         if raw_reason is None:
             reason = ""
@@ -8265,6 +8372,7 @@ def sop_workflow_action(
             res_version = target_rev.version
             res_rejected_by = target_rev.rejected_by
             res_rejection_reason = target_rev.rejection_reason
+            res_content_rev = int(target_rev.content_rev or 1)
         else:
             rej_sop = db.execute(
                 update(m.SOPDocument)
@@ -8299,6 +8407,7 @@ def sop_workflow_action(
             res_version = sop.version
             res_rejected_by = sop.rejected_by
             res_rejection_reason = sop.rejection_reason
+            res_content_rev = int(sop.content_rev or 1)
     elif action == "revise":
         if "doc.manage" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to revise SOPs.")
@@ -8353,6 +8462,7 @@ def sop_workflow_action(
                 db.rollback()
                 raise HTTPException(409, f"Draft revision already exists for {sop.sop_code}.")
 
+            _record_sop_contributor(db, sop.organization_id, user.id, revision_id=new_rev.id)
             db.add(
                 m.SOPVersion(
                     organization_id=sop.organization_id,
@@ -8377,6 +8487,7 @@ def sop_workflow_action(
             res_version = new_rev.version
             res_rejected_by = ""
             res_rejection_reason = ""
+            res_content_rev = int(new_rev.content_rev or 1)
         elif sop.status == "rejected":
             existing_cur = db.scalar(
                 select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
@@ -8394,11 +8505,19 @@ def sop_workflow_action(
             sop.rejected_by = ""
             sop.rejection_reason = ""
             sop.updated_at = now
+            db.execute(
+                delete(m.SOPContributor).where(
+                    m.SOPContributor.sop_id == sop.id,
+                    m.SOPContributor.revision_id.is_(None),
+                )
+            )
+            _record_sop_contributor(db, sop.organization_id, user.id, sop_id=sop.id)
             _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
             res_status = sop.status
             res_version = sop.version
             res_rejected_by = ""
             res_rejection_reason = ""
+            res_content_rev = int(sop.content_rev or 1)
         else:
             raise HTTPException(409, f"Cannot revise SOP in status '{sop.status}'.")
     elif action == "archive":
@@ -8425,6 +8544,7 @@ def sop_workflow_action(
         "sop_code": sop.sop_code,
         "status": res_status,
         "version": res_version,
+        "content_rev": res_content_rev,
         "effective_status": sop.status,
         "effective_version": sop.version,
         "approved_by": sop.approved_by,

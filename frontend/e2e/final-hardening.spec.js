@@ -59,6 +59,35 @@ test.describe('Final hardening UI checks', () => {
     await expect(row).toContainText('Rejected')
     await expect(row).toContainText('Incomplete safety section')
 
+    // Stale SOP approve/reject from UI sends content_rev and handles 409 with server toast + refresh
+    const staleCode = `SOP-UICREV-${Date.now().toString().slice(-6)}`
+    const staleSop = await (await request.post('/api/sops', {
+      headers: engHeaders,
+      data: { sop_code: staleCode, title: 'UI ContentRev v1', version: '1.0', procedure_steps: ['S1'] },
+    })).json()
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /SOP Management/i }).click()
+    const staleRow = page.locator('tr', { hasText: staleCode })
+    await expect(staleRow).toBeVisible()
+    // Edit in background AFTER Quality opened the page -> DB now has content_rev=2 while page has 1
+    await request.put(`/api/sops/${staleSop.id}`, {
+      headers: engHeaders,
+      data: { title: 'UI ContentRev v2 Unseen' },
+    })
+    const sentActionBodies = []
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes(`/api/sops/${staleSop.id}/action/`)) {
+        try { sentActionBodies.push(req.postDataJSON()) } catch {}
+      }
+    })
+    await staleRow.getByRole('button', { name: 'Approve' }).click()
+    const signModal = page.locator('.modal, [role="dialog"]').last()
+    await signModal.getByPlaceholder('Re-enter your login password').fill(QUALITY.password)
+    await signModal.getByRole('button', { name: 'Approve & Sign SOP' }).click()
+    await expect(page.locator('.toast', { hasText: 'This SOP was changed since you opened it. Review the latest version and try again.' })).toBeVisible({ timeout: 10000 })
+    expect(sentActionBodies[0]?.content_rev).toBe(1)
+    await expect(page.locator('tr', { hasText: staleCode })).toContainText('UI ContentRev v2 Unseen')
+
     // Cross-tab logout via storage event clears cmms_offline_queue
     await page.evaluate(() => {
       localStorage.setItem('cmms_offline_queue', JSON.stringify([{ id: 'act_1', method: 'PUT', url: '/api/jobs/1/work', body: {}, user_id: 9 }]))

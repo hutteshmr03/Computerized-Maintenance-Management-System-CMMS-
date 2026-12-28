@@ -259,10 +259,16 @@ def _run_schema_self_heal_with_engine(target_engine):
             "notifications",
             "report_schedules",
             "sop_revisions",
+            "sop_contributors",
         ):
             add_missing_columns(tbl_with_org_only, [
                 ("organization_id", "INTEGER DEFAULT 1"),
             ])
+
+        if "sop_contributors" not in existing_tables and {"organizations", "sop_documents", "sop_revisions", "users"}.issubset(existing_tables):
+            from . import models as m
+            m.SOPContributor.__table__.create(bind=conn, checkfirst=True)
+            existing_tables.add("sop_contributors")
 
         add_missing_columns("report_schedules", [
             ("last_sent_at", ts_type),

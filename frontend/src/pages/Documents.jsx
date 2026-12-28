@@ -90,12 +90,16 @@ export default function Documents() {
         setViewSop(null)
       }
     } catch (e) {
-      if (e?.status === 404) {
-        toast('This SOP is no longer on the server. Refreshing list…', 'bad')
+      if (e?.status === 404 || e?.status === 409) {
+        toast(
+          e?.status === 404 ? 'This SOP is no longer on the server. Refreshing list…' : (e.message || 'Failed to update SOP'),
+          'bad',
+        )
         setApproveSopTarget(null)
         setRejectSopTarget(null)
         setViewSop(null)
         reloadAll()
+        return
       } else {
         toast(e.message || 'Failed to update SOP', 'bad')
       }
@@ -103,23 +107,27 @@ export default function Documents() {
     }
   }
 
-  const handleSopAction = (sopId, action, revision = null) => {
+  const handleSopAction = (sopId, action, revision = null, sourceSop = null) => {
+    const parentSop = sourceSop || (sops || []).find((s) => s.id === sopId) || viewSop
+    const targetRev = revision || (parentSop?.pending_revision?.status === 'draft' ? parentSop.pending_revision : null)
+    const contentRev = targetRev ? targetRev.content_rev : parentSop?.content_rev
     if (action === 'approve' && user?.require_part11_esig !== false) {
-      const parentSop = (sops || []).find((s) => s.id === sopId) || viewSop
-      const targetRev = revision || (parentSop?.pending_revision?.status === 'draft' ? parentSop.pending_revision : null)
       setApproveSopTarget(
         parentSop
           ? {
               ...parentSop,
               _revisionId: targetRev?.id || null,
               _targetVersion: targetRev?.version || parentSop.version,
+              _contentRev: contentRev,
             }
-          : { id: sopId, sop_code: `SOP #${sopId}` },
+          : { id: sopId, sop_code: `SOP #${sopId}`, _contentRev: contentRev },
       )
       return
     }
-    const payload = revision?.id ? { revision_id: revision.id } : {}
-    executeSopAction(sopId, action, payload)
+    const payload = {}
+    if (revision?.id) payload.revision_id = revision.id
+    if ((action === 'approve' || action === 'reject') && contentRev != null) payload.content_rev = contentRev
+    executeSopAction(sopId, action, payload).catch(() => {})
   }
 
   const sum = docsData?.summary || {}
@@ -412,14 +420,14 @@ export default function Documents() {
                           )}
                           {canApproveSop && activeDraft && !isSelfAuthored(activeDraft) && (
                             <>
-                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null)}>
+                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null, s)}>
                                 Approve
                               </button>
                               <button
                                 type="button"
                                 className="bt"
                                 style={{ fontSize: '11.5px', padding: '4px 10px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                                onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version })}
+                                onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version, _contentRev: activeDraft.content_rev })}
                               >
                                 Reject
                               </button>
@@ -589,14 +597,14 @@ export default function Documents() {
                 }
                 return (
                   <>
-                    <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve', revId ? rev : null)}>
+                    <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve', revId ? rev : null, viewSop)}>
                       {revId ? `Approve Revision v${draftObj.version}` : 'Approve & Publish SOP'}
                     </button>
                     <button
                       type="button"
                       className="bt"
                       style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                      onClick={() => setRejectSopTarget({ ...viewSop, _revisionId: revId, _targetVersion: draftObj.version })}
+                      onClick={() => setRejectSopTarget({ ...viewSop, _revisionId: revId, _targetVersion: draftObj.version, _contentRev: draftObj.content_rev })}
                     >
                       {revId ? `Reject Revision v${draftObj.version}` : 'Reject SOP'}
                     </button>
@@ -618,9 +626,9 @@ export default function Documents() {
           onConfirm={async (sigPayload) => {
             setApprovingSop(true)
             try {
-              const payload = approveSopTarget._revisionId
-                ? { ...sigPayload, revision_id: approveSopTarget._revisionId }
-                : sigPayload
+              const payload = { ...sigPayload }
+              if (approveSopTarget._revisionId) payload.revision_id = approveSopTarget._revisionId
+              if (approveSopTarget._contentRev != null) payload.content_rev = approveSopTarget._contentRev
               await executeSopAction(approveSopTarget.id, 'approve', payload)
             } finally {
               setApprovingSop(false)
@@ -634,9 +642,9 @@ export default function Documents() {
           sop={rejectSopTarget}
           onClose={() => setRejectSopTarget(null)}
           onConfirm={async (reason) => {
-            const payload = rejectSopTarget._revisionId
-              ? { reason, revision_id: rejectSopTarget._revisionId }
-              : { reason }
+            const payload = { reason }
+            if (rejectSopTarget._revisionId) payload.revision_id = rejectSopTarget._revisionId
+            if (rejectSopTarget._contentRev != null) payload.content_rev = rejectSopTarget._contentRev
             await executeSopAction(rejectSopTarget.id, 'reject', payload)
             setRejectSopTarget(null)
           }}

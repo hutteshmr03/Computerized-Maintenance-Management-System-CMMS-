@@ -461,6 +461,10 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
             assert {"budget_credited_on_return", "budget_charged_amount"}.issubset({c["name"] for c in insp.get_columns("job_parts")})
             assert {"last_edited_by_id", "content_rev"}.issubset({c["name"] for c in insp.get_columns("sop_documents")})
             assert {"last_edited_by_id", "content_rev"}.issubset({c["name"] for c in insp.get_columns("sop_revisions")})
+            assert "sop_contributors" in set(insp.get_table_names())
+        command.downgrade(cfg, "0029_sop_editor_content_rev")
+        with eng.connect() as conn:
+            assert "sop_contributors" not in set(sa_inspect(conn).get_table_names())
         command.downgrade(cfg, "0028_jp_budget_charged_amount")
         with eng.connect() as conn:
             insp = sa_inspect(conn)
@@ -1032,3 +1036,192 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
         except app_main.HTTPException as ex:
             assert ex.status_code == 409
             assert ex.detail == "This SOP is no longer a draft."
+
+
+def test_sop_all_contributors_blocked_from_approving_and_rejected_revise_resets(client):
+    """All contributors (author + intermediate/final editors) are 403 on approve; fourth user succeeds; rejected revise resets."""
+    eng = login(client, *DEMO_ENG)
+    mgr = login(client, *DEMO_MGR)
+    qa = login(client, *DEMO_QA)
+    ph = login(client, *DEMO_PH)
+    admin = login(client, *DEMO_ADMIN)
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # 1. Draft SOP: Engineer creates -> Manager edits -> Quality edits -> ALL 3 blocked -> Plant Head approves (200)
+    sop = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-ALLCON-{tag}", "title": "Initial", "version": "1.0", "procedure_steps": ["S1"]},
+    ).json()
+    sid = sop["id"]
+    assert client.put(f"/api/sops/{sid}", headers=mgr, json={"title": "Mgr Edit"}).status_code == 200
+    assert client.put(f"/api/sops/{sid}", headers=qa, json={"title": "QA Edit"}).status_code == 200
+
+    for hdr, pw in ((mgr, DEMO_MGR[1]), (eng, DEMO_ENG[1]), (qa, DEMO_QA[1])):
+        res = client.post(
+            f"/api/sops/{sid}/action/approve",
+            headers=hdr,
+            json={"signature_password": pw, "signature_meaning": "Contributor self approve"},
+        )
+        assert res.status_code == 403
+
+    ph_ok = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=ph,
+        json={"signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver signoff"},
+    )
+    assert ph_ok.status_code == 200, ph_ok.text
+    assert ph_ok.json()["status"] == "approved"
+
+    # 2. Draft Revision: Engineer revises -> Manager edits -> Quality edits -> ALL 3 blocked -> Plant Head approves (200)
+    rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
+    rev_id = rev["revision_id"]
+    assert client.put(f"/api/sops/{sid}/revisions/{rev_id}", headers=mgr, json={"title": "Rev Mgr Edit"}).status_code == 200
+    assert client.put(f"/api/sops/{sid}/revisions/{rev_id}", headers=qa, json={"title": "Rev QA Edit"}).status_code == 200
+
+    for hdr, pw in ((mgr, DEMO_MGR[1]), (eng, DEMO_ENG[1]), (qa, DEMO_QA[1])):
+        res = client.post(
+            f"/api/sops/{sid}/action/approve",
+            headers=hdr,
+            json={"revision_id": rev_id, "signature_password": pw, "signature_meaning": "Rev contributor blocked"},
+        )
+        assert res.status_code == 403
+
+    ph_rev_ok = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=ph,
+        json={"revision_id": rev_id, "signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver rev signoff"},
+    )
+    assert ph_rev_ok.status_code == 200, ph_rev_ok.text
+    assert ph_rev_ok.json()["effective_version"] == "1.1"
+
+    # 3. Rejected SOP revise starts contributors fresh with reviser as the first contributor
+    sop2 = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-REJFR-{tag}", "title": "Draft v1", "version": "1.0", "procedure_steps": ["S1"]},
+    ).json()
+    sid2 = sop2["id"]
+    assert client.put(f"/api/sops/{sid2}", headers=mgr, json={"title": "Mgr Edited Before Reject"}).status_code == 200
+    assert client.post(f"/api/sops/{sid2}/action/reject", headers=admin, json={"reason": "Missing step"}).status_code == 200
+
+    # Quality revises rejected SOP -> contributors reset to ONLY Quality
+    assert client.post(f"/api/sops/{sid2}/action/revise", headers=qa, json={}).status_code == 200
+    assert client.post(
+        f"/api/sops/{sid2}/action/approve",
+        headers=qa,
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Reviser blocked"},
+    ).status_code == 403
+    mgr_new_ok = client.post(
+        f"/api/sops/{sid2}/action/approve",
+        headers=mgr,
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve fresh revised draft"},
+    )
+    assert mgr_new_ok.status_code == 200, mgr_new_ok.text
+
+
+def test_sop_approve_and_reject_validate_supplied_content_rev(client):
+    """Approve/reject with stale content_rev returns 409 before esignature; matching or omitted succeeds."""
+    eng = login(client, *DEMO_ENG)
+    qa = login(client, *DEMO_QA)
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # 1. Draft SOP
+    sop = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-CREV-{tag}", "title": "Rev 1 Title", "version": "1.0", "procedure_steps": ["Step 1"]},
+    ).json()
+    sid = sop["id"]
+    assert sop["content_rev"] == 1
+    listed = next(x for x in client.get("/api/sops", headers=qa).json() if x["id"] == sid)
+    assert listed["content_rev"] == 1
+
+    # Another user edits -> content_rev becomes 2
+    edit1 = client.put(f"/api/sops/{sid}", headers=eng, json={"title": "Rev 2 Title"}).json()
+    assert edit1["content_rev"] == 2
+
+    with SessionLocal() as db:
+        esig_before = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count()
+
+    # Approve with stale content_rev=1 -> 409 before esig (no esig recorded, stays draft)
+    stale_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"content_rev": 1, "signature_password": DEMO_QA[1], "signature_meaning": "Approve stale"},
+    )
+    assert stale_app.status_code == 409
+    assert stale_app.json()["detail"] == "This SOP was changed since you opened it. Review the latest version and try again."
+    with SessionLocal() as db:
+        esig_after = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count()
+        assert esig_after == esig_before
+        assert db.get(m.SOPDocument, sid).status == "draft"
+
+    # Reject with stale content_rev=1 -> 409, stays draft
+    stale_rej = client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=qa,
+        json={"content_rev": 1, "reason": "Stale reject"},
+    )
+    assert stale_rej.status_code == 409
+    assert stale_rej.json()["detail"] == "This SOP was changed since you opened it. Review the latest version and try again."
+    with SessionLocal() as db:
+        assert db.get(m.SOPDocument, sid).status == "draft"
+
+    # Approve with current content_rev=2 -> 200
+    ok_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"content_rev": 2, "signature_password": DEMO_QA[1], "signature_meaning": "Approve rev 2"},
+    )
+    assert ok_app.status_code == 200, ok_app.text
+    assert ok_app.json()["status"] == "approved"
+
+    # 2. Draft Revision: test stale reject (409), matching reject (200), omitted content_rev legacy compat (200)
+    rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
+    rev_id = rev["revision_id"]
+    listed2 = next(x for x in client.get("/api/sops", headers=qa).json() if x["id"] == sid)
+    assert listed2["pending_revision"]["content_rev"] == 1
+    edit_r = client.put(f"/api/sops/{sid}/revisions/{rev_id}", headers=eng, json={"title": "Rev v1.1 Edited"}).json()
+    assert edit_r["content_rev"] == 2
+
+    assert client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=qa,
+        json={"revision_id": rev_id, "content_rev": 1, "reason": "Stale rev reject"},
+    ).status_code == 409
+    assert client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"revision_id": rev_id, "content_rev": 1, "signature_password": DEMO_QA[1], "signature_meaning": "Stale rev"},
+    ).status_code == 409
+
+    ok_rej_rev = client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=qa,
+        json={"revision_id": rev_id, "content_rev": 2, "reason": "Verified rev 2 reject"},
+    )
+    assert ok_rej_rev.status_code == 200
+
+    # New draft revision edited, then approved WITHOUT content_rev (legacy API compat) -> 200
+    rev2 = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
+    rev2_id = rev2["revision_id"]
+    client.put(f"/api/sops/{sid}/revisions/{rev2_id}", headers=eng, json={"title": "Rev Legacy Compat"})
+    legacy_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"revision_id": rev2_id, "signature_password": DEMO_QA[1], "signature_meaning": "Legacy no content_rev"},
+    )
+    assert legacy_app.status_code == 200, legacy_app.text
+
+    # Draft SOP legacy reject without content_rev -> 200
+    sop_leg = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-LEGREJ-{tag}", "title": "Legacy Reject", "version": "1.0", "procedure_steps": ["S1"]},
+    ).json()
+    assert client.post(
+        f"/api/sops/{sop_leg['id']}/action/reject",
+        headers=qa,
+        json={"reason": "No content_rev field"},
+    ).status_code == 200

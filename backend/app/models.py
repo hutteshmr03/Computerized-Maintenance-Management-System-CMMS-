@@ -269,6 +269,36 @@ class SOPRevision(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class SOPContributor(Base):
+    """Tracks every contributor (author, reviser, editor) for a draft SOP or draft revision."""
+    __tablename__ = "sop_contributors"
+    __table_args__ = (
+        Index("ix_sop_contributors_org_sop", "organization_id", "sop_id"),
+        Index(
+            "uq_sop_contributors_sop_user",
+            "sop_id",
+            "user_id",
+            unique=True,
+            sqlite_where=text("sop_id IS NOT NULL AND revision_id IS NULL"),
+            postgresql_where=text("sop_id IS NOT NULL AND revision_id IS NULL"),
+        ),
+        Index(
+            "uq_sop_contributors_rev_user",
+            "revision_id",
+            "user_id",
+            unique=True,
+            sqlite_where=text("revision_id IS NOT NULL"),
+            postgresql_where=text("revision_id IS NOT NULL"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True)
+    sop_id: Mapped[int | None] = mapped_column(ForeignKey("sop_documents.id", ondelete="CASCADE"), nullable=True, index=True)
+    revision_id: Mapped[int | None] = mapped_column(ForeignKey("sop_revisions.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    first_edited_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Vendor(Base):
     """External maintenance vendors & spare part suppliers (SCR-048)."""
     __tablename__ = "vendors"
