@@ -61,6 +61,7 @@ export default function Documents() {
   const [showUploadModal, setShowUploadModal] = useState(false)
   const [showSopModal, setShowSopModal] = useState(false)
   const [viewSop, setViewSop] = useState(null)
+  const [editSopTarget, setEditSopTarget] = useState(null)
   const [sopVersions, setSopVersions] = useState([])
   const [approveSopTarget, setApproveSopTarget] = useState(null)
   const [approvingSop, setApprovingSop] = useState(false)
@@ -399,6 +400,16 @@ export default function Documents() {
                           <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
                             View Steps
                           </button>
+                          {canUpload && activeDraft && (
+                            <button
+                              type="button"
+                              className="bt"
+                              style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }}
+                              onClick={() => setEditSopTarget({ sop: s, revision: activeRevId ? rev : null })}
+                            >
+                              Edit Draft
+                            </button>
+                          )}
                           {canApproveSop && activeDraft && !isSelfAuthored(activeDraft) && (
                             <>
                               <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null)}>
@@ -485,7 +496,26 @@ export default function Documents() {
                   <strong>{viewSop.pending_revision.status === 'draft' ? 'Draft Revision Pending Approval' : 'Rejected Working Revision'}:</strong>{' '}
                   v{viewSop.pending_revision.version} ({(SOP_STATUS[viewSop.pending_revision.status] || SOP_STATUS.draft).label})
                 </div>
+                <div>
+                  <strong>Title:</strong> {viewSop.pending_revision.title} &bull; <strong>Category:</strong> {viewSop.pending_revision.category}
+                </div>
                 <div><strong>Revision Author:</strong> {viewSop.pending_revision.author_name}</div>
+                {viewSop.pending_revision.purpose && (
+                  <div style={{ marginTop: '4px' }}><strong>Revision Purpose:</strong> {viewSop.pending_revision.purpose}</div>
+                )}
+                {viewSop.pending_revision.safety_precautions && (
+                  <div style={{ marginTop: '4px' }}><strong>Revision Safety / PPE:</strong> {viewSop.pending_revision.safety_precautions}</div>
+                )}
+                {(viewSop.pending_revision.procedure_steps || []).length > 0 && (
+                  <div style={{ marginTop: '6px' }}>
+                    <strong>Proposed Revision Steps:</strong>
+                    <ol style={{ margin: '4px 0 0', paddingLeft: '20px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      {viewSop.pending_revision.procedure_steps.map((st, idx) => (
+                        <li key={idx}>{st}</li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
                 {viewSop.pending_revision.status === 'rejected' && viewSop.pending_revision.rejection_reason && (
                   <div style={{ marginTop: '4px', color: 'var(--tint-red-text, #b91c1c)' }}>
                     <strong>Rejection Reason:</strong> {viewSop.pending_revision.rejection_reason}
@@ -530,6 +560,21 @@ export default function Documents() {
               </div>
             )}
             <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
+              {canUpload && (viewSop.status === 'draft' || viewSop.pending_revision?.status === 'draft') && (
+                <button
+                  type="button"
+                  className="bt"
+                  onClick={() => {
+                    const rev = viewSop.pending_revision?.status === 'draft' ? viewSop.pending_revision : null
+                    setEditSopTarget({ sop: viewSop, revision: rev })
+                    setViewSop(null)
+                  }}
+                >
+                  {viewSop.pending_revision?.status === 'draft'
+                    ? `Edit Draft v${viewSop.pending_revision.version}`
+                    : `Edit Draft v${viewSop.version}`}
+                </button>
+              )}
               {(() => {
                 const rev = viewSop.pending_revision
                 const draftObj = viewSop.status === 'draft' ? viewSop : (rev?.status === 'draft' ? rev : null)
@@ -597,7 +642,121 @@ export default function Documents() {
           }}
         />
       )}
+      {editSopTarget && (
+        <EditSopDraftModal
+          sop={editSopTarget.sop}
+          revision={editSopTarget.revision}
+          assets={assets || []}
+          onClose={() => setEditSopTarget(null)}
+          onSaved={() => {
+            const ver = editSopTarget.revision ? editSopTarget.revision.version : editSopTarget.sop.version
+            setEditSopTarget(null)
+            reloadAll()
+            toast(`Saved draft SOP v${ver}.`, 'ok')
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+function EditSopDraftModal({ sop, revision, assets, onClose, onSaved }) {
+  const target = revision || sop
+  const [f, setF] = useState({
+    title: target?.title || '',
+    category: target?.category || 'Maintenance',
+    asset_id: target?.asset_id ? String(target.asset_id) : '',
+    purpose: target?.purpose || '',
+    safety_precautions: target?.safety_precautions || '',
+    stepsText: (target?.procedure_steps || []).join('\n'),
+    review_due_date: target?.review_due_date || '',
+  })
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    setErr('')
+    try {
+      const payload = {
+        title: f.title,
+        category: f.category,
+        asset_id: f.asset_id ? Number(f.asset_id) : null,
+        purpose: f.purpose,
+        safety_precautions: f.safety_precautions,
+        procedure_steps: f.stepsText.split('\n').map((x) => x.trim()).filter(Boolean),
+        review_due_date: f.review_due_date || null,
+      }
+      if (revision?.id) {
+        await api.put(`/api/sops/${sop.id}/revisions/${revision.id}`, payload)
+      } else {
+        await api.put(`/api/sops/${sop.id}`, payload)
+      }
+      onSaved()
+    } catch (ex) {
+      setErr(ex.message || 'Failed to save draft SOP')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title={`Edit Draft ${revision ? 'Revision ' : ''}— ${sop.sop_code} (v${target?.version || '1.0'})`} onClose={onClose}>
+      <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <ErrorNote error={err} />
+        {revision && (
+          <div className="small muted">
+            Current effective approved version v{sop.version} remains active until this revision is approved.
+          </div>
+        )}
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>SOP Title *</label>
+          <input required value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
+        </div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Category</label>
+            <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
+              <option value="Maintenance">Maintenance</option>
+              <option value="Safety & LOTO">Safety &amp; LOTO</option>
+              <option value="Calibration">Calibration</option>
+              <option value="Quality / GMP">Quality / GMP</option>
+              <option value="Emergency">Emergency</option>
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Linked Equipment (Optional)</label>
+            <select value={f.asset_id} onChange={(e) => setF({ ...f, asset_id: e.target.value })}>
+              <option value="">Plant-Wide Standard</option>
+              {assets.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="grid2" style={{ gap: '12px' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Purpose &amp; Scope</label>
+            <input value={f.purpose} onChange={(e) => setF({ ...f, purpose: e.target.value })} placeholder="Revision scope or objective..." />
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Review Due Date</label>
+            <input type="date" value={f.review_due_date} onChange={(e) => setF({ ...f, review_due_date: e.target.value })} />
+          </div>
+        </div>
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>Safety / PPE Precautions</label>
+          <input value={f.safety_precautions} onChange={(e) => setF({ ...f, safety_precautions: e.target.value })} placeholder="e.g. Wear arc-flash PPE & lock out 415V breaker" />
+        </div>
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>Procedure Steps (One step per line)</label>
+          <textarea rows="4" value={f.stepsText} onChange={(e) => setF({ ...f, stepsText: e.target.value })} />
+        </div>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px', gap: '8px' }}>
+          <button type="button" className="bt" onClick={onClose}>Cancel</button>
+          <button type="submit" className="bt p" disabled={saving}>{saving ? 'Saving…' : 'Save Draft Changes'}</button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 

@@ -4821,6 +4821,13 @@ def perform_job_action(
                 )
 
             was_genuine = _is_genuine_job_part_reservation(jp)
+            if not was_genuine and (
+                cur_status == "recommended"
+                or (getattr(jp, "reservation_source", "") or "") == "bom_recommended"
+            ):
+                # Unreserved BOM recommendations never reserved stock and must not deduct physical inventory on close.
+                continue
+
             wh_id = getattr(jp, "warehouse_id", None) or default_wh.id
             stock_row = (
                 db.get(m.InventoryStock, jp.reserved_stock_id)
@@ -4852,60 +4859,69 @@ def perform_job_action(
                         .where(
                             m.JobPart.id == jp.id,
                             m.JobPart.is_stock_reserved == False,  # noqa: E712
-                            m.JobPart.status.in_(("recommended", "reserved")),
+                            m.JobPart.status == cur_status,
                         )
                         .values(status="issued", reserved_qty=0)
                     )
-                if (jp_issue_res.rowcount or 0) > 0:
-                    qty_i = int(jp.qty or 0)
-                    if was_genuine:
-                        st_res = db.execute(
-                            update(m.InventoryStock)
-                            .where(
-                                m.InventoryStock.id == stock_row.id,
-                                m.InventoryStock.reserved_qty >= qty_to_release,
-                            )
-                            .values(
-                                reserved_qty=m.InventoryStock.reserved_qty - qty_to_release,
-                                on_hand=case(
-                                    (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
-                                    else_=0,
-                                ),
-                                updated_at=issue_now,
-                            )
-                        )
-                        if (st_res.rowcount or 0) == 0:
-                            raise HTTPException(
-                                409,
-                                f"Warehouse reserved stock ({stock_row.reserved_qty}) is less than job reservation ({qty_to_release}); inventory reconciliation required.",
-                            )
-                    else:
-                        db.execute(
-                            update(m.InventoryStock)
-                            .where(m.InventoryStock.id == stock_row.id)
-                            .values(
-                                on_hand=case(
-                                    (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
-                                    else_=0,
-                                ),
-                                updated_at=issue_now,
-                            )
-                        )
-                    db.refresh(stock_row)
-                    db.refresh(jp)
-                    sync_part_total_stock(db, part)
-                    record_inventory_tx(
-                        db,
-                        "issue",
-                        part.id,
-                        stock_row.warehouse_id,
-                        jp.qty,
-                        user.name,
-                        job_id=job.id,
-                        reference=job.wo_number or f"WO-{job.id}",
-                        notes="Issued upon Work Order closure",
-                        organization_id=job.organization_id,
+                if (jp_issue_res.rowcount or 0) == 0:
+                    raise HTTPException(
+                        409,
+                        f"Job part #{jp.id} reservation state changed concurrently; cannot complete closure.",
                     )
+                qty_i = int(jp.qty or 0)
+                if was_genuine:
+                    st_res = db.execute(
+                        update(m.InventoryStock)
+                        .where(
+                            m.InventoryStock.id == stock_row.id,
+                            m.InventoryStock.reserved_qty >= qty_to_release,
+                            m.InventoryStock.on_hand >= qty_i,
+                            (m.InventoryStock.on_hand - qty_i) >= (m.InventoryStock.reserved_qty - qty_to_release),
+                        )
+                        .values(
+                            reserved_qty=m.InventoryStock.reserved_qty - qty_to_release,
+                            on_hand=m.InventoryStock.on_hand - qty_i,
+                            updated_at=issue_now,
+                        )
+                    )
+                    if (st_res.rowcount or 0) == 0:
+                        raise HTTPException(
+                            409,
+                            f"Warehouse stock conflict for {part.name} (on_hand={stock_row.on_hand}, reserved={stock_row.reserved_qty}); inventory reconciliation required.",
+                        )
+                else:
+                    st_res = db.execute(
+                        update(m.InventoryStock)
+                        .where(
+                            m.InventoryStock.id == stock_row.id,
+                            m.InventoryStock.on_hand >= qty_i,
+                            (m.InventoryStock.on_hand - m.InventoryStock.reserved_qty) >= qty_i,
+                        )
+                        .values(
+                            on_hand=m.InventoryStock.on_hand - qty_i,
+                            updated_at=issue_now,
+                        )
+                    )
+                    if (st_res.rowcount or 0) == 0:
+                        raise HTTPException(
+                            409,
+                            f"Insufficient unreserved stock for {part.name} in warehouse (available {max(0, stock_row.on_hand - stock_row.reserved_qty)} < {qty_i}); cannot consume stock reserved for another work order.",
+                        )
+                db.refresh(stock_row)
+                db.refresh(jp)
+                sync_part_total_stock(db, part)
+                record_inventory_tx(
+                    db,
+                    "issue",
+                    part.id,
+                    stock_row.warehouse_id,
+                    jp.qty,
+                    user.name,
+                    job_id=job.id,
+                    reference=job.wo_number or f"WO-{job.id}",
+                    notes="Issued upon Work Order closure",
+                    organization_id=job.organization_id,
+                )
             else:
                 part.stock = max(0, part.stock - jp.qty)
 
@@ -7639,6 +7655,124 @@ def create_sop(body: SOPIn, db: Session = Depends(get_db), user: m.User = Depend
     return {"id": sop.id, "sop_code": sop.sop_code, "status": sop.status, "version": sop.version}
 
 
+class SOPDraftUpdateIn(BaseModel):
+    title: str | None = None
+    category: str | None = None
+    asset_id: int | None = None
+    purpose: str | None = None
+    safety_precautions: str | None = None
+    procedure_steps: list[str] | None = None
+    review_due_date: date | None = None
+
+
+def _apply_sop_draft_edits(
+    db: Session,
+    user: m.User,
+    target: m.SOPDocument | m.SOPRevision,
+    body: SOPDraftUpdateIn,
+) -> None:
+    if body.title is not None:
+        clean_title = body.title.strip()
+        if not clean_title:
+            raise HTTPException(422, "SOP title cannot be empty.")
+        target.title = clean_title
+    if body.category is not None:
+        target.category = body.category.strip() or "Maintenance"
+    if "asset_id" in body.model_fields_set:
+        if body.asset_id is not None:
+            asset = load_in_tenant(db, m.Asset, body.asset_id, user)
+            if asset.organization_id != target.organization_id:
+                raise HTTPException(404, "Asset not found.")
+            target.asset_id = asset.id
+            if hasattr(target, "site_id"):
+                target.site_id = asset.site_id
+        else:
+            target.asset_id = None
+    if body.purpose is not None:
+        target.purpose = body.purpose.strip()
+    if body.safety_precautions is not None:
+        target.safety_precautions = body.safety_precautions.strip()
+    if body.procedure_steps is not None:
+        target.procedure_steps = [str(st).strip() for st in body.procedure_steps if str(st).strip()]
+    if "review_due_date" in body.model_fields_set:
+        target.review_due_date = body.review_due_date
+    target.updated_at = utcnow()
+
+
+@app.put("/api/sops/{sop_id}")
+def update_sop_draft(
+    sop_id: int,
+    body: SOPDraftUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Edit an SOP that is currently in initial/unapproved draft status."""
+    perms = get_user_permissions(user, db)
+    if "doc.manage" not in perms and "*" not in perms:
+        raise HTTPException(403, "Not authorized to edit SOPs.")
+    sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
+    if sop.status != "draft":
+        raise HTTPException(409, f"SOP in status '{sop.status}' is read-only; create and edit a working draft revision instead.")
+    _apply_sop_draft_edits(db, user, sop, body)
+    audit(db, user, "sop_edit_draft", "sop_document", sop.id, f"Edited draft {sop.sop_code} (v{sop.version})", organization_id=sop.organization_id)
+    db.commit()
+    db.refresh(sop)
+    return {
+        "id": sop.id,
+        "sop_code": sop.sop_code,
+        "version": sop.version,
+        "title": sop.title,
+        "category": sop.category,
+        "asset_id": sop.asset_id,
+        "purpose": sop.purpose,
+        "safety_precautions": sop.safety_precautions,
+        "procedure_steps": list(sop.procedure_steps or []),
+        "review_due_date": sop.review_due_date.isoformat() if sop.review_due_date else None,
+        "status": sop.status,
+    }
+
+
+@app.put("/api/sops/{sop_id}/revisions/{revision_id}")
+def update_sop_revision(
+    sop_id: int,
+    revision_id: int,
+    body: SOPDraftUpdateIn,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Edit a working draft SOP revision without disturbing the active approved version."""
+    perms = get_user_permissions(user, db)
+    if "doc.manage" not in perms and "*" not in perms:
+        raise HTTPException(403, "Not authorized to edit SOP revisions.")
+    sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
+    rev = db.get(m.SOPRevision, revision_id)
+    if not rev or rev.sop_id != sop.id or rev.organization_id != sop.organization_id:
+        raise HTTPException(404, "SOP revision not found.")
+    if rev.status != "draft":
+        raise HTTPException(409, f"Cannot edit SOP revision in status '{rev.status}'; only draft SOP revisions can be edited.")
+    _apply_sop_draft_edits(db, user, rev, body)
+    audit(db, user, "sop_edit_revision", "sop_document", sop.id, f"Edited draft revision v{rev.version} of {sop.sop_code}", organization_id=sop.organization_id)
+    db.commit()
+    db.refresh(rev)
+    return {
+        "id": rev.id,
+        "sop_id": rev.sop_id,
+        "sop_code": sop.sop_code,
+        "version": rev.version,
+        "title": rev.title,
+        "category": rev.category,
+        "asset_id": rev.asset_id,
+        "purpose": rev.purpose,
+        "safety_precautions": rev.safety_precautions,
+        "procedure_steps": list(rev.procedure_steps or []),
+        "review_due_date": rev.review_due_date.isoformat() if rev.review_due_date else None,
+        "status": rev.status,
+        "author_id": rev.author_id,
+        "author_name": rev.author_name,
+        "updated_at": rev.updated_at.isoformat() if rev.updated_at else None,
+    }
+
+
 @app.get("/api/sops/{sop_id}/versions")
 def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("doc.view"))):
     """Return immutable revision history snapshots for a controlled SOP."""
@@ -7712,11 +7846,18 @@ def sop_workflow_action(
                     f"Cannot approve SOP revision in status '{target_rev.status}'; only draft SOP revisions can be approved.",
                 )
         elif sop.status == "approved":
-            target_rev = db.scalar(
-                select(m.SOPRevision).where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "draft")
+            has_draft_rev = (
+                db.scalar(
+                    select(m.SOPRevision.id).where(
+                        m.SOPRevision.sop_id == sop.id,
+                        m.SOPRevision.status == "draft",
+                    )
+                )
+                is not None
             )
-            if target_rev is None:
-                raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
+            if has_draft_rev:
+                raise HTTPException(422, "Explicit revision_id is required to approve a working draft revision.")
+            raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
         elif sop.status != "draft":
             raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
 
@@ -7838,11 +7979,18 @@ def sop_workflow_action(
             if target_rev.status != "draft":
                 raise HTTPException(409, f"Cannot reject SOP revision in status '{target_rev.status}'; only draft SOP revisions can be rejected.")
         elif sop.status == "approved":
-            target_rev = db.scalar(
-                select(m.SOPRevision).where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "draft")
+            has_draft_rev = (
+                db.scalar(
+                    select(m.SOPRevision.id).where(
+                        m.SOPRevision.sop_id == sop.id,
+                        m.SOPRevision.status == "draft",
+                    )
+                )
+                is not None
             )
-            if target_rev is None:
-                raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
+            if has_draft_rev:
+                raise HTTPException(422, "Explicit revision_id is required to reject a working draft revision.")
+            raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
         elif sop.status != "draft":
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
 
