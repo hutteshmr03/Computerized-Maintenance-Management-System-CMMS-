@@ -307,7 +307,7 @@ export default function Reports() {
 
             <div className="figure">
               <div className="v" style={{ color: 'var(--info)' }}>
-                {num(report.backlog_hours || 18.5, 1)} h
+                {num(report.backlog_hours, 1)} h
               </div>
               <div className="l">Backlog Hours</div>
               <div className="small muted">Total open work order workload</div>
@@ -315,7 +315,7 @@ export default function Reports() {
 
             <div className="figure">
               <div className="v">
-                {pct(report.wrench_time_pct || 68.0)}
+                {pct(report.wrench_time_pct)}
               </div>
               <div className="l">Wrench Time %</div>
               <div className="small muted">Direct hands-on tool maintenance</div>
@@ -339,7 +339,7 @@ export default function Reports() {
 
             <div className="figure">
               <div className="v">
-                {num(report.mtta_hours || 0.8, 1)} h
+                {num(report.mtta_hours, 1)} h
               </div>
               <div className="l">MTTA</div>
               <div className="small muted">Mean time to acknowledge / dispatch</div>
@@ -366,7 +366,7 @@ export default function Reports() {
               </div>
               <div className="card" style={{ background: 'var(--bg)', padding: '12px', border: '1px solid var(--bd)' }}>
                 <span className="small muted" style={{ display: 'block', fontSize: '11px', textTransform: 'uppercase', fontWeight: 600 }}>Total Maintenance Hours</span>
-                <b style={{ fontSize: '18px', color: 'var(--tx)', display: 'block', margin: '4px 0' }}>{num(report.maintenance_hours || 142, 1)} h</b>
+                <b style={{ fontSize: '18px', color: 'var(--tx)', display: 'block', margin: '4px 0' }}>{num(report.maintenance_hours, 1)} h</b>
                 <div className="small muted" style={{ fontSize: '11px' }}>Dedicated labour hours this year.</div>
               </div>
             </div>

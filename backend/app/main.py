@@ -497,17 +497,21 @@ def _schedule_is_due(sched: m.ReportSchedule, now: datetime) -> bool:
     return delta >= timedelta(days=7)
 
 
+def _fmt_kpi(val, suffix: str = "", prefix: str = "") -> str:
+    return "N/A" if val is None else f"{prefix}{val}{suffix}"
+
+
 def _build_kpis_csv(kpis: dict) -> str:
     headers = ["Metric", "Value", "Standard Reference"]
     rows = [
         headers,
-        ["PM Compliance %", f"{kpis['pm_compliance_pct']}%", "DIN 31051"],
-        ["Backlog Hours", f"{kpis['backlog_hours']} h", "EN 13306"],
-        ["Wrench Time %", f"{kpis['wrench_time_pct']}%", "EN 13306"],
-        ["MTBF", f"{kpis['mtbf_hours']} h", "ISO 14224 / EN 13306"],
-        ["MTTR", f"{kpis['mttr_hours']} h", "ISO 14224 / EN 13306"],
-        ["MTTA", f"{kpis['mtta_hours']} h", "EN 13306"],
-        ["Total Maintenance Cost", f"₹{kpis['total_cost']}", "ISO 55001"],
+        ["PM Compliance %", _fmt_kpi(kpis["pm_compliance_pct"], "%"), "DIN 31051"],
+        ["Backlog Hours", _fmt_kpi(kpis["backlog_hours"], " h"), "EN 13306"],
+        ["Wrench Time %", _fmt_kpi(kpis["wrench_time_pct"], "%"), "EN 13306"],
+        ["MTBF", _fmt_kpi(kpis["mtbf_hours"], " h"), "ISO 14224 / EN 13306"],
+        ["MTTR", _fmt_kpi(kpis["mttr_hours"], " h"), "ISO 14224 / EN 13306"],
+        ["MTTA", _fmt_kpi(kpis["mtta_hours"], " h"), "EN 13306"],
+        ["Total Maintenance Cost", _fmt_kpi(kpis["total_cost"], prefix="₹"), "ISO 55001"],
     ]
     return "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in r]) for r in rows])
 
@@ -553,13 +557,13 @@ def _build_scheduled_report_payload(db: Session, org_id: int, report_type: str, 
         body_txt = (
             f"Hello,\n\n"
             f"Report: {title} ({kpis['year']})\n\n"
-            f"- PM Compliance: {kpis['pm_compliance_pct']}% ({kpis['pm_on_time']}/{kpis['pm_total']} on time)\n"
-            f"- Backlog Hours: {kpis['backlog_hours']} h ({kpis['open_orders_count']} open work orders)\n"
-            f"- Wrench Time: {kpis['wrench_time_pct']}%\n"
-            f"- MTBF: {kpis['mtbf_hours']} h\n"
-            f"- MTTR: {kpis['mttr_hours']} h\n"
-            f"- MTTA: {kpis['mtta_hours']} h\n"
-            f"- Total Maintenance Cost: ₹{kpis['total_cost']}\n\n"
+            f"- PM Compliance: {_fmt_kpi(kpis['pm_compliance_pct'], '%')} ({kpis['pm_on_time']}/{kpis['pm_total']} on time)\n"
+            f"- Backlog Hours: {_fmt_kpi(kpis['backlog_hours'], ' h')} ({kpis['open_orders_count']} open work orders)\n"
+            f"- Wrench Time: {_fmt_kpi(kpis['wrench_time_pct'], '%')}\n"
+            f"- MTBF: {_fmt_kpi(kpis['mtbf_hours'], ' h')}\n"
+            f"- MTTR: {_fmt_kpi(kpis['mttr_hours'], ' h')}\n"
+            f"- MTTA: {_fmt_kpi(kpis['mtta_hours'], ' h')}\n"
+            f"- Total Maintenance Cost: {_fmt_kpi(kpis['total_cost'], prefix='₹')}\n\n"
             f"EN 13306 KPI CSV report attached.\nGenerated: {generated_str}\n"
         )
         return title, body_txt, _build_kpis_csv(kpis)
@@ -2033,12 +2037,75 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
     return acts
 
 
+CLOSED_JOB_PART_STATUSES = ("completed", "closed", "rejected", "cancelled")
+_ASCII_WHOLE_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _parse_whole_int(raw, field_name: str, *, min_value: int | None = None) -> int:
+    """Strictly parse a whole integer; rejects booleans, floats, NaN/Inf, strings with decimals, and nulls."""
+    if raw is None:
+        raise HTTPException(422, f"{field_name} is required and must be a whole number.")
+    if isinstance(raw, bool):
+        raise HTTPException(422, f"{field_name} must be a whole number, not a boolean.")
+    if isinstance(raw, float):
+        raise HTTPException(422, f"{field_name} must be a whole number.")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or not _ASCII_WHOLE_INT_RE.fullmatch(s):
+            raise HTTPException(422, f"{field_name} must be a whole number.")
+        val = int(s)
+    else:
+        raise HTTPException(422, f"{field_name} must be a whole number.")
+    if min_value is not None and val < min_value:
+        if min_value == 0:
+            raise HTTPException(422, f"{field_name} cannot be negative.")
+        raise HTTPException(422, f"{field_name} must be at least {min_value}.")
+    return val
+
+
+def _parse_nonneg_float(raw, field_name: str, *, min_value: float = 0.0, allow_min: bool = True) -> float:
+    """Strictly parse a finite numeric value >= min_value (or > min_value when allow_min is False)."""
+    if raw is None:
+        raise HTTPException(422, f"{field_name} is required and must be numeric.")
+    if isinstance(raw, bool):
+        raise HTTPException(422, f"{field_name} must be numeric, not a boolean.")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise HTTPException(422, f"{field_name} must be a valid number.")
+        try:
+            val = float(s)
+        except ValueError:
+            raise HTTPException(422, f"{field_name} must be a valid number.")
+    else:
+        raise HTTPException(422, f"{field_name} must be a valid number.")
+    if not math.isfinite(val):
+        raise HTTPException(422, f"{field_name} must be a finite number.")
+    if allow_min:
+        if val < min_value:
+            raise HTTPException(422, f"{field_name} cannot be negative." if min_value == 0.0 else f"{field_name} must be at least {min_value}.")
+    else:
+        if val <= min_value:
+            raise HTTPException(422, f"{field_name} must be greater than {min_value}.")
+    return val
+
+
 def _assert_job_access(user: m.User, job: m.Job | None) -> m.Job:
     """Enforce org isolation and restrict contractor users to jobs where contractor_id == user.id."""
     assert_same_tenant(user, job)
     if user.role == "contractor" and job.contractor_id != user.id:
         raise HTTPException(404, "Resource not found.")
     return job
+
+
+def _lock_job_in_tenant(db: Session, job_id: int, user: m.User) -> m.Job:
+    """Load and lock a Job row (FOR UPDATE on PostgreSQL) with tenant and contractor isolation checks."""
+    job = db.scalar(select(m.Job).where(m.Job.id == job_id).with_for_update())
+    return _assert_job_access(user, job)
 
 
 def _job_scope(query, user: m.User):
@@ -2792,9 +2859,14 @@ def create_organization(body: OrganizationCreateIn, db: Session = Depends(get_db
         is_active=body.is_active,
     )
     db.add(org)
-    db.commit()
+    try:
+        db.flush()
+        audit(db, user, "create_organization", "organization", org.id, f"Created organization {org.name} ({org.code})", organization_id=org.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(org)
-    audit(db, user, "create_organization", "organization", org.id, f"Created organization {org.name} ({org.code})")
     return {"id": org.id, "code": org.code, "name": org.name, "domain": org.domain, "is_active": org.is_active}
 
 
@@ -2837,8 +2909,12 @@ def update_organization(org_id: int, body: OrganizationUpdateIn, db: Session = D
         org.tax_id = body.tax_id.strip()
     if body.is_active is not None:
         org.is_active = body.is_active
-    db.commit()
-    audit(db, user, "update_organization", "organization", org.id, f"Updated organization {org.name}")
+    try:
+        audit(db, user, "update_organization", "organization", org.id, f"Updated organization {org.name}", organization_id=org.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"message": "Organization updated successfully."}
 
 
@@ -2894,9 +2970,13 @@ def create_site(body: SiteCreateIn, db: Session = Depends(get_db), user: m.User 
     if not loc_existing:
         db.add(m.Location(name=site.name, organization_id=org_id, site_id=site.id))
 
-    db.commit()
+    try:
+        audit(db, user, "create_site", "site", site.id, f"Created manufacturing site {site.name} ({site.code})", organization_id=site.organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(site)
-    audit(db, user, "create_site", "site", site.id, f"Created manufacturing site {site.name} ({site.code})")
     return {
         "id": site.id,
         "organization_id": site.organization_id,
@@ -2946,8 +3026,12 @@ def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db),
         site.timezone = body.timezone.strip()
     if body.is_active is not None:
         site.is_active = body.is_active
-    db.commit()
-    audit(db, user, "update_site", "site", site.id, f"Updated manufacturing site {site.name}")
+    try:
+        audit(db, user, "update_site", "site", site.id, f"Updated manufacturing site {site.name}", organization_id=site.organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"message": "Site updated successfully."}
 
 
@@ -3177,7 +3261,8 @@ def update_asset(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("asset.edit")),
 ):
-    asset = load_in_tenant(db, m.Asset, asset_id, user)
+    asset = db.scalar(select(m.Asset).where(m.Asset.id == asset_id).with_for_update())
+    assert_same_tenant(user, asset)
     if body.name is not None:
         clean_name = body.name.strip()
         if not clean_name:
@@ -3353,9 +3438,90 @@ VALID_PM_TRIGGERS = ("calendar", "running_hours", "condition", "event")
 
 
 def resolve_pm_interval_days(frequency_preset: str, interval_days: int | None) -> int | None:
-    if interval_days and interval_days > 0:
-        return int(interval_days)
-    return FREQUENCY_DAYS.get((frequency_preset or "monthly").strip().lower(), 30)
+    preset = (frequency_preset or "monthly").strip().lower()
+    if interval_days is not None:
+        days = _parse_whole_int(interval_days, "Calendar interval days", min_value=1)
+        return days
+    if preset == "custom":
+        raise HTTPException(422, "Custom calendar schedule requires interval_days greater than 0.")
+    if preset not in FREQUENCY_DAYS:
+        raise HTTPException(422, f"Invalid frequency_preset '{frequency_preset}'.")
+    return FREQUENCY_DAYS[preset]
+
+
+def _validate_pm_plan_config(
+    *,
+    title: str,
+    trigger_type: str,
+    frequency_preset: str,
+    interval_days: int | None,
+    interval_hours: float | None,
+    condition_metric: str | None,
+    condition_operator: str | None,
+    condition_threshold: float | None,
+    condition_cooldown_hours: int | None,
+    event_trigger: str | None,
+    estimated_hours: float | None,
+    next_due_date: date | None,
+) -> dict:
+    """Validate and normalize complete PM plan trigger configuration before persisting."""
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise HTTPException(422, "Please provide a PM plan title.")
+
+    trig = (trigger_type or "").strip().lower()
+    if trig not in VALID_PM_TRIGGERS:
+        raise HTTPException(422, f"Invalid trigger_type '{trigger_type}'. Must be one of {VALID_PM_TRIGGERS}.")
+
+    est_h = _parse_nonneg_float(estimated_hours if estimated_hours is not None else 2.0, "Estimated hours", min_value=0.0, allow_min=False)
+
+    preset = (frequency_preset or "monthly").strip().lower()
+    res_interval_days: int | None = None
+    res_interval_hours: float | None = None
+    res_metric: str | None = None
+    res_op = (condition_operator or ">=").strip()
+    res_threshold: float | None = None
+    res_cooldown = _parse_whole_int(condition_cooldown_hours if condition_cooldown_hours is not None else 24, "Condition cooldown hours", min_value=0)
+    res_event = ""
+    res_due = next_due_date
+
+    if trig == "calendar":
+        res_interval_days = resolve_pm_interval_days(preset, interval_days)
+        if not res_due:
+            res_due = date.today() + timedelta(days=res_interval_days or 30)
+    elif trig == "running_hours":
+        res_interval_hours = _parse_nonneg_float(interval_hours, "Running hours interval", min_value=0.0, allow_min=False)
+        res_due = None
+    elif trig == "condition":
+        clean_metric = (condition_metric or "").strip()
+        if not clean_metric:
+            raise HTTPException(422, "Condition trigger requires metric and threshold.")
+        if res_op not in (">=", "<="):
+            raise HTTPException(422, f"Invalid condition_operator '{res_op}'. Must be '>=' or '<='.")
+        res_threshold = _parse_nonneg_float(condition_threshold, "Condition threshold", min_value=-1e12, allow_min=True)
+        res_metric = clean_metric
+        res_due = None
+    elif trig == "event":
+        clean_event = (event_trigger or "").strip()
+        if not clean_event:
+            raise HTTPException(422, "Event trigger requires an event_trigger rule (e.g. post_breakdown, shutdown).")
+        res_event = clean_event
+        res_due = None
+
+    return {
+        "title": clean_title,
+        "trigger_type": trig,
+        "frequency_preset": preset,
+        "interval_days": res_interval_days,
+        "interval_hours": res_interval_hours,
+        "condition_metric": res_metric,
+        "condition_operator": res_op,
+        "condition_threshold": res_threshold,
+        "condition_cooldown_hours": res_cooldown,
+        "event_trigger": res_event,
+        "estimated_hours": est_h,
+        "next_due_date": res_due,
+    }
 
 
 def open_wo_for_plan(db: Session, plan_id: int) -> m.Job | None:
@@ -3911,30 +4077,21 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
     asset = load_in_tenant(db, m.Asset, body.asset_id, user)
     if body.assigned_to:
         load_in_tenant(db, m.User, body.assigned_to, user)
-    if not body.title.strip():
-        raise HTTPException(422, "Please provide a PM plan title.")
-    trig = body.trigger_type.strip().lower()
-    if trig not in VALID_PM_TRIGGERS:
-        raise HTTPException(422, f"Invalid trigger_type '{body.trigger_type}'. Must be one of {VALID_PM_TRIGGERS}.")
 
-    interval_days = None
-    next_due = body.next_due_date
-    if trig == "calendar":
-        interval_days = resolve_pm_interval_days(body.frequency_preset, body.interval_days)
-        if not next_due:
-            next_due = date.today() + timedelta(days=interval_days or 30)
-    elif trig == "running_hours":
-        if not body.interval_hours or body.interval_hours <= 0:
-            raise HTTPException(422, "Running hours interval must be greater than 0.")
-        next_due = None
-    elif trig == "condition":
-        if not body.condition_metric or body.condition_threshold is None:
-            raise HTTPException(422, "Condition trigger requires metric and threshold.")
-        next_due = None
-    elif trig == "event":
-        if not body.event_trigger.strip():
-            raise HTTPException(422, "Event trigger requires an event_trigger rule (e.g. post_breakdown, shutdown).")
-        next_due = None
+    cfg = _validate_pm_plan_config(
+        title=body.title,
+        trigger_type=body.trigger_type,
+        frequency_preset=body.frequency_preset,
+        interval_days=body.interval_days,
+        interval_hours=body.interval_hours,
+        condition_metric=body.condition_metric,
+        condition_operator=body.condition_operator,
+        condition_threshold=body.condition_threshold,
+        condition_cooldown_hours=body.condition_cooldown_hours,
+        event_trigger=body.event_trigger,
+        estimated_hours=body.estimated_hours,
+        next_due_date=body.next_due_date,
+    )
 
     org_id = resolve_create_org(user, parent_org_id=asset.organization_id)
     n = (db.scalar(select(func.max(m.MaintenancePlan.id))) or 0) + 1
@@ -3944,21 +4101,21 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
         code=f"PM-{n:04d}",
         asset_id=body.asset_id,
         din_type=body.din_type,
-        title=body.title.strip(),
+        title=cfg["title"],
         description=body.description.strip(),
-        trigger_type=trig,
-        frequency_preset=(body.frequency_preset or "monthly").strip().lower(),
-        interval_days=interval_days,
-        interval_hours=body.interval_hours if trig == "running_hours" else None,
-        condition_metric=body.condition_metric if trig == "condition" else None,
-        condition_operator=(body.condition_operator or ">=").strip(),
-        condition_threshold=body.condition_threshold if trig == "condition" else None,
-        condition_cooldown_hours=max(0, int(body.condition_cooldown_hours or 0)),
-        event_trigger=body.event_trigger.strip() if trig == "event" else "",
+        trigger_type=cfg["trigger_type"],
+        frequency_preset=cfg["frequency_preset"],
+        interval_days=cfg["interval_days"],
+        interval_hours=cfg["interval_hours"],
+        condition_metric=cfg["condition_metric"],
+        condition_operator=cfg["condition_operator"],
+        condition_threshold=cfg["condition_threshold"],
+        condition_cooldown_hours=cfg["condition_cooldown_hours"],
+        event_trigger=cfg["event_trigger"],
         last_reading_value=float(asset.running_hours or 0.0),
-        next_due_date=next_due,
+        next_due_date=cfg["next_due_date"],
         priority=body.priority,
-        estimated_hours=body.estimated_hours,
+        estimated_hours=cfg["estimated_hours"],
         assigned_to=body.assigned_to,
         loto_required=body.loto_required,
         requires_approval=bool(body.requires_approval),
@@ -3966,7 +4123,7 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db), user: m.User = Depe
     )
     db.add(plan)
     db.flush()
-    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} ({trig}) for {asset.name}", organization_id=org_id)
+    audit(db, user, "create_plan", "maintenance_plan", plan.id, f"Created {plan.code} ({cfg['trigger_type']}) for {asset.name}", organization_id=org_id)
     db.commit()
     db.refresh(plan)
     out = plan_dict(db, plan)
@@ -3985,41 +4142,60 @@ def update_plan(
     if body.assigned_to:
         load_in_tenant(db, m.User, body.assigned_to, user)
 
+    fset = body.model_fields_set
+    merged_title = body.title if "title" in fset else plan.title
+    merged_trig = body.trigger_type if ("trigger_type" in fset and body.trigger_type is not None) else plan.trigger_type
+    if "trigger_type" in fset and body.trigger_type is None:
+        raise HTTPException(422, "trigger_type cannot be null.")
+    merged_preset = body.frequency_preset if ("frequency_preset" in fset and body.frequency_preset is not None) else (plan.frequency_preset or "monthly")
+    if "interval_days" in fset:
+        merged_interval_days = body.interval_days
+    elif "frequency_preset" in fset and body.frequency_preset is not None:
+        merged_interval_days = None
+    else:
+        merged_interval_days = plan.interval_days
+    merged_interval_hours = body.interval_hours if "interval_hours" in fset else plan.interval_hours
+    merged_metric = body.condition_metric if "condition_metric" in fset else plan.condition_metric
+    merged_op = body.condition_operator if ("condition_operator" in fset and body.condition_operator is not None) else (plan.condition_operator or ">=")
+    merged_threshold = body.condition_threshold if "condition_threshold" in fset else plan.condition_threshold
+    merged_cooldown = body.condition_cooldown_hours if "condition_cooldown_hours" in fset else plan.condition_cooldown_hours
+    merged_event = body.event_trigger if ("event_trigger" in fset and body.event_trigger is not None) else (plan.event_trigger or "")
+    merged_est_hours = body.estimated_hours if "estimated_hours" in fset else plan.estimated_hours
+    merged_due = body.next_due_date if "next_due_date" in fset else plan.next_due_date
+
+    cfg = _validate_pm_plan_config(
+        title=merged_title or "",
+        trigger_type=merged_trig or "",
+        frequency_preset=merged_preset,
+        interval_days=merged_interval_days,
+        interval_hours=merged_interval_hours,
+        condition_metric=merged_metric,
+        condition_operator=merged_op,
+        condition_threshold=merged_threshold,
+        condition_cooldown_hours=merged_cooldown,
+        event_trigger=merged_event,
+        estimated_hours=merged_est_hours,
+        next_due_date=merged_due,
+    )
+
     if body.din_type is not None:
         plan.din_type = body.din_type
-    if body.title is not None and body.title.strip():
-        plan.title = body.title.strip()
+    plan.title = cfg["title"]
     if body.description is not None:
         plan.description = body.description.strip()
-    if body.trigger_type is not None:
-        trig = body.trigger_type.strip().lower()
-        if trig not in VALID_PM_TRIGGERS:
-            raise HTTPException(422, f"Invalid trigger_type '{body.trigger_type}'.")
-        plan.trigger_type = trig
-    if body.frequency_preset is not None:
-        plan.frequency_preset = body.frequency_preset.strip().lower()
-    if body.interval_days is not None:
-        plan.interval_days = body.interval_days
-    elif plan.trigger_type == "calendar" and body.frequency_preset is not None:
-        plan.interval_days = resolve_pm_interval_days(plan.frequency_preset, None)
-    if body.interval_hours is not None:
-        plan.interval_hours = body.interval_hours
-    if body.condition_metric is not None:
-        plan.condition_metric = body.condition_metric
-    if body.condition_operator is not None:
-        plan.condition_operator = body.condition_operator.strip()
-    if body.condition_threshold is not None:
-        plan.condition_threshold = body.condition_threshold
-    if body.condition_cooldown_hours is not None:
-        plan.condition_cooldown_hours = max(0, int(body.condition_cooldown_hours))
-    if body.event_trigger is not None:
-        plan.event_trigger = body.event_trigger.strip()
-    if body.next_due_date is not None:
-        plan.next_due_date = body.next_due_date
+    plan.trigger_type = cfg["trigger_type"]
+    plan.frequency_preset = cfg["frequency_preset"]
+    plan.interval_days = cfg["interval_days"]
+    plan.interval_hours = cfg["interval_hours"]
+    plan.condition_metric = cfg["condition_metric"]
+    plan.condition_operator = cfg["condition_operator"]
+    plan.condition_threshold = cfg["condition_threshold"]
+    plan.condition_cooldown_hours = cfg["condition_cooldown_hours"]
+    plan.event_trigger = cfg["event_trigger"]
+    plan.next_due_date = cfg["next_due_date"]
     if body.priority is not None:
         plan.priority = body.priority
-    if body.estimated_hours is not None:
-        plan.estimated_hours = body.estimated_hours
+    plan.estimated_hours = cfg["estimated_hours"]
     if body.assigned_to is not None:
         plan.assigned_to = body.assigned_to or None
     if body.loto_required is not None:
@@ -4031,7 +4207,7 @@ def update_plan(
     if body.active is not None:
         plan.active = body.active
 
-    audit(db, user, "update_plan", "maintenance_plan", plan.id, f"Updated {plan.code}")
+    audit(db, user, "update_plan", "maintenance_plan", plan.id, f"Updated {plan.code}", organization_id=plan.organization_id)
     db.commit()
     db.refresh(plan)
     return plan_dict(db, plan)
@@ -4782,8 +4958,7 @@ def perform_job_action(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
 
     req_perms = ACTION_PERMS.get(action)
     user_perms = set(get_user_permissions(user, db))
@@ -4910,8 +5085,21 @@ def perform_job_action(
             organization_id=job.organization_id,
         )
 
-        job.status = "completed"  # keep "completed" for backward compatibility with existing tests
-        job.end_time = now
+        pre_close_status = job.status
+        close_res = db.execute(
+            update(m.Job)
+            .where(
+                m.Job.id == job.id,
+                m.Job.status == pre_close_status,
+                m.Job.status.notin_(CLOSED_JOB_PART_STATUSES),
+            )
+            .values(status="completed", end_time=now)
+        )
+        if (close_res.rowcount or 0) == 0:
+            db.rollback()
+            raise HTTPException(409, "Work order status changed concurrently; cannot close.")
+        db.expire(job, ["parts", "checklists"])
+        db.refresh(job)
         if job.type == "repair" or job.din_type == "repair":
             if not job.breakdown_start_at:
                 job.breakdown_start_at = job.start_time or job.created_at or now
@@ -5756,14 +5944,22 @@ def add_job_part(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
     _require_any_perm(user, db, "job.work")
-    part_id = int(body["part_id"])
-    qty = int(body.get("qty", 1))
-    if qty <= 0:
-        raise HTTPException(422, "Quantity must be greater than zero.")
+    if job.status in CLOSED_JOB_PART_STATUSES:
+        raise HTTPException(409, f"Cannot add spare parts to a work order in '{job.status}' status.")
+    part_id = _parse_whole_int(body.get("part_id"), "Part ID", min_value=1)
+    qty = _parse_whole_int(body["qty"] if "qty" in body else 1, "Quantity", min_value=1)
     part = load_in_tenant(db, m.SparePart, part_id, user)
+
+    lock_res = db.execute(
+        update(m.Job)
+        .where(m.Job.id == job.id, m.Job.status.notin_(CLOSED_JOB_PART_STATUSES))
+        .values(status=m.Job.status)
+    )
+    if (lock_res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, "Cannot add spare parts; work order is already closed.")
 
     wh_main = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
     wh_id_raw = body.get("warehouse_id")
@@ -5794,6 +5990,7 @@ def add_job_part(
         )
     )
     if (res.rowcount or 0) == 0:
+        db.rollback()
         db.refresh(stock_row)
         avail = max(0, int(stock_row.on_hand or 0) - int(stock_row.reserved_qty or 0))
         raise HTTPException(409, f"Only {avail} available in stock.")
@@ -5835,23 +6032,35 @@ def remove_job_part(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
     _require_any_perm(user, db, "job.work")
+    if job.status in CLOSED_JOB_PART_STATUSES:
+        raise HTTPException(409, f"Cannot remove spare parts from a work order in '{job.status}' status.")
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
-    if jp.job_id == job_id:
-        cur_status = getattr(jp, "status", "reserved") or "reserved"
-        if cur_status == "reserved" or getattr(jp, "reservation_source", "") == "legacy_ambiguous":
-            _release_genuine_job_part(
-                db,
-                job,
-                jp,
-                user,
-                target_status="returned",
-                tx_notes="Reservation released",
-            )
-        db.delete(jp)
-        db.commit()
+    if jp.job_id != job_id:
+        raise HTTPException(404, "Work order part allocation not found.")
+    cur_status = (getattr(jp, "status", "reserved") or "reserved").strip().lower()
+    if cur_status in ("issued", "returned"):
+        raise HTTPException(409, f"Cannot delete a spare part in '{cur_status}' status. Use the part return endpoint instead.")
+    lock_res = db.execute(
+        update(m.Job)
+        .where(m.Job.id == job.id, m.Job.status.notin_(CLOSED_JOB_PART_STATUSES))
+        .values(status=m.Job.status)
+    )
+    if (lock_res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, "Cannot remove spare parts; work order is already closed.")
+    if cur_status == "reserved" or getattr(jp, "reservation_source", "") == "legacy_ambiguous":
+        _release_genuine_job_part(
+            db,
+            job,
+            jp,
+            user,
+            target_status="returned",
+            tx_notes="Reservation released",
+        )
+    db.delete(jp)
+    db.commit()
     return {"message": "Part removed."}
 
 
@@ -5863,8 +6072,7 @@ def return_job_part(
     user: m.User = Depends(current_user),
 ):
     """Return reserved or issued spare parts back to warehouse store (SCR-031)."""
-    job = load_in_tenant(db, m.Job, job_id, user)
-    _assert_job_access(user, job)
+    job = _lock_job_in_tenant(db, job_id, user)
     _require_any_perm(user, db, "job.work")
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
     if jp.job_id != job_id:
@@ -6328,24 +6536,36 @@ def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(curre
 
 @app.post("/api/parts", status_code=201)
 def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
+    clean_sku = str(body.get("sku") or "").strip()
+    clean_name = str(body.get("name") or "").strip()
+    if not clean_sku:
+        raise HTTPException(422, "Spare part SKU is required.")
+    if not clean_name:
+        raise HTTPException(422, "Spare part name is required.")
+    init_stock = _parse_whole_int(body["stock"] if "stock" in body else 0, "Opening stock", min_value=0)
+    min_level = _parse_whole_int(body["min_level"] if "min_level" in body else 0, "Minimum level", min_value=0)
+    max_level = _parse_whole_int(body["max_level"] if "max_level" in body else 0, "Maximum level", min_value=0)
+    if max_level > 0 and max_level < min_level:
+        raise HTTPException(422, "Maximum level cannot be less than minimum level.")
+    unit_cost = _parse_nonneg_float(body["unit_cost"] if "unit_cost" in body else 0.0, "Unit cost", min_value=0.0)
+
     wh_arg = body.get("warehouse_id")
     wh = load_in_tenant(db, m.Warehouse, int(wh_arg), user) if wh_arg else None
     org_id = resolve_create_org(user, body.get("organization_id"), parent_org_id=(wh.organization_id if wh else None))
     wh_main = wh or ensure_inventory_warehouses(db, organization_id=org_id, site_id=getattr(user, "site_id", None), create_if_missing=True)
-    init_stock = int(body.get("stock", 0))
     wh_id = wh_main.id
     bin_loc = body.get("location_bin", "Warehouse A-1")
     p = m.SparePart(
         organization_id=org_id,
-        sku=body["sku"].strip(),
-        name=body["name"].strip(),
+        sku=clean_sku,
+        name=clean_name,
         category=body.get("category", "General"),
         unit=body.get("unit", "pcs"),
         stock=init_stock,
-        min_level=int(body.get("min_level", 0)),
-        max_level=int(body.get("max_level", 0)),
+        min_level=min_level,
+        max_level=max_level,
         vendor=body.get("vendor", ""),
-        unit_cost=float(body.get("unit_cost", 0)),
+        unit_cost=unit_cost,
         location_bin=bin_loc,
     )
     db.add(p)
@@ -6360,8 +6580,11 @@ def create_spare_part(body: dict, db: Session = Depends(get_db), user: m.User = 
 
 @app.post("/api/parts/{part_id}/stock")
 def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("part.manage"))):
-    part = load_in_tenant(db, m.SparePart, part_id, user)
-    qty = int(body.get("qty", 0))
+    part = db.scalar(select(m.SparePart).where(m.SparePart.id == part_id).with_for_update())
+    assert_same_tenant(user, part)
+    if "qty" not in body:
+        raise HTTPException(422, "Quantity is required and must be a whole number.")
+    qty = _parse_whole_int(body["qty"], "Quantity")
     wh_arg = body.get("warehouse_id")
     if wh_arg:
         wh = load_in_tenant(db, m.Warehouse, int(wh_arg), user)
@@ -6370,10 +6593,28 @@ def adjust_part_stock(part_id: int, body: dict, db: Session = Depends(get_db), u
         wh_main = ensure_inventory_warehouses(db, organization_id=part.organization_id, create_if_missing=True)
         wh_id = wh_main.id
     stock_row = get_or_create_stock_row(db, wh_id, part.id, part.location_bin or "A-1", organization_id=part.organization_id)
-    if stock_row.on_hand + qty < stock_row.reserved_qty:
-        raise HTTPException(409, f"Cannot reduce stock below reserved quantity ({stock_row.reserved_qty}).")
-    stock_row.on_hand += qty
-    stock_row.updated_at = utcnow()
+    now_ts = utcnow()
+    adj_res = db.execute(
+        update(m.InventoryStock)
+        .where(
+            m.InventoryStock.id == stock_row.id,
+            (m.InventoryStock.on_hand + qty) >= 0,
+            (m.InventoryStock.on_hand + qty) >= m.InventoryStock.reserved_qty,
+        )
+        .values(
+            on_hand=m.InventoryStock.on_hand + qty,
+            updated_at=now_ts,
+        )
+    )
+    if (adj_res.rowcount or 0) == 0:
+        db.rollback()
+        fresh_row = db.get(m.InventoryStock, stock_row.id)
+        cur_hand = int(fresh_row.on_hand or 0) if fresh_row else 0
+        cur_res = int(fresh_row.reserved_qty or 0) if fresh_row else 0
+        if cur_hand + qty < cur_res and cur_hand + qty >= 0:
+            raise HTTPException(409, f"Cannot reduce stock below reserved quantity ({cur_res}).")
+        raise HTTPException(409, f"Cannot adjust stock by {qty:+d}; current on-hand is {cur_hand} with {cur_res} reserved.")
+    db.refresh(stock_row)
     sync_part_total_stock(db, part)
     record_inventory_tx(
         db,
@@ -9693,6 +9934,48 @@ def gdpr_export_user_data(user_id: int, db: Session = Depends(get_db), user: m.U
 
 
 # ---------------------------------------------------------------- EN 13306 REPORTING & KPIs
+def _repair_event_interval(job: m.Job, win_start: datetime, win_end: datetime) -> tuple[datetime, datetime] | None:
+    """Return clipped repair downtime interval (start, end) within [win_start, win_end), or None."""
+    s = getattr(job, "breakdown_start_at", None)
+    e = getattr(job, "breakdown_end_at", None)
+    if not (s and e):
+        if job.start_time and job.end_time:
+            s, e = job.start_time, job.end_time
+        else:
+            mins = float(getattr(job, "downtime_minutes", 0.0) or 0.0)
+            if mins > 0:
+                anchor = min(win_end, job.end_time or job.created_at or win_end)
+                s = anchor - timedelta(minutes=mins)
+                e = anchor
+            else:
+                return None
+    sc = max(win_start, s)
+    ec = min(win_end, e)
+    return (sc, ec) if ec > sc else None
+
+
+def _has_measurable_repair_duration(job: m.Job) -> bool:
+    if getattr(job, "breakdown_start_at", None) and getattr(job, "breakdown_end_at", None):
+        return True
+    if job.start_time and job.end_time:
+        return True
+    if getattr(job, "downtime_minutes", None) is not None and (getattr(job, "end_time", None) is not None or float(job.downtime_minutes or 0) > 0):
+        return True
+    return False
+
+
+def _merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    merged: list[tuple[datetime, datetime]] = []
+    for s, e in sorted(intervals):
+        if s >= e:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
 def _compute_en13306_kpis(
     db: Session,
     user: m.User | None,
@@ -9700,10 +9983,16 @@ def _compute_en13306_kpis(
     year: int | None = None,
     organization_id: int | None = None,
 ) -> dict:
-    """Compute EN 13306 Maintenance KPIs for a tenant user or explicit organization."""
+    """Compute EN 13306 Maintenance KPIs from actual fleet exposure, crew hours, and PM obligations."""
     now = utcnow()
     target_year = year or now.year
     y_start, y_end = datetime(target_year, 1, 1), datetime(target_year + 1, 1, 1)
+    if target_year < now.year:
+        period_end = y_end
+    elif target_year == now.year:
+        period_end = max(y_start, now)
+    else:
+        period_end = y_start
 
     def _scope(q, model):
         if organization_id is not None:
@@ -9712,50 +10001,241 @@ def _compute_en13306_kpis(
             return _job_scope(q, user)
         return tenant_scope(q, model, user)
 
+    event_ts = func.coalesce(m.Job.breakdown_start_at, m.Job.created_at)
     completed_jobs = db.scalars(
         _scope(
-            select(m.Job).where(
+            select(m.Job)
+            .options(selectinload(m.Job.parts))
+            .where(
                 m.Job.status.in_(["completed", "closed"]),
-                m.Job.created_at >= y_start,
-                m.Job.created_at < y_end,
+                event_ts >= y_start,
+                event_ts < y_end,
             ),
             m.Job,
         )
     ).all()
 
-    # PM Compliance: PM work orders completed on or before due date
-    scheduled_jobs = [j for j in completed_jobs if j.type == "scheduled" or j.din_type in ("servicing", "inspection")]
-    pm_on_time = sum(1 for j in scheduled_jobs if j.due_date and j.end_time and j.end_time.date() <= j.due_date)
-    pm_total = len(scheduled_jobs)
-    pm_compliance = round((pm_on_time / pm_total * 100), 1) if pm_total > 0 else 100.0
+    # D. PM Compliance: On-time completed PM obligations / Total eligible PM obligations due in period
+    pm_compliance: float | None = None
+    pm_on_time = 0
+    pm_total = 0
+    if target_year <= now.year:
+        p_start_date = y_start.date()
+        eff_end_date = date(target_year, 12, 31) if target_year < now.year else min(now.date(), date(target_year, 12, 31))
+        overdue_cutoff = eff_end_date if target_year < now.year else eff_end_date - timedelta(days=1)
 
-    # Backlog Hours: Remaining estimated hours of open planned work orders
+        completed_pm_due = db.scalars(
+            _scope(
+                select(m.Job).where(
+                    m.Job.status.in_(["completed", "closed"]),
+                    or_(m.Job.type == "scheduled", m.Job.din_type.in_(["servicing", "inspection"])),
+                    m.Job.due_date.is_not(None),
+                    m.Job.due_date >= p_start_date,
+                    m.Job.due_date <= eff_end_date,
+                ),
+                m.Job,
+            )
+        ).all()
+        overdue_open_pm = (
+            db.scalars(
+                _scope(
+                    select(m.Job).where(
+                        m.Job.status.in_(OPEN_STATES),
+                        or_(m.Job.type == "scheduled", m.Job.din_type.in_(["servicing", "inspection"])),
+                        m.Job.due_date.is_not(None),
+                        m.Job.due_date >= p_start_date,
+                        m.Job.due_date <= overdue_cutoff,
+                    ),
+                    m.Job,
+                )
+            ).all()
+            if overdue_cutoff >= p_start_date
+            else []
+        )
+        pm_on_time = sum(1 for j in completed_pm_due if j.end_time and j.due_date and j.end_time.date() <= j.due_date)
+        pm_total = len(completed_pm_due) + len(overdue_open_pm)
+
+        if user is None or user.role != "contractor":
+            tracked_plan_due = {
+                (j.plan_id, j.due_date)
+                for j in (completed_pm_due + overdue_open_pm)
+                if j.plan_id and j.due_date
+            }
+            cancelled_plan_due = set(
+                db.execute(
+                    _scope(
+                        select(m.Job.plan_id, m.Job.due_date).where(
+                            m.Job.plan_id.is_not(None),
+                            m.Job.due_date.is_not(None),
+                            m.Job.status == "cancelled",
+                            m.Job.due_date >= p_start_date,
+                            m.Job.due_date <= overdue_cutoff,
+                        ),
+                        m.Job,
+                    )
+                ).all()
+            )
+            if overdue_cutoff >= p_start_date:
+                overdue_plans = db.scalars(
+                    _scope(
+                        select(m.MaintenancePlan).where(
+                            m.MaintenancePlan.active == True,  # noqa: E712
+                            m.MaintenancePlan.trigger_type == "calendar",
+                            m.MaintenancePlan.next_due_date.is_not(None),
+                            m.MaintenancePlan.next_due_date >= p_start_date,
+                            m.MaintenancePlan.next_due_date <= overdue_cutoff,
+                        ),
+                        m.MaintenancePlan,
+                    )
+                ).all()
+                for pl in overdue_plans:
+                    if (pl.id, pl.next_due_date) not in tracked_plan_due and (pl.id, pl.next_due_date) not in cancelled_plan_due:
+                        pm_total += 1
+
+        if pm_total > 0:
+            pm_compliance = round((pm_on_time / pm_total) * 100.0, 1)
+
+    # Backlog Hours: remaining estimated hours of open work orders
     open_jobs = db.scalars(_scope(select(m.Job).where(m.Job.status.in_(OPEN_STATES)), m.Job)).all()
-    backlog_hours = round(sum(j.estimated_hours for j in open_jobs), 1)
+    backlog_hours = round(sum(float(j.estimated_hours or 0.0) for j in open_jobs), 1)
 
-    # Wrench Time %: Active repair hands-on hours vs total elapsed time
+    # C. Wrench Time %: hands-on recorded labour hours vs crew-weighted active elapsed hours
+    measurable_jobs = [j for j in completed_jobs if j.start_time and j.end_time and j.end_time > j.start_time]
+    wrench_time_pct: float | None = None
+    if measurable_jobs:
+        m_job_ids = [j.id for j in measurable_jobs]
+        assign_rows = db.execute(
+            select(m.WorkOrderAssignment.job_id, m.WorkOrderAssignment.user_id).where(m.WorkOrderAssignment.job_id.in_(m_job_ids))
+        ).all()
+        crew_by_job: dict[int, set[int]] = {}
+        for jid_val, uid_val in assign_rows:
+            if uid_val is not None:
+                crew_by_job.setdefault(int(jid_val), set()).add(int(uid_val))
+        total_person_elapsed = 0.0
+        total_recorded_labour = 0.0
+        for j in measurable_jobs:
+            elapsed_h = max(0.0, (j.end_time - j.start_time).total_seconds() / 3600.0)
+            crew = set(crew_by_job.get(j.id, set()))
+            if j.assigned_to is not None:
+                crew.add(int(j.assigned_to))
+            crew_count = max(1, len(crew))
+            total_person_elapsed += elapsed_h * crew_count
+            total_recorded_labour += max(0.0, float(j.labour_hours or 0.0))
+        if total_person_elapsed > 0.0:
+            wrench_time_pct = min(100.0, round((total_recorded_labour / total_person_elapsed) * 100.0, 1))
+
+    # Qualifying repairs for MTTR / MTBF
     repairs = [j for j in completed_jobs if j.type == "repair" or j.din_type == "repair"]
-    total_labour = sum(j.labour_hours for j in repairs)
-    total_elapsed = sum(hours_between(j.start_time, j.end_time) for j in repairs)
-    wrench_time_pct = round((total_labour / max(1.0, total_elapsed) * 100), 1) if total_elapsed > 0 else 65.0
-    wrench_time_pct = min(100.0, max(15.0, wrench_time_pct))
+    measurable_repairs = [j for j in repairs if _has_measurable_repair_duration(j)]
+    failure_count = len(repairs)
+    total_repair_event_hours = sum(compute_job_downtime_hours(j) for j in measurable_repairs)
+    mttr: float | None = round(total_repair_event_hours / len(measurable_repairs), 1) if measurable_repairs else None
 
-    # MTBF (Mean Time Between Failures) & MTTR (Mean Time To Repair)
-    failure_count = max(1, len(repairs))
-    total_repair_downtime = sum(compute_job_downtime_hours(j) for j in repairs)
-    total_operating_hours = (365 * 24 * 7) - total_repair_downtime  # Approx 7 major assets
-    mtbf = round(total_operating_hours / failure_count, 1)
-    mttr = round(total_repair_downtime / failure_count, 1)
+    # A & E. Asset-level scheduled operating exposure and merged downtime (no double-counting overlaps)
+    assets = db.scalars(
+        _scope(
+            select(m.Asset).where(
+                m.Asset.tier.in_(["asset", "system"]),
+                func.coalesce(m.Asset.status, "operational") != "decommissioned",
+            ),
+            m.Asset,
+        )
+    ).all()
 
-    # MTTA (Mean Time To Acknowledge): created to start_time
-    started_jobs = [j for j in completed_jobs if j.start_time]
-    mtta_hours = round(
-        sum((j.start_time - j.created_at).total_seconds() / 3600 for j in started_jobs) / max(1, len(started_jobs)), 1
+    repairs_by_asset: dict[int, list[m.Job]] = {}
+    for j in repairs:
+        repairs_by_asset.setdefault(int(j.asset_id), []).append(j)
+
+    total_scheduled_exposure = 0.0
+    total_merged_downtime = 0.0
+    eligible_asset_ids: list[int] = []
+
+    if period_end > y_start and assets:
+        for a in assets:
+            if a.install_date is not None:
+                life_start = datetime(a.install_date.year, a.install_date.month, a.install_date.day)
+            else:
+                life_start = a.created_at or y_start
+                for j in repairs_by_asset.get(a.id, []):
+                    iv_raw = _repair_event_interval(j, y_start, period_end)
+                    if iv_raw and iv_raw[0] < life_start:
+                        life_start = iv_raw[0]
+                    elif j.created_at and j.created_at < life_start:
+                        life_start = j.created_at
+
+            asset_start = max(y_start, life_start)
+            asset_end = period_end
+            if asset_end <= asset_start:
+                continue
+
+            eligible_asset_ids.append(a.id)
+            asset_sched_h = (asset_end - asset_start).total_seconds() / 3600.0
+            intervals = []
+            for j in repairs_by_asset.get(a.id, []):
+                iv = _repair_event_interval(j, asset_start, asset_end)
+                if iv is not None:
+                    intervals.append(iv)
+            merged_ivs = _merge_intervals(intervals)
+            asset_dt_h = sum((e - s).total_seconds() / 3600.0 for s, e in merged_ivs)
+            asset_dt_h = min(asset_sched_h, asset_dt_h)
+
+            total_scheduled_exposure += asset_sched_h
+            total_merged_downtime += asset_dt_h
+
+    availability: float | None = None
+    scheduled_uptime_hours = max(0.0, total_scheduled_exposure - total_merged_downtime)
+    if total_scheduled_exposure > 0.0:
+        availability = round((scheduled_uptime_hours / total_scheduled_exposure) * 100.0, 1)
+
+    # Prefer recorded ConditionReading(metric='running_hours') deltas when available across active assets
+    recorded_operating_hours = 0.0
+    use_recorded_hours = False
+    if eligible_asset_ids and period_end > y_start:
+        rh_readings = db.scalars(
+            _scope(
+                select(m.ConditionReading)
+                .where(
+                    m.ConditionReading.asset_id.in_(eligible_asset_ids),
+                    m.ConditionReading.metric == "running_hours",
+                    m.ConditionReading.recorded_at >= y_start,
+                    m.ConditionReading.recorded_at < period_end,
+                )
+                .order_by(m.ConditionReading.recorded_at.asc(), m.ConditionReading.id.asc()),
+                m.ConditionReading,
+            )
+        ).all()
+        by_aid_rh: dict[int, list[float]] = {}
+        for r in rh_readings:
+            by_aid_rh.setdefault(int(r.asset_id), []).append(float(r.value or 0.0))
+        if len(by_aid_rh) == len(eligible_asset_ids) and all(len(vals) >= 2 and vals[-1] >= vals[0] for vals in by_aid_rh.values()):
+            recorded_operating_hours = sum(vals[-1] - vals[0] for vals in by_aid_rh.values())
+            if recorded_operating_hours > 0.0:
+                use_recorded_hours = True
+
+    operating_hours_basis: str | None = None
+    operating_time: float | None = None
+    if use_recorded_hours:
+        operating_time = recorded_operating_hours
+        operating_hours_basis = "recorded"
+    elif total_scheduled_exposure > 0.0:
+        operating_time = scheduled_uptime_hours
+        operating_hours_basis = "estimated"
+
+    mtbf: float | None = None
+    if failure_count > 0 and operating_time is not None:
+        mtbf = round(operating_time / failure_count, 1)
+
+    # MTTA: Mean Time To Acknowledge (created_at -> start_time)
+    started_jobs = [j for j in completed_jobs if j.start_time and j.created_at and j.start_time >= j.created_at]
+    mtta_hours: float | None = (
+        round(sum((j.start_time - j.created_at).total_seconds() / 3600.0 for j in started_jobs) / len(started_jobs), 1)
+        if started_jobs
+        else None
     )
 
-    # Total Maintenance Cost
+    maintenance_hours = round(sum(max(0.0, float(j.labour_hours or 0.0)) for j in completed_jobs), 1)
     total_cost = sum(
-        _job_parts_cost(j) + (j.labour_hours * j.labour_rate) + (j.contractor_invoice_amount or 0.0)
+        _job_parts_cost(j) + (float(j.labour_hours or 0.0) * float(j.labour_rate or 0.0)) + (j.contractor_invoice_amount or 0.0)
         for j in completed_jobs
     )
 
@@ -9771,9 +10251,15 @@ def _compute_en13306_kpis(
         "mttr_hours": mttr,
         "mtta_hours": mtta_hours,
         "total_cost": round(total_cost, 2),
-        "failure_count": len(repairs),
-        # Backwards compatible keys for existing frontend
-        "availability": round(100.0 - (total_repair_downtime / (365 * 24) * 100), 1),
+        "failure_count": failure_count,
+        "maintenance_hours": maintenance_hours,
+        "operating_hours": round(operating_time, 1) if operating_time is not None else None,
+        "operating_hours_basis": operating_hours_basis,
+        "mtbf_basis": operating_hours_basis if mtbf is not None else None,
+        "scheduled_exposure_hours": round(total_scheduled_exposure, 1),
+        "downtime_hours": round(total_merged_downtime, 1),
+        "availability": availability,
+        "availability_basis": "scheduled_calendar" if availability is not None else None,
         "planned_pct": pm_compliance,
         "pm_compliance": pm_compliance,
     }
@@ -10516,28 +11002,66 @@ def request_transfer(asset_id: int, body: dict, db: Session = Depends(get_db), u
 
 @app.post("/api/transfers/{transfer_id}/{decision}")
 def decide_transfer(transfer_id: int, decision: str, body: dict = {}, db: Session = Depends(get_db), user: m.User = Depends(require("transfer.decide"))):
-    t = load_in_tenant(db, m.Transfer, transfer_id, user)
-    if t.status != "pending":
+    if decision not in ("approve", "reject"):
+        raise HTTPException(400, "Decision must be approve or reject.")
+    t_initial = load_in_tenant(db, m.Transfer, transfer_id, user)
+    if t_initial.status != "pending":
         raise HTTPException(404, "Transfer not pending.")
-    if decision in ("approve", "reject") and t.requested_by == user.id:
+    if t_initial.requested_by == user.id:
         raise HTTPException(403, "Another authorized approver must decide this transfer.")
 
     if decision == "approve":
-        t.status = "approved"
-        t.decided_by = user.id
-        from_loc = t.asset.location.name
-        t.asset.location_id = t.to_location_id
+        # Lock in consistent order (Asset -> Transfer) to serialize with update_asset(is_movable=...)
+        asset = db.scalar(select(m.Asset).where(m.Asset.id == t_initial.asset_id).with_for_update())
+        t = db.scalar(select(m.Transfer).where(m.Transfer.id == transfer_id).with_for_update())
+        if not t or t.status != "pending":
+            db.rollback()
+            raise HTTPException(404, "Transfer not pending.")
+        if not asset or not asset.is_movable:
+            db.rollback()
+            raise HTTPException(409, "This asset is now fixed and cannot be transferred.")
+
+        from_loc = asset.location.name if asset.location else ""
+        asset_res = db.execute(
+            update(m.Asset)
+            .where(m.Asset.id == asset.id, m.Asset.is_movable == True)  # noqa: E712
+            .values(location_id=t.to_location_id)
+        )
+        if (asset_res.rowcount or 0) == 0:
+            db.rollback()
+            raise HTTPException(409, "This asset is now fixed and cannot be transferred.")
+
+        tr_res = db.execute(
+            update(m.Transfer)
+            .where(m.Transfer.id == t.id, m.Transfer.status == "pending")
+            .values(status="approved", decided_by=user.id)
+        )
+        if (tr_res.rowcount or 0) == 0:
+            db.rollback()
+            raise HTTPException(404, "Transfer not pending.")
+
+        db.refresh(t)
+        db.refresh(asset)
         db.add(m.LocationHistory(organization_id=t.organization_id, site_id=t.site_id, asset_id=t.asset_id, from_location=from_loc, to_location=t.to_location.name))
-        notify(db, [t.requested_by], f"Transfer approved: {t.asset.name} is now at {t.to_location.name}", organization_id=t.organization_id)
-        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {t.asset.code} to {t.to_location.name}", organization_id=t.organization_id)
-    elif decision == "reject":
-        t.status = "rejected"
-        t.decided_by = user.id
-        t.reason = body.get("reason", t.reason)
+        notify(db, [t.requested_by], f"Transfer approved: {asset.name} is now at {t.to_location.name}", organization_id=t.organization_id)
+        audit(db, user, "approve_transfer", "transfer", t.id, f"Approved move of {asset.code} to {t.to_location.name}", organization_id=t.organization_id)
+    else:
+        t = db.scalar(select(m.Transfer).where(m.Transfer.id == transfer_id).with_for_update())
+        if not t or t.status != "pending":
+            db.rollback()
+            raise HTTPException(404, "Transfer not pending.")
+        new_reason = body.get("reason", t.reason)
+        tr_res = db.execute(
+            update(m.Transfer)
+            .where(m.Transfer.id == t.id, m.Transfer.status == "pending")
+            .values(status="rejected", decided_by=user.id, reason=new_reason)
+        )
+        if (tr_res.rowcount or 0) == 0:
+            db.rollback()
+            raise HTTPException(404, "Transfer not pending.")
+        db.refresh(t)
         notify(db, [t.requested_by], f"Transfer rejected: {t.asset.name}", organization_id=t.organization_id)
         audit(db, user, "reject_transfer", "transfer", t.id, f"Rejected move of {t.asset.code}", organization_id=t.organization_id)
-    else:
-        raise HTTPException(400, "Decision must be approve or reject.")
 
     db.commit()
     return {"id": t.id, "status": t.status}
@@ -10747,9 +11271,14 @@ def create_calibration(
         notes=body.notes.strip(),
     )
     db.add(cal)
-    db.commit()
+    try:
+        db.flush()
+        audit(db, user, "create", "calibration", cal.id, f"Logged calibration {cal.certificate_number} for {asset.code} ({cal.result})", organization_id=asset.organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(cal)
-    audit(db, user, "create", "calibration", cal.id, f"Logged calibration {cal.certificate_number} for {asset.code} ({cal.result})", organization_id=asset.organization_id)
     return calibration_dict(cal)
 
 
@@ -10793,9 +11322,13 @@ def update_calibration(
     if body.notes is not None:
         cal.notes = body.notes.strip()
 
-    db.commit()
+    try:
+        audit(db, user, "update", "calibration", cal.id, f"Updated calibration {cal.certificate_number}", organization_id=cal.organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(cal)
-    audit(db, user, "update", "calibration", cal.id, f"Updated calibration {cal.certificate_number}", organization_id=cal.organization_id)
     return calibration_dict(cal)
 
 
