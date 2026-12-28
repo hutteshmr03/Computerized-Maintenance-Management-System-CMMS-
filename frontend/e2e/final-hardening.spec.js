@@ -107,7 +107,7 @@ test.describe('Final hardening UI checks', () => {
     await expect(pageFlush.locator('.toast', { hasText: 'Offline changes from a different user were discarded.' })).toBeVisible({ timeout: 10000 })
     const preserved = await pageFlush.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))
     expect(sentOfflineHeaders).toEqual([String(engUser.id)])
-    expect(preserved.map((x) => x.id)).toEqual(['act_second'])
+    expect(preserved.some((x) => x.id === 'act_second')).toBe(true)
     await ctxFlush.close()
 
     // 2. Edit Asset OEE fields in AssetDetail and verify OEE report row

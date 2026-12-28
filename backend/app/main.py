@@ -513,9 +513,31 @@ def _build_kpis_csv(kpis: dict) -> str:
 
 
 def _build_oee_csv(data: list[dict]) -> str:
-    headers = ["Asset ID", "Asset Name", "Code", "Criticality", "Availability %", "Performance %", "Quality %", "OEE %", "Downtime (h)"]
+    headers = [
+        "Asset ID",
+        "Asset Name",
+        "Code",
+        "Criticality",
+        "Availability %",
+        "Performance %",
+        "Quality %",
+        "OEE %",
+        "Downtime (h)",
+        "Performance & Quality Basis",
+    ]
     rows = [headers] + [
-        [d["asset_id"], d["asset_name"], d["code"], d["criticality"], d["availability_pct"], d["performance_pct"], d["quality_pct"], d["oee_pct"], d["downtime_hours"]]
+        [
+            d["asset_id"],
+            d["asset_name"],
+            d["code"],
+            d["criticality"],
+            d["availability_pct"],
+            d["performance_pct"],
+            d["quality_pct"],
+            d["oee_pct"],
+            d["downtime_hours"],
+            d.get("performance_quality_basis") or "assumed",
+        ]
         for d in data
     ]
     return "\n".join([",".join([f'"{str(cell).replace(chr(34), chr(34) * 2)}"' for cell in r]) for r in rows])
@@ -550,11 +572,19 @@ def _build_scheduled_report_payload(db: Session, org_id: int, report_type: str, 
             for row in oee_rows[:15]
         ]
         table_txt = "\n".join(lines) if lines else "- No active equipment records found."
+        has_recorded = any(row.get("performance_quality_basis") == "recorded" for row in oee_rows)
+        has_assumed = any((row.get("performance_quality_basis") or "assumed") == "assumed" for row in oee_rows)
+        note_lines = []
+        if has_assumed or not oee_rows:
+            note_lines.append("Note: Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.")
+        if has_recorded:
+            note_lines.append("Performance and Quality are recorded values.")
+        notes_block = "\n".join(note_lines)
         body_txt = (
             f"Hello,\n\n"
             f"Report: {title} ({now.year}, {len(oee_rows)} asset(s))\n\n"
             f"{table_txt}\n\n"
-            f"Note: Performance and Quality use standard assumed values; Availability is calculated from recorded downtime.\n"
+            f"{notes_block}\n"
             f"OEE table CSV report attached.\nGenerated: {generated_str}\n"
         )
         return title, body_txt, _build_oee_csv(oee_rows)
@@ -5042,6 +5072,9 @@ def perform_job_action(
             labour_cost = job.labour_hours * job.labour_rate
             contractor_cost = job.contractor_invoice_amount or 0.0
             job.cost_centre.budget_spent += (parts_cost + labour_cost + contractor_cost)
+            for jp in (job.parts or []):
+                if (getattr(jp, "status", "reserved") or "reserved") != "returned":
+                    jp.budget_charged_amount = float(jp.qty or 0) * float(jp.unit_cost or 0.0)
 
         # Update linked PM plan metrics upon PM WO completion
         if job.plan_id:
@@ -5885,8 +5918,10 @@ def return_job_part(
             notes="Returned unused material to store",
             organization_id=job.organization_id,
         )
-        if job.status in ("completed", "closed") and job.cost_centre_id:
-            credit_amt = float(jp.qty or 0) * float(jp.unit_cost or 0.0)
+        recorded_charged = float(getattr(jp, "budget_charged_amount", None) or 0.0)
+        raw_return_val = float(jp.qty or 0) * float(jp.unit_cost or 0.0)
+        credit_amt = min(recorded_charged, raw_return_val) if recorded_charged > 0 else 0.0
+        if job.status in ("completed", "closed") and job.cost_centre_id and credit_amt > 0:
             credit_claim = db.execute(
                 update(m.JobPart)
                 .where(
@@ -5897,17 +5932,16 @@ def return_job_part(
                 .values(budget_credited_on_return=True)
             )
             if (credit_claim.rowcount or 0) > 0:
-                if credit_amt > 0:
-                    db.execute(
-                        update(m.CostCentre)
-                        .where(m.CostCentre.id == job.cost_centre_id)
-                        .values(
-                            budget_spent=case(
-                                (m.CostCentre.budget_spent >= credit_amt, m.CostCentre.budget_spent - credit_amt),
-                                else_=0.0,
-                            )
+                db.execute(
+                    update(m.CostCentre)
+                    .where(m.CostCentre.id == job.cost_centre_id)
+                    .values(
+                        budget_spent=case(
+                            (m.CostCentre.budget_spent >= credit_amt, m.CostCentre.budget_spent - credit_amt),
+                            else_=0.0,
                         )
                     )
+                )
                 audit(
                     db,
                     user,

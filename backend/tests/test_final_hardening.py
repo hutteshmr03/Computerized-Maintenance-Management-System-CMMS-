@@ -132,6 +132,41 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
         json={"name": f"CC Asset {uuid.uuid4().hex[:4]}", "location_id": locs[0]["id"], "requires_calibration": False},
     ).json()
 
+    # Pre-closure return leaves budget_spent untouched and budget_credited_on_return False
+    asset_pre = client.post(
+        "/api/assets",
+        headers=admin,
+        json={"name": f"CC PreClose {uuid.uuid4().hex[:4]}", "location_id": locs[0]["id"], "requires_calibration": False},
+    ).json()
+    job_pre = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={
+            "asset_id": asset_pre["id"],
+            "type": "repair",
+            "title": "Pre-closure Return Test",
+            "priority": "medium",
+            "cost_centre_id": cc["id"],
+        },
+    ).json()
+    jpre_id = job_pre["id"]
+    assert client.post(f"/api/jobs/{jpre_id}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jpre_id}/action/approve", headers=mgr, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jpre_id}/action/start", headers=tech, json={}).status_code == 200
+    jp_pre_id = client.post(
+        f"/api/jobs/{jpre_id}/parts",
+        headers=tech,
+        json={"part_id": part["id"], "qty": 2, "warehouse_id": wh_id},
+    ).json()["parts"][0]["id"]
+    assert client.post(f"/api/jobs/{jpre_id}/parts/{jp_pre_id}/return", headers=tech, json={}).status_code == 200
+    cc_after_pre = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
+    assert cc_after_pre["budget_spent"] == 0.0
+    with SessionLocal() as db:
+        jp_pre_db = db.get(m.JobPart, jp_pre_id)
+        assert jp_pre_db.status == "returned"
+        assert jp_pre_db.budget_credited_on_return is False
+        assert jp_pre_db.budget_charged_amount is None
+
     job = client.post(
         "/api/jobs",
         headers=tech,
@@ -174,8 +209,11 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
 
     cc_after_close = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
     assert cc_after_close["budget_spent"] == 700.0  # 4*150 + 1*100
+    with SessionLocal() as db:
+        jp_charged = db.get(m.JobPart, jp_id)
+        assert jp_charged.budget_charged_amount == 600.0
 
-    # Return issued part after job close -> credits 600 back to cost centre, writes audit, restores stock
+    # Return issued part after job close -> credits 600 back to cost centre once, writes audit, restores stock
     ret_res = client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=tech, json={})
     assert ret_res.status_code == 200, ret_res.text
     cc_after_ret = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
@@ -196,13 +234,50 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
         )
         assert credit_audit is not None
 
-    # Second return attempt fails 409 and never credits twice
+    # Double return attempt fails 409 and never double credits
     ret_dup = client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=tech, json={})
     assert ret_dup.status_code == 409
     cc_after_dup = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
     assert cc_after_dup["budget_spent"] == 100.0
 
-    # Floor test on "closed" job when budget_spent < credit amount (never goes negative)
+    # Never charged row (e.g. job closed without cost centre / legacy null budget_charged_amount) -> NO credit even if cc linked later
+    asset_noc = client.post(
+        "/api/assets",
+        headers=admin,
+        json={"name": f"CC NeverCharged {uuid.uuid4().hex[:4]}", "location_id": locs[0]["id"], "requires_calibration": False},
+    ).json()
+    job_noc = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={"asset_id": asset_noc["id"], "type": "repair", "title": "No Charge Close Test", "priority": "medium"},
+    ).json()
+    jnoc_id = job_noc["id"]
+    client.post(f"/api/jobs/{jnoc_id}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{jnoc_id}/action/approve", headers=mgr, json={})
+    client.post(f"/api/jobs/{jnoc_id}/action/start", headers=tech, json={})
+    jp_noc_id = client.post(f"/api/jobs/{jnoc_id}/parts", headers=tech, json={"part_id": part["id"], "qty": 2, "warehouse_id": wh_id}).json()["parts"][0]["id"]
+    for step in client.get(f"/api/jobs/{jnoc_id}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            client.post(f"/api/jobs/{jnoc_id}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True})
+    client.put(f"/api/jobs/{jnoc_id}/work", headers=tech, json={"breakdown_reason": "Wear", "action_taken": "Swapped"})
+    assert client.post(
+        f"/api/jobs/{jnoc_id}/action/close",
+        headers=tech,
+        json={"signature_password": DEMO_TECH[1], "signature_meaning": "Close WO"},
+    ).status_code == 200
+    with SessionLocal() as db:
+        jn_obj = db.get(m.Job, jnoc_id)
+        jn_obj.cost_centre_id = cc["id"]
+        jpn_obj = db.get(m.JobPart, jp_noc_id)
+        assert jpn_obj.budget_charged_amount is None
+        db.commit()
+    assert client.post(f"/api/jobs/{jnoc_id}/parts/{jp_noc_id}/return", headers=tech, json={}).status_code == 200
+    cc_after_noc = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
+    assert cc_after_noc["budget_spent"] == 100.0  # Unchanged: nothing was charged
+    with SessionLocal() as db:
+        assert db.get(m.JobPart, jp_noc_id).budget_credited_on_return is False
+
+    # Floor test on closed job when recorded budget_charged_amount (300) > remaining budget_spent (50) -> floors at 0.0
     asset2 = client.post(
         "/api/assets",
         headers=admin,
@@ -218,15 +293,18 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
     client.post(f"/api/jobs/{j2id}/action/approve", headers=mgr, json={})
     client.post(f"/api/jobs/{j2id}/action/start", headers=tech, json={})
     jp2_id = client.post(f"/api/jobs/{j2id}/parts", headers=tech, json={"part_id": part["id"], "qty": 2, "warehouse_id": wh_id}).json()["parts"][0]["id"]
+    for step in client.get(f"/api/jobs/{j2id}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            client.post(f"/api/jobs/{j2id}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True})
+    client.put(f"/api/jobs/{j2id}/work", headers=tech, json={"breakdown_reason": "Wear", "action_taken": "Swapped"})
+    assert client.post(
+        f"/api/jobs/{j2id}/action/close",
+        headers=tech,
+        json={"signature_password": DEMO_TECH[1], "signature_meaning": "Close WO"},
+    ).status_code == 200
     with SessionLocal() as db:
-        j2_obj = db.get(m.Job, j2id)
-        j2_obj.status = "closed"
-        jp2_obj = db.get(m.JobPart, jp2_id)
-        jp2_obj.status = "issued"
-        jp2_obj.is_stock_reserved = False
-        jp2_obj.reserved_qty = 0
-        cc_obj = db.get(m.CostCentre, cc["id"])
-        cc_obj.budget_spent = 50.0  # smaller than 2 * 150 = 300 credit
+        assert db.get(m.JobPart, jp2_id).budget_charged_amount == 300.0
+        db.get(m.CostCentre, cc["id"]).budget_spent = 50.0
         db.commit()
     assert client.post(f"/api/jobs/{j2id}/parts/{jp2_id}/return", headers=tech, json={}).status_code == 200
     cc_floored = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
@@ -248,7 +326,7 @@ def test_sop_reject_requires_non_empty_reason(client):
 
     # Rejecting draft SOP with empty, null, or non-string reasons -> 422 (never 500)
     assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={}).status_code == 422
-    for invalid_reason in (5, [], {}, None, "  "):
+    for invalid_reason in (5, [], {}, True, None, "  "):
         bad_res = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": invalid_reason})
         assert bad_res.status_code == 422, f"Expected 422 for {invalid_reason!r}, got {bad_res.status_code}: {bad_res.text}"
 
@@ -266,7 +344,7 @@ def test_sop_reject_requires_non_empty_reason(client):
     ).status_code == 200
     rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev_id = rev["revision_id"]
-    for invalid_reason in (5, [], {}, None, "  "):
+    for invalid_reason in (5, [], {}, True, None, "  "):
         bad_rev_res = client.post(
             f"/api/sops/{sid}/action/reject",
             headers=qa,
@@ -360,8 +438,8 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
     assert part_row["quality_pct"] == 98.5
     assert part_row["performance_quality_basis"] == "assumed"
 
-    # 4. Alembic 0027 upgrade & downgrade roundtrip on disposable SQLite
-    db_file = tmp_path / "mig0027.db"
+    # 4. Alembic 0027 & 0028 upgrade & downgrade roundtrip on disposable SQLite
+    db_file = tmp_path / "mig0028.db"
     db_url = normalize_database_url(f"sqlite:///{db_file}")
     monkeypatch.setenv("DATABASE_URL", db_url)
     eng = create_engine(db_url)
@@ -372,11 +450,17 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
         cfg = Config(os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic.ini"))
         cfg.set_main_option("sqlalchemy.url", db_url)
         cfg.set_main_option("script_location", os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic"))
+        assert cfg is not None
         command.stamp(cfg, "0026_sop_rev_job_part_res")
         command.upgrade(cfg, "head")
         with eng.connect() as conn:
             insp = sa_inspect(conn)
             assert {"oee_performance_pct", "oee_quality_pct"}.issubset({c["name"] for c in insp.get_columns("assets")})
+            assert {"budget_credited_on_return", "budget_charged_amount"}.issubset({c["name"] for c in insp.get_columns("job_parts")})
+        command.downgrade(cfg, "0027_asset_oee_jp_credit")
+        with eng.connect() as conn:
+            insp = sa_inspect(conn)
+            assert "budget_charged_amount" not in {c["name"] for c in insp.get_columns("job_parts")}
             assert "budget_credited_on_return" in {c["name"] for c in insp.get_columns("job_parts")}
         command.downgrade(cfg, "0026_sop_rev_job_part_res")
         with eng.connect() as conn:
@@ -386,3 +470,96 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
         command.upgrade(cfg, "head")
     finally:
         eng.dispose()
+
+
+def test_oee_csv_basis_and_scheduled_email_note(client):
+    """OEE CSV export includes performance_quality_basis and email note adapts to recorded vs assumed."""
+    from app import main as app_main
+
+    admin = login(client, *DEMO_ADMIN)
+    mgr = login(client, *DEMO_MGR)
+    locs = client.get("/api/locations", headers=admin).json()
+
+    a_assumed = client.post(
+        "/api/assets",
+        headers=admin,
+        json={"name": f"CSV Assumed {uuid.uuid4().hex[:4]}", "location_id": locs[0]["id"], "requires_calibration": False},
+    ).json()
+    a_recorded = client.post(
+        "/api/assets",
+        headers=admin,
+        json={
+            "name": f"CSV Recorded {uuid.uuid4().hex[:4]}",
+            "location_id": locs[0]["id"],
+            "requires_calibration": False,
+            "oee_performance_pct": 91.5,
+            "oee_quality_pct": 99.2,
+        },
+    ).json()
+
+    csv_res = client.get("/api/reports/export?report_type=oee", headers=mgr)
+    assert csv_res.status_code == 200
+    lines = csv_res.text.strip().splitlines()
+    assert "Performance & Quality Basis" in lines[0]
+    row_assumed = next(ln for ln in lines[1:] if a_assumed["name"] in ln)
+    row_recorded = next(ln for ln in lines[1:] if a_recorded["name"] in ln)
+    assert row_assumed.rstrip().endswith('"assumed"')
+    assert row_recorded.rstrip().endswith('"recorded"')
+
+    # Purely recorded org: OEE email must NOT print assumed-values note and MUST print recorded note
+    tag = uuid.uuid4().hex[:6].upper()
+    with SessionLocal() as db:
+        org = m.Organization(name=f"OEE Rec Org {tag}", code=f"OREC{tag}")
+        db.add(org)
+        db.flush()
+        site = m.Site(organization_id=org.id, code=f"S{tag}", name="Rec Site")
+        db.add(site)
+        db.flush()
+        loc = m.Location(organization_id=org.id, site_id=site.id, name=f"Plant R {tag}")
+        db.add(loc)
+        db.flush()
+        rec_only = m.Asset(
+            organization_id=org.id,
+            site_id=site.id,
+            location_id=loc.id,
+            code=f"REC-{tag}",
+            name="Recorded Line",
+            category="CNC",
+            criticality="A",
+            oee_performance_pct=92.0,
+            oee_quality_pct=99.5,
+        )
+        db.add(rec_only)
+        db.flush()
+        _, rec_body, rec_csv = app_main._build_scheduled_report_payload(db, org.id, "oee", utcnow())
+        assert "Performance and Quality are recorded values." in rec_body
+        assert "assumed values" not in rec_body
+        assert '"recorded"' in rec_csv
+
+        # Purely assumed org: OEE email must print assumed-values note and NOT recorded note
+        org2 = m.Organization(name=f"OEE Ass Org {tag}", code=f"OASS{tag}")
+        db.add(org2)
+        db.flush()
+        site2 = m.Site(organization_id=org2.id, code=f"S2{tag}", name="Ass Site")
+        db.add(site2)
+        db.flush()
+        loc2 = m.Location(organization_id=org2.id, site_id=site2.id, name=f"Plant A {tag}")
+        db.add(loc2)
+        db.flush()
+        db.add(
+            m.Asset(
+                organization_id=org2.id,
+                site_id=site2.id,
+                location_id=loc2.id,
+                code=f"ASS-{tag}",
+                name="Assumed Line",
+                category="Pump",
+                criticality="B",
+            )
+        )
+        db.flush()
+        _, ass_body, ass_csv = app_main._build_scheduled_report_payload(db, org2.id, "oee", utcnow())
+        assert "assumed values" in ass_body
+        assert "Performance and Quality are recorded values." not in ass_body
+        assert '"assumed"' in ass_csv
+        db.rollback()

@@ -189,6 +189,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("is_stock_reserved", bool_false_def),
             ("reservation_source", "VARCHAR(30) DEFAULT 'bom_recommended'"),
             ("status", "VARCHAR(20) DEFAULT 'recommended'"),
+            ("budget_charged_amount", "FLOAT"),
             ("budget_credited_on_return", bool_false_def),
         ])
 

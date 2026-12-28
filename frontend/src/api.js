@@ -5,6 +5,30 @@ const TIMEOUT_MINUTES_KEY = 'cmms_session_timeout_minutes'
 const SESSION_EXPIRED_MSG_KEY = 'cmms_session_expired_msg'
 const USER_ID_KEY = 'cmms_user_id'
 const LAST_USER_ID_KEY = 'cmms_last_user_id'
+const SESSION_GEN_KEY = 'cmms_session_gen'
+
+let memorySessionGen = 0
+
+export function getSessionGeneration() {
+  try {
+    const raw = localStorage.getItem(SESSION_GEN_KEY)
+    const parsed = parseInt(raw || '', 10)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      if (parsed > memorySessionGen) memorySessionGen = parsed
+      return memorySessionGen
+    }
+  } catch { /* storage blocked */ }
+  return memorySessionGen
+}
+
+export function bumpSessionGeneration() {
+  const next = getSessionGeneration() + 1
+  memorySessionGen = next
+  try {
+    localStorage.setItem(SESSION_GEN_KEY, String(next))
+  } catch { /* storage blocked */ }
+  return next
+}
 
 export const OFFLINE_PASSWORD_ERROR =
   'This action needs your password and cannot be saved offline. Reconnect and try again.'
@@ -175,8 +199,16 @@ export const getCurrentUserId = () => {
 
 export const setCurrentUserId = (uid, { preserveLastUser = false } = {}) => {
   try {
+    const prevUid = normalizeUserId(localStorage.getItem(USER_ID_KEY))
+    const prevLastUid = normalizeUserId(localStorage.getItem(LAST_USER_ID_KEY))
     const norm = normalizeUserId(uid)
     if (norm !== null) {
+      if (
+        (prevUid !== null && String(prevUid) !== String(norm)) ||
+        (prevLastUid !== null && String(prevLastUid) !== String(norm))
+      ) {
+        bumpSessionGeneration()
+      }
       localStorage.setItem(USER_ID_KEY, String(norm))
       localStorage.setItem(LAST_USER_ID_KEY, String(norm))
     } else {
@@ -293,6 +325,7 @@ export const clearOfflineQueue = () => {
 }
 
 export const clearOfflineDataOnLogout = () => {
+  bumpSessionGeneration()
   clearOfflineQueue()
   clearApiCache()
   setCurrentUserId(null, { preserveLastUser: false })
@@ -314,6 +347,7 @@ export const reconcileUserOnLogin = (newUserId) => {
   const userSwitched = lastUserId !== null && String(lastUserId) !== String(normNew)
 
   if (foreignItems.length > 0 || userSwitched) {
+    if (userSwitched) bumpSessionGeneration()
     clearOfflineQueue()
     clearApiCache()
     if (foreignItems.length > 0) {
@@ -329,11 +363,28 @@ export async function flushOfflineQueue(onProgress) {
   const queue = getOfflineQueue()
   if (!queue.length) return { processed: 0, failed: 0, remaining: 0, discardedOtherUser: 0 }
 
+  const startGen = getSessionGeneration()
   const startToken = getToken()
   const startTokenUid = parseUserIdFromToken(startToken)
   const startUserId = getCurrentUserId() ?? startTokenUid
   if (startUserId === null && !startToken) {
     return { processed: 0, failed: 0, remaining: queue.length, skippedNoUser: true, discardedOtherUser: 0 }
+  }
+
+  const isSessionUnchanged = () => {
+    if (getSessionGeneration() !== startGen) return false
+    const liveToken = getToken()
+    const liveUserId = getCurrentUserId()
+    const tokenUserId = parseUserIdFromToken(liveToken)
+    if (!liveToken) return false
+    if (startUserId === null) {
+      return liveUserId === null && tokenUserId === null
+    }
+    return (
+      liveUserId !== null &&
+      String(liveUserId) === String(startUserId) &&
+      (tokenUserId === null ? startTokenUid === null : String(tokenUserId) === String(startUserId))
+    )
   }
 
   const ownQueue = []
@@ -356,7 +407,9 @@ export async function flushOfflineQueue(onProgress) {
   if (discardedOtherUser > 0) {
     emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
     if (!ownQueue.length) {
-      clearOfflineQueue()
+      if (isSessionUnchanged()) {
+        clearOfflineQueue()
+      }
       return { processed: 0, failed: 0, remaining: 0, discardedOtherUser }
     }
   }
@@ -366,21 +419,14 @@ export async function flushOfflineQueue(onProgress) {
   const remaining = []
 
   for (let i = 0; i < ownQueue.length; i++) {
-    const liveToken = getToken()
-    const liveUserId = getCurrentUserId()
-    const tokenUserId = parseUserIdFromToken(liveToken)
-    const userOrTokenMismatch =
-      !liveToken ||
-      (startUserId === null
-        ? liveUserId !== null || tokenUserId !== null
-        : liveUserId === null ||
-          String(liveUserId) !== String(startUserId) ||
-          (tokenUserId !== null && String(tokenUserId) !== String(startUserId)) ||
-          (startTokenUid !== null && tokenUserId === null))
-    if (userOrTokenMismatch) {
+    if (!isSessionUnchanged()) {
       const preserved = [...remaining, ...ownQueue.slice(i)]
-      saveOfflineQueue(preserved)
-      emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+      if (isSessionUnchanged()) {
+        saveOfflineQueue(preserved)
+      }
+      if (getToken() !== null) {
+        emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+      }
       return { processed, failed, remaining: preserved.length, userChanged: true, discardedOtherUser }
     }
 
@@ -400,10 +446,12 @@ export async function flushOfflineQueue(onProgress) {
       // Preserve queued items on session expiry so they replay after re-login
       if (err?.status === 401) {
         const preserved = [...remaining, ...ownQueue.slice(i)]
-        saveOfflineQueue(preserved)
-        setToken(null)
-        setCurrentUserId(null, { preserveLastUser: true })
-        if (typeof window !== 'undefined' && window.location) window.location.href = '/login'
+        if (isSessionUnchanged()) {
+          saveOfflineQueue(preserved)
+          setToken(null)
+          setCurrentUserId(null, { preserveLastUser: true })
+          if (typeof window !== 'undefined' && window.location) window.location.href = '/login'
+        }
         return { processed, failed, remaining: preserved.length, authExpired: true, discardedOtherUser }
       }
       // Treat 409 ownership mismatch as a user mismatch: keep remaining items, stop sync, show toast
@@ -414,8 +462,10 @@ export async function flushOfflineQueue(onProgress) {
             err.message.startsWith('Queued action belongs to a different user.')))
       if (isOwnershipMismatch) {
         const preserved = [...remaining, ...ownQueue.slice(i)]
-        saveOfflineQueue(preserved)
-        emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+        if (isSessionUnchanged()) {
+          saveOfflineQueue(preserved)
+          emitToast(DIFFERENT_USER_QUEUE_DISCARDED_MSG, 'warn')
+        }
         return {
           processed,
           failed,
@@ -434,7 +484,9 @@ export async function flushOfflineQueue(onProgress) {
     }
   }
 
-  saveOfflineQueue(remaining)
+  if (isSessionUnchanged()) {
+    saveOfflineQueue(remaining)
+  }
   return { processed, failed, remaining: remaining.length, discardedOtherUser }
 }
 
@@ -557,6 +609,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         (e.key === LAST_USER_ID_KEY && e.newValue === null) ||
         (e.key === TOKEN_KEY && e.newValue === null && !hasLastUser)
       if (loggedOutInOtherTab) {
+        bumpSessionGeneration()
         if (localStorage.getItem(QUEUE_KEY) && localStorage.getItem(QUEUE_KEY) !== '[]') {
           localStorage.setItem(QUEUE_KEY, '[]')
           window.dispatchEvent(new CustomEvent('cmms_queue_change', { detail: { count: 0 } }))
@@ -564,6 +617,8 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         clearApiCache()
         localStorage.removeItem(USER_ID_KEY)
         window.dispatchEvent(new CustomEvent('cmms_cross_tab_logout'))
+      } else if (e.key === USER_ID_KEY && e.oldValue && e.newValue && e.oldValue !== e.newValue) {
+        bumpSessionGeneration()
       }
     } catch { /* ignore storage errors */ }
   })

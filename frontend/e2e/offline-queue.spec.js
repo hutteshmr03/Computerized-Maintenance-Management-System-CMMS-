@@ -292,4 +292,70 @@ test.describe('Offline queue hardening', () => {
     expect(remainingIds).toEqual(['item-409-first', 'item-409-second'])
     await ctx.close()
   })
+
+  test('logout during in-flight flushOfflineQueue bumps session generation and never restores cleared queue', async ({ browser, request }) => {
+    const { token: adminToken } = await apiLogin(request, ADMIN)
+    const asset = await createTestAsset(request, adminToken, `Offline LogoutRace Asset ${Date.now()}`)
+    const { token: engToken, user: engUser } = await apiLogin(request, ENGINEER)
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+    const mgrHeaders = { Authorization: `Bearer ${mgrToken}` }
+
+    const job = await (await request.post('/api/jobs', {
+      headers: engHeaders,
+      data: { asset_id: asset.id, type: 'repair', title: 'Logout Race WO', priority: 'medium', loto_required: false },
+    })).json()
+    await request.post(`/api/jobs/${job.id}/action/send`, { headers: engHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/approve`, { headers: mgrHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/start`, { headers: engHeaders, data: {} })
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    await uiLogin(page, ENGINEER)
+
+    let releaseFirstRequest
+    const firstRequestStarted = new Promise((resolve) => {
+      releaseFirstRequest = resolve
+    })
+    let sentCount = 0
+    await page.route(`**/api/jobs/${job.id}/work`, async (route) => {
+      sentCount++
+      // Hold first request in flight until user clicks Log out
+      if (sentCount === 1) {
+        releaseFirstRequest(route)
+        return
+      }
+      await route.continue()
+    })
+
+    const initialGen = await page.evaluate(() => parseInt(localStorage.getItem('cmms_session_gen') || '0', 10))
+    await page.evaluate(({ jId, eId }) => {
+      localStorage.setItem(
+        'cmms_offline_queue',
+        JSON.stringify([
+          { id: 'item-inflight', method: 'PUT', url: `/api/jobs/${jId}/work`, body: { action_taken: 'In flight before logout' }, user_id: eId },
+          { id: 'item-after-logout', method: 'PUT', url: `/api/jobs/${jId}/work`, body: { action_taken: 'Must never restore' }, user_id: eId },
+        ]),
+      )
+    }, { jId: job.id, eId: engUser.id })
+
+    await page.evaluate(() => window.dispatchEvent(new Event('cmms_queue_change')))
+    const heldRoute = await firstRequestStarted
+
+    // Log out while item 1 is still in flight
+    await page.locator('.header-logout-btn').click()
+    await page.waitForURL((u) => u.pathname.endsWith('/login'))
+
+    const genAfterLogout = await page.evaluate(() => parseInt(localStorage.getItem('cmms_session_gen') || '0', 10))
+    expect(genAfterLogout).toBeGreaterThan(initialGen)
+
+    // Complete held request after logout; flushOfflineQueue must NOT restore queue
+    await heldRoute.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: job.id }) })
+    await page.waitForTimeout(400)
+
+    const queueAfterSettled = await page.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))
+    expect(queueAfterSettled).toEqual([])
+    expect(sentCount).toBe(1)
+    await ctx.close()
+  })
 })

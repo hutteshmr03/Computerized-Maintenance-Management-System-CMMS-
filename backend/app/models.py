@@ -766,6 +766,7 @@ class JobPart(Base):
     qty: Mapped[int] = mapped_column(Integer)
     unit_cost: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(20), default="recommended")  # recommended | reserved | issued | returned
+    budget_charged_amount: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     budget_credited_on_return: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
