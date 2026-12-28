@@ -83,6 +83,7 @@ export const PRIVILEGE_GROUPS_FALLBACK = {
   "Reports, KPIs & Analytics": [
     "report.view",
     "report.export",
+    "report.schedule",
     "kpi.view",
     "oee.view",
     "downtime.view",
@@ -135,6 +136,7 @@ export const PRIVILEGE_LABELS = {
   "contract.manage": "Manage Contracts & Vendors",
   "report.view": "View Reports & Dashboards",
   "report.export": "Export Reports",
+  "report.schedule": "Schedule Email Reports",
   "kpi.view": "View Executive KPIs",
   "oee.view": "View OEE Metrics",
   "downtime.view": "View Downtime & RCA",
@@ -184,6 +186,7 @@ export const PRIVILEGE_DESCRIPTIONS = {
   "contract.manage": "Manage vendor service agreements",
   "report.view": "View EN 13306 reports & KPI dashboards",
   "report.export": "Export reports & maintenance summaries",
+  "report.schedule": "Create & manage automated email report schedules",
   "kpi.view": "View executive KPI tiles (OEE, MTBF, MTTR)",
   "oee.view": "View OEE availability & performance",
   "downtime.view": "Monitor live plant downtime breakdown",

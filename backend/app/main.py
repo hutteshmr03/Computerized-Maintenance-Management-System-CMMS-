@@ -8108,6 +8108,7 @@ def ensure_builtin_roles(db: Session):
         "doc.view",
         "doc.manage",
         "sop.approve",
+        "report.schedule",
     )
     for r in DEFAULT_BUILTIN_ROLES:
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))
@@ -8981,7 +8982,7 @@ def list_report_schedules(db: Session = Depends(get_db), user: m.User = Depends(
 
 
 @app.post("/api/reports/schedule-email")
-async def schedule_report_email(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("report.view"))):
+async def schedule_report_email(body: dict, db: Session = Depends(get_db), user: m.User = Depends(require("report.schedule"))):
     """Save a persistent scheduled report delivery entry for automatic periodic dispatch."""
     email = (body.get("recipient_email") or body.get("email") or user.email or "").strip()
     if not email or "@" not in email:
@@ -9021,8 +9022,10 @@ async def schedule_report_email(body: dict, db: Session = Depends(get_db), user:
 
 
 @app.delete("/api/reports/schedules/{schedule_id}")
-def delete_report_schedule(schedule_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("report.view"))):
+def delete_report_schedule(schedule_id: int, db: Session = Depends(get_db), user: m.User = Depends(require("report.schedule"))):
     sched = load_in_tenant(db, m.ReportSchedule, schedule_id, user)
+    if user.role not in ("admin", "super_admin") and sched.created_by != user.id:
+        raise HTTPException(403, "Only the user who created this schedule or Admin can delete it.")
     org_id = sched.organization_id
     email = sched.recipient_email
     freq = sched.frequency

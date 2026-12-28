@@ -16,6 +16,7 @@ import {
   YAxis,
 } from 'recharts'
 import { api, getToken, resolveUrl } from '../api'
+import { useAuth } from '../auth.jsx'
 import { CriticalityBadge, ErrorNote, Loading, Modal, Pill, fmtDateTime, num, useLoad, useToast } from '../ui.jsx'
 
 const PIE_COLORS = ['#1d4ed8', '#dc2626', '#d97706', '#059669', '#7c3aed', '#0891b2', '#db2777', '#6b7280']
@@ -61,6 +62,7 @@ function download(name, text) {
 }
 
 export default function Reports() {
+  const { can } = useAuth()
   const toast = useToast()
   const [tab, setTab] = useState('kpis')
   const assets = useLoad(() => api.get('/api/assets'), [])
@@ -208,9 +210,11 @@ export default function Reports() {
           <button onClick={handleExportCsv} className="btn small">
             📥 Export CSV
           </button>
-          <button onClick={() => setShowScheduleModal(true)} className="btn small">
-            ⏰ Schedule Email Report
-          </button>
+          {can('report.schedule') && (
+            <button onClick={() => setShowScheduleModal(true)} className="btn small">
+              ⏰ Schedule Email Report
+            </button>
+          )}
           <button onClick={() => window.print()} className="btn small">
             🖨️ Print
           </button>
@@ -803,6 +807,7 @@ export default function Reports() {
 }
 
 function ScheduleEmailModal({ onClose, onSuccess }) {
+  const { can } = useAuth()
   const [email, setEmail] = useState('')
   const [frequency, setFrequency] = useState('weekly')
   const [reportType, setReportType] = useState('breakdown')
@@ -920,15 +925,17 @@ function ScheduleEmailModal({ onClose, onSuccess }) {
                     {s.last_sent_at ? ` • Last sent ${fmtDateTime(s.last_sent_at)}` : ' • Pending'}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="bt"
-                  style={{ color: 'var(--bad)', borderColor: 'var(--bad)', fontSize: '11.5px', padding: '4px 10px', flexShrink: 0 }}
-                  disabled={deletingId === s.id}
-                  onClick={() => handleDelete(s.id)}
-                >
-                  {deletingId === s.id ? 'Removing…' : 'Delete'}
-                </button>
+                {can('report.schedule') && (
+                  <button
+                    type="button"
+                    className="bt"
+                    style={{ color: 'var(--bad)', borderColor: 'var(--bad)', fontSize: '11.5px', padding: '4px 10px', flexShrink: 0 }}
+                    disabled={deletingId === s.id}
+                    onClick={() => handleDelete(s.id)}
+                  >
+                    {deletingId === s.id ? 'Removing…' : 'Delete'}
+                  </button>
+                )}
               </div>
             ))}
           </div>

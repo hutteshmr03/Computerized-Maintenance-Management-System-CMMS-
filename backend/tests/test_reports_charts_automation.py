@@ -976,5 +976,79 @@ def test_scheduled_email_report_types_distinct_bodies_and_csvs(client, monkeypat
         _cleanup_org(org["org_id"])
 
 
+def test_report_schedule_permissions_and_delete_ownership(client):
+    """Verify report.schedule RBAC grants/denials, auditor read-only access, ensure_builtin_roles sync, and delete ownership."""
+    from sqlalchemy import select
+    from app.main import ensure_builtin_roles
+    from conftest import login
+
+    # 1. Syncing an existing DB grants report.schedule to plant_head, maintenance_manager, quality_manager (NOT auditor)
+    with _db.SessionLocal() as db:
+        for rn in ("plant_head", "maintenance_manager", "quality_manager"):
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == rn))
+            row.privileges = [p for p in (row.privileges or []) if p != "report.schedule"]
+        db.commit()
+        ensure_builtin_roles(db)
+        for rn in ("plant_head", "maintenance_manager", "quality_manager"):
+            row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == rn))
+            assert "report.schedule" in (row.privileges or [])
+        aud_row = db.scalar(select(m.CustomRole).where(m.CustomRole.name == "auditor"))
+        assert "report.schedule" not in (aud_row.privileges or [])
+
+    h_admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    h_plant = login(client, "planthead@cmms.test", "PlantHead@123")
+    h_mgr = login(client, "manager@cmms.test", "Manager@123")
+    h_qual = login(client, "quality@cmms.test", "Quality@123")
+    h_auditor = login(client, "auditor@cmms.test", "Audit@123")
+
+    priv_res = client.get("/api/roles/privileges", headers=h_admin)
+    assert priv_res.status_code == 200
+    assert "report.schedule" in priv_res.json()["Reports, KPIs & Analytics"]
+
+    # 2. Auditor can view Reports and list schedules, but gets 403 on create
+    assert client.get("/api/reports/kpis", headers=h_auditor).status_code == 200
+    assert client.get("/api/reports/schedules", headers=h_auditor).status_code == 200
+    assert (
+        client.post(
+            "/api/reports/schedule-email",
+            headers=h_auditor,
+            json={"email": "aud@example.com", "frequency": "weekly", "report_type": "kpis"},
+        ).status_code
+        == 403
+    )
+
+    # 3. Plant Head, Maintenance Manager, Quality Manager can all create schedules (200)
+    created_ids = []
+    for label, hdr in (("ph", h_plant), ("mm", h_mgr), ("qm", h_qual)):
+        r = client.post(
+            "/api/reports/schedule-email",
+            headers=hdr,
+            json={"email": f"{label}_perm@example.com", "frequency": "daily", "report_type": "breakdown"},
+        )
+        assert r.status_code == 200, r.text
+        created_ids.append((label, hdr, r.json()["id"]))
+
+    mgr_sched_id = next(sid for lbl, _, sid in created_ids if lbl == "mm")
+    ph_sched_id = next(sid for lbl, _, sid in created_ids if lbl == "ph")
+    qm_sched_id = next(sid for lbl, _, sid in created_ids if lbl == "qm")
+
+    try:
+        # Auditor gets 403 on delete
+        assert client.delete(f"/api/reports/schedules/{mgr_sched_id}", headers=h_auditor).status_code == 403
+
+        # Other managers (with report.schedule) cannot delete someone else's schedule -> 403
+        assert client.delete(f"/api/reports/schedules/{mgr_sched_id}", headers=h_plant).status_code == 403
+        assert client.delete(f"/api/reports/schedules/{mgr_sched_id}", headers=h_qual).status_code == 403
+
+        # Creator can delete their own schedule -> 200; Admin can delete another user's schedule -> 200
+        assert client.delete(f"/api/reports/schedules/{ph_sched_id}", headers=h_plant).status_code == 200
+        assert client.delete(f"/api/reports/schedules/{mgr_sched_id}", headers=h_admin).status_code == 200
+        assert client.delete(f"/api/reports/schedules/{qm_sched_id}", headers=h_admin).status_code == 200
+    finally:
+        for _, _, sid in created_ids:
+            client.delete(f"/api/reports/schedules/{sid}", headers=h_admin)
+
+
+
 
 
