@@ -88,6 +88,34 @@ test.describe('Final hardening UI checks', () => {
     expect(sentActionBodies[0]?.content_rev).toBe(1)
     await expect(page.locator('tr', { hasText: staleCode })).toContainText('UI ContentRev v2 Unseen')
 
+    // Intermediate contributor hides Approve button, displays "Peer approval req.", and keeps Reject visible
+    const cCode = `SOP-UICONTR-${Date.now().toString().slice(-6)}`
+    const cSop = await (await request.post('/api/sops', {
+      headers: engHeaders,
+      data: { sop_code: cCode, title: 'Contributor UI Hide', version: '1.0', procedure_steps: ['S1'] },
+    })).json()
+    await request.put(`/api/sops/${cSop.id}`, {
+      headers: { Authorization: `Bearer ${(await apiLogin(request, QUALITY)).token}` },
+      data: { title: 'Quality Intermediate Edit' },
+    })
+    await request.put(`/api/sops/${cSop.id}`, {
+      headers: mgrHeaders,
+      data: { title: 'Manager Subsequent Edit' },
+    })
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /SOP Management/i }).click()
+    const contribRow = page.locator('tr', { hasText: cCode })
+    await expect(contribRow).toBeVisible()
+    await expect(contribRow.getByRole('button', { name: 'Approve' })).toHaveCount(0)
+    await expect(contribRow).toContainText('Peer approval req.')
+    await expect(contribRow.getByRole('button', { name: 'Reject' })).toHaveCount(1)
+    await contribRow.getByRole('button', { name: 'View Steps' }).click()
+    const viewM = page.locator('.modal, [role="dialog"]').last()
+    await expect(viewM.getByRole('button', { name: /Approve/ })).toHaveCount(0)
+    await expect(viewM).toContainText('Peer approval req.')
+    await expect(viewM.getByRole('button', { name: /Reject SOP/ })).toHaveCount(1)
+    await viewM.getByRole('button', { name: 'Close' }).last().click()
+
     // Cross-tab logout via storage event clears cmms_offline_queue
     await page.evaluate(() => {
       localStorage.setItem('cmms_offline_queue', JSON.stringify([{ id: 'act_1', method: 'PUT', url: '/api/jobs/1/work', body: {}, user_id: 9 }]))

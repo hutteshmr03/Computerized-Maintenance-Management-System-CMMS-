@@ -7742,6 +7742,8 @@ def list_sops(
     sops = db.scalars(stmt).all()
     sop_ids = [s.id for s in sops]
     rev_by_sop: dict[int, m.SOPRevision] = {}
+    sop_contrib_map: dict[int, list[int]] = {}
+    rev_contrib_map: dict[int, list[int]] = {}
     if sop_ids:
         rev_rows = db.scalars(
             tenant_scope(
@@ -7757,6 +7759,25 @@ def list_sops(
             if rv.sop_id not in rev_by_sop:
                 rev_by_sop[rv.sop_id] = rv
 
+        for c_sid, c_uid in db.execute(
+            select(m.SOPContributor.sop_id, m.SOPContributor.user_id).where(
+                m.SOPContributor.sop_id.in_(sop_ids),
+                m.SOPContributor.revision_id.is_(None),
+            )
+        ).all():
+            if c_sid is not None:
+                sop_contrib_map.setdefault(int(c_sid), []).append(int(c_uid))
+
+        rev_ids = [rv.id for rv in rev_by_sop.values()]
+        if rev_ids:
+            for c_rid, c_uid in db.execute(
+                select(m.SOPContributor.revision_id, m.SOPContributor.user_id).where(
+                    m.SOPContributor.revision_id.in_(rev_ids),
+                )
+            ).all():
+                if c_rid is not None:
+                    rev_contrib_map.setdefault(int(c_rid), []).append(int(c_uid))
+
     out = []
     for s in sops:
         rev = rev_by_sop.get(s.id)
@@ -7766,6 +7787,18 @@ def list_sops(
                     continue
             elif s.status != status:
                 continue
+        s_contribs = set(sop_contrib_map.get(s.id, []))
+        if s.author_id is not None:
+            s_contribs.add(int(s.author_id))
+        if getattr(s, "last_edited_by_id", None) is not None:
+            s_contribs.add(int(s.last_edited_by_id))
+        r_contribs = set()
+        if rev:
+            r_contribs = set(rev_contrib_map.get(rev.id, []))
+            if rev.author_id is not None:
+                r_contribs.add(int(rev.author_id))
+            if getattr(rev, "last_edited_by_id", None) is not None:
+                r_contribs.add(int(rev.last_edited_by_id))
         out.append({
             "id": s.id,
             "sop_code": s.sop_code,
@@ -7781,6 +7814,7 @@ def list_sops(
             "status": s.status,
             "author_id": s.author_id,
             "last_edited_by_id": getattr(s, "last_edited_by_id", None),
+            "contributor_ids": sorted(s_contribs),
             "author_name": s.author_name,
             "content_rev": int(getattr(s, "content_rev", 1) or 1),
             "approved_by": s.approved_by,
@@ -7803,6 +7837,7 @@ def list_sops(
                     "status": rev.status,
                     "author_id": rev.author_id,
                     "last_edited_by_id": getattr(rev, "last_edited_by_id", None),
+                    "contributor_ids": sorted(r_contribs),
                     "author_name": rev.author_name,
                     "content_rev": int(getattr(rev, "content_rev", 1) or 1),
                     "rejected_by": rev.rejected_by or "",
@@ -8054,6 +8089,24 @@ def list_sop_versions(sop_id: int, db: Session = Depends(get_db), user: m.User =
     ]
 
 
+def _parse_positive_content_rev(payload: dict) -> int:
+    raw = payload.get("content_rev")
+    if raw is None or isinstance(raw, bool):
+        raise HTTPException(422, "Valid positive integer content_rev is required.")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or not s.isdigit():
+            raise HTTPException(422, "Valid positive integer content_rev is required.")
+        val = int(s)
+    else:
+        raise HTTPException(422, "Valid positive integer content_rev is required.")
+    if val < 1:
+        raise HTTPException(422, "Valid positive integer content_rev is required.")
+    return val
+
+
 @app.post("/api/sops/{sop_id}/action/{action}")
 def sop_workflow_action(
     sop_id: int,
@@ -8076,16 +8129,6 @@ def sop_workflow_action(
         target_rev = db.get(m.SOPRevision, rev_id)
         if not target_rev or target_rev.sop_id != sop.id or target_rev.organization_id != sop.organization_id:
             raise HTTPException(404, "SOP revision not found.")
-
-    expected_content_rev: int | None = None
-    if "content_rev" in payload and payload.get("content_rev") is not None:
-        raw_crev = payload.get("content_rev")
-        if isinstance(raw_crev, bool):
-            raise HTTPException(422, "Invalid content_rev.")
-        try:
-            expected_content_rev = int(raw_crev)
-        except (TypeError, ValueError):
-            raise HTTPException(422, "Invalid content_rev.")
 
     esig = None
     res_revision_id: int | None = None
@@ -8156,12 +8199,12 @@ def sop_workflow_action(
         if is_self_author:
             raise HTTPException(403, "You cannot approve an SOP that you authored or revised. Another authorized approver must sign off.")
 
-        if expected_content_rev is not None and expected_content_rev != current_content_rev:
+        seen_content_rev = _parse_positive_content_rev(payload)
+        if seen_content_rev != current_content_rev:
             raise HTTPException(
                 409,
                 "This SOP was changed since you opened it. Review the latest version and try again.",
             )
-        seen_content_rev = expected_content_rev if expected_content_rev is not None else current_content_rev
 
         target_ver = target_rev.version if target_rev is not None else sop.version
         esig = verify_and_record_esig(
@@ -8311,12 +8354,12 @@ def sop_workflow_action(
 
         auth_obj = target_rev if target_rev is not None else sop
         current_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
-        if expected_content_rev is not None and expected_content_rev != current_content_rev:
+        seen_content_rev = _parse_positive_content_rev(payload)
+        if seen_content_rev != current_content_rev:
             raise HTTPException(
                 409,
                 "This SOP was changed since you opened it. Review the latest version and try again.",
             )
-        seen_content_rev = expected_content_rev if expected_content_rev is not None else current_content_rev
         raw_reason = payload.get("reason")
         if raw_reason is None:
             reason = ""

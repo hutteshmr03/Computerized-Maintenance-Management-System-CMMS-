@@ -248,12 +248,12 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
         },
     ).json()
     sid = sop["id"]
-    assert client.post(f"/api/sops/{sid}/action/approve", headers=manager, json={}).status_code == 422
+    assert client.post(f"/api/sops/{sid}/action/approve", headers=manager, json={"content_rev": 1}).status_code == 422
     assert (
         client.post(
             f"/api/sops/{sid}/action/approve",
             headers=manager,
-            json={"signature_password": "Manager@123", "signature_meaning": "QA Director SOP Release"},
+            json={"signature_password": "Manager@123", "signature_meaning": "QA Director SOP Release", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -520,12 +520,12 @@ def test_per_tenant_sensor_and_sop_codes_isolated(client, superadmin):
     assert client.post(
         f"/api/sops/{s2_res.json()['id']}/action/approve",
         headers=h1,
-        json={"signature_password": "CodePass@123", "signature_meaning": "Cross-org approve"},
+        json={"signature_password": "CodePass@123", "signature_meaning": "Cross-org approve", "content_rev": 1},
     ).status_code == 404
     assert client.post(
         f"/api/sops/{s1_res.json()['id']}/action/approve",
         headers=h1,
-        json={"signature_password": "CodePass@123", "signature_meaning": "Org 1 SOP Released"},
+        json={"signature_password": "CodePass@123", "signature_meaning": "Org 1 SOP Released", "content_rev": 1},
     ).status_code == 200
     sops2 = client.get("/api/sops", headers=h2).json()
     org2_sop = next(x for x in sops2 if x["id"] == s2_res.json()["id"])

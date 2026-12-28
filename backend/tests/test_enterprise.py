@@ -1307,11 +1307,11 @@ def test_document_register_and_sop_vault_workflow(client):
     assert sop_res.json()["status"] == "draft"
 
     # Engineer cannot self-approve; Manager approves with Part 11 e-signature
-    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={"signature_password": "Engineer@123"}).status_code == 403
+    assert client.post(f"/api/sops/{sop_id}/action/approve", headers=engineer, json={"signature_password": "Engineer@123", "content_rev": 1}).status_code == 403
     app_res = client.post(
         f"/api/sops/{sop_id}/action/approve",
         headers=manager,
-        json={"signature_password": "Manager@123", "signature_meaning": "Approved Controlled SOP v1.0"},
+        json={"signature_password": "Manager@123", "signature_meaning": "Approved Controlled SOP v1.0", "content_rev": 1},
     )
     assert app_res.status_code == 200
     assert app_res.json()["status"] == "approved"

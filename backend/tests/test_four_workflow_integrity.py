@@ -78,7 +78,7 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     app_v1 = client.post(
         f"/api/sops/{sop_id}/action/approve",
         headers=mgr,
-        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve v1.0"},
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve v1.0", "content_rev": 1},
     )
     assert app_v1.status_code == 200, app_v1.text
     assert app_v1.json()["version"] == "1.0"
@@ -142,11 +142,11 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
         client.post(
             f"/api/sops/{sop_id}/action/approve",
             headers=qa,
-            json={"signature_password": DEMO_QA[1], "signature_meaning": "Missing rev id"},
+            json={"signature_password": DEMO_QA[1], "signature_meaning": "Missing rev id", "content_rev": 1},
         ).status_code
         == 422
     )
-    assert client.post(f"/api/sops/{sop_id}/action/reject", headers=ph, json={"reason": "Missing rev id"}).status_code == 422
+    assert client.post(f"/api/sops/{sop_id}/action/reject", headers=ph, json={"reason": "Missing rev id", "content_rev": 1}).status_code == 422
     esig_after = len(client.get(f"/api/signatures?entity_type=sop_document&entity_id={sop_id}", headers=qa).json())
     assert esig_after == esig_before
 
@@ -160,7 +160,7 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     assert client.post(
         f"/api/sops/{sid_adm}/action/approve",
         headers=qa,
-        json={"signature_password": DEMO_QA[1], "signature_meaning": "Approve v1.0"},
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Approve v1.0", "content_rev": 1},
     ).status_code == 200
     adm_rev = client.post(f"/api/sops/{sid_adm}/action/revise", headers=admin, json={}).json()
     assert client.post(
@@ -170,6 +170,7 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
             "revision_id": adm_rev["revision_id"],
             "signature_password": DEMO_ADMIN[1],
             "signature_meaning": "Self approve blocked",
+            "content_rev": 1,
         },
     ).status_code == 403
 
@@ -177,7 +178,7 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     rej1 = client.post(
         f"/api/sops/{sop_id}/action/reject",
         headers=ph,
-        json={"revision_id": rev1_id, "reason": "Add torque table"},
+        json={"revision_id": rev1_id, "reason": "Add torque table", "content_rev": 2},
     )
     assert rej1.status_code == 200, rej1.text
     assert rej1.json()["status"] == "rejected"
@@ -243,7 +244,7 @@ def test_sop_revision_preserves_approved_version_reject_and_promote(client):
     app_v2 = client.post(
         f"/api/sops/{sop_id}/action/approve",
         headers=qa,
-        json={"revision_id": rev2_id, "signature_password": DEMO_QA[1], "signature_meaning": "Approve v1.2"},
+        json={"revision_id": rev2_id, "signature_password": DEMO_QA[1], "signature_meaning": "Approve v1.2", "content_rev": 2},
     )
     assert app_v2.status_code == 200, app_v2.text
     assert app_v2.json()["status"] == "approved"
@@ -279,7 +280,7 @@ def test_sop_concurrent_revise_and_concurrent_approve(client):
         client.post(
             f"/api/sops/{sid}/action/approve",
             headers=mgr,
-            json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve 1.0"},
+            json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve 1.0", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -302,6 +303,7 @@ def test_sop_concurrent_revise_and_concurrent_approve(client):
 
     row = next(s for s in client.get("/api/sops", headers=qa).json() if s["id"] == sid)
     rev_id = row["pending_revision"]["id"]
+    rev_crev = row["pending_revision"]["content_rev"]
 
     def do_approve():
         tc = TestClient(app)
@@ -310,7 +312,7 @@ def test_sop_concurrent_revise_and_concurrent_approve(client):
             return tc.post(
                 f"/api/sops/{sid}/action/approve",
                 headers=h,
-                json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Race approve"},
+                json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Race approve", "content_rev": rev_crev},
             ).status_code
         finally:
             tc.close()

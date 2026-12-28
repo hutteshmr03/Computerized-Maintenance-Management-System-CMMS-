@@ -44,9 +44,16 @@ export default function Documents() {
   const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase()
   const isSelfAuthored = (s) => {
     if (!s) return false
-    if (s.author_id != null && user?.id != null) return s.author_id === user.id
-    const aNorm = norm(s.author_name)
-    return Boolean(aNorm && (aNorm === norm(user?.name) || aNorm === norm(user?.full_name)))
+    if (user?.id != null) {
+      if (s.author_id != null && s.author_id === user.id) return true
+      if (s.last_edited_by_id != null && s.last_edited_by_id === user.id) return true
+      if (Array.isArray(s.contributor_ids) && s.contributor_ids.includes(user.id)) return true
+    }
+    if (s.author_id == null) {
+      const aNorm = norm(s.author_name)
+      return Boolean(aNorm && (aNorm === norm(user?.name) || aNorm === norm(user?.full_name)))
+    }
+    return false
   }
 
   const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
@@ -419,24 +426,24 @@ export default function Documents() {
                             </button>
                           )}
                           {canApproveSop && activeDraft && !isSelfAuthored(activeDraft) && (
-                            <>
-                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null, s)}>
-                                Approve
-                              </button>
-                              <button
-                                type="button"
-                                className="bt"
-                                style={{ fontSize: '11.5px', padding: '4px 10px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                                onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version, _contentRev: activeDraft.content_rev })}
-                              >
-                                Reject
-                              </button>
-                            </>
+                            <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null, s)}>
+                              Approve
+                            </button>
                           )}
                           {canApproveSop && activeDraft && isSelfAuthored(activeDraft) && (
-                            <span className="small muted" title="Another authorized approver must sign off">
+                            <span className="small muted" style={{ marginRight: '6px' }} title="Another authorized approver must sign off">
                               Peer approval req.
                             </span>
+                          )}
+                          {canApproveSop && activeDraft && (
+                            <button
+                              type="button"
+                              className="bt"
+                              style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
+                              onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version, _contentRev: activeDraft.content_rev })}
+                            >
+                              Reject
+                            </button>
                           )}
                           {canUpload && !hasActiveDraft && (s.status === 'approved' || s.status === 'rejected') && (
                             <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'revise')}>
@@ -588,18 +595,17 @@ export default function Documents() {
                 const draftObj = viewSop.status === 'draft' ? viewSop : (rev?.status === 'draft' ? rev : null)
                 const revId = rev?.status === 'draft' ? rev.id : null
                 if (!canApproveSop || !draftObj) return null
-                if (isSelfAuthored(draftObj)) {
-                  return (
-                    <span className="small muted" style={{ alignSelf: 'center' }}>
-                      Another authorized approver must approve this SOP.
-                    </span>
-                  )
-                }
                 return (
                   <>
-                    <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve', revId ? rev : null, viewSop)}>
-                      {revId ? `Approve Revision v${draftObj.version}` : 'Approve & Publish SOP'}
-                    </button>
+                    {isSelfAuthored(draftObj) ? (
+                      <span className="small muted" style={{ alignSelf: 'center' }} title="Another authorized approver must sign off">
+                        Peer approval req.
+                      </span>
+                    ) : (
+                      <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve', revId ? rev : null, viewSop)}>
+                        {revId ? `Approve Revision v${draftObj.version}` : 'Approve & Publish SOP'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="bt"

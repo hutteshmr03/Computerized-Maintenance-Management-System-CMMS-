@@ -119,7 +119,7 @@ def test_document_sop_builtin_roles_behavior(client):
     app_ph = client.post(
         f"/api/sops/{sop_id}/action/approve",
         headers=plant_head,
-        json={"signature_password": "PlantHead@123", "signature_meaning": "Plant Head SOP sign-off"},
+        json={"signature_password": "PlantHead@123", "signature_meaning": "Plant Head SOP sign-off", "content_rev": 1},
     )
     assert app_ph.status_code == 200, app_ph.text
     assert client.post(f"/api/sops/{sop_id}/action/revise", headers=plant_head, json={}).status_code == 403
@@ -141,7 +141,7 @@ def test_document_sop_builtin_roles_behavior(client):
         client.post(
             f"/api/sops/{sop_id}/action/approve",
             headers=quality,
-            json={"revision_id": rev_id, "signature_password": "Quality@123", "signature_meaning": "QA SOP sign-off"},
+            json={"revision_id": rev_id, "signature_password": "Quality@123", "signature_meaning": "QA SOP sign-off", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -226,7 +226,7 @@ def test_document_sop_custom_roles_and_live_role_editor_toggle(client):
         client.post(
             f"/api/sops/{sop_id}/action/approve",
             headers=hdr_view,
-            json={"signature_password": "CustomDocPass@123", "signature_meaning": "Toggled Approver"},
+            json={"signature_password": "CustomDocPass@123", "signature_meaning": "Toggled Approver", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -332,7 +332,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
     peer_app = client.post(
         f"/api/sops/{qa_sid}/action/approve",
         headers=manager,
-        json={"signature_password": "Manager@123", "signature_meaning": "Independent peer approval"},
+        json={"signature_password": "Manager@123", "signature_meaning": "Independent peer approval", "content_rev": 1},
     )
     assert peer_app.status_code == 200, peer_app.text
 
@@ -344,7 +344,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
         client.post(
             f"/api/sops/{qa_sid}/action/approve",
             headers=manager,
-            json={"revision_id": rev_id, "signature_password": "Manager@123", "signature_meaning": "Self revise approval blocked"},
+            json={"revision_id": rev_id, "signature_password": "Manager@123", "signature_meaning": "Self revise approval blocked", "content_rev": 1},
         ).status_code
         == 403
     )
@@ -352,7 +352,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
         client.post(
             f"/api/sops/{qa_sid}/action/approve",
             headers=plant_head,
-            json={"revision_id": rev_id, "signature_password": "PlantHead@123", "signature_meaning": "Independent Plant Head approval"},
+            json={"revision_id": rev_id, "signature_password": "PlantHead@123", "signature_meaning": "Independent Plant Head approval", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -368,7 +368,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
     adm_self = client.post(
         f"/api/sops/{adm_sid}/action/approve",
         headers=admin,
-        json={"signature_password": "SuperAdmin@123", "signature_meaning": "Admin self release"},
+        json={"signature_password": "SuperAdmin@123", "signature_meaning": "Admin self release", "content_rev": 1},
     )
     assert adm_self.status_code == 403, adm_self.text
     assert "You cannot approve an SOP that you authored or revised" in adm_self.json()["detail"]
@@ -378,7 +378,7 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
         client.post(
             f"/api/sops/{adm_sid}/action/approve",
             headers=quality,
-            json={"signature_password": "Quality@123", "signature_meaning": "Independent approval of Admin SOP"},
+            json={"signature_password": "Quality@123", "signature_meaning": "Independent approval of Admin SOP", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -401,14 +401,14 @@ def test_sop_author_cannot_self_approve_own_authored_or_revised_sop(client):
     leg_self = client.post(
         f"/api/sops/{leg_sid}/action/approve",
         headers=manager,
-        json={"signature_password": "Manager@123", "signature_meaning": "Legacy self approve"},
+        json={"signature_password": "Manager@123", "signature_meaning": "Legacy self approve", "content_rev": 1},
     )
     assert leg_self.status_code == 403, leg_self.text
     assert (
         client.post(
             f"/api/sops/{leg_sid}/action/approve",
             headers=plant_head,
-            json={"signature_password": "PlantHead@123", "signature_meaning": "Independent approval of legacy SOP"},
+            json={"signature_password": "PlantHead@123", "signature_meaning": "Independent approval of legacy SOP", "content_rev": 1},
         ).status_code
         == 200
     )
@@ -430,14 +430,14 @@ def test_sop_reject_workflow_visible_to_other_users_and_revisable(client):
     sid = created.json()["id"]
 
     # Non-approver (Engineer / Technician) cannot reject -> 403
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=engineer, json={"reason": "Nope"}).status_code == 403
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=tech, json={"reason": "Nope"}).status_code == 403
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=engineer, json={"reason": "Nope", "content_rev": 1}).status_code == 403
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=tech, json={"reason": "Nope", "content_rev": 1}).status_code == 403
 
     # Plant Head rejects the draft SOP with a reason -> 200
     rej = client.post(
         f"/api/sops/{sid}/action/reject",
         headers=plant_head,
-        json={"reason": "Add LOTO step before restart"},
+        json={"reason": "Add LOTO step before restart", "content_rev": 1},
     )
     assert rej.status_code == 200, rej.text
     assert rej.json()["status"] == "rejected"
@@ -474,7 +474,7 @@ def test_sop_approve_status_guard(client):
     c1 = client.post("/api/sops", headers=manager, json={"sop_code": f"SOP-STAT1-{tag}", "title": f"Status Guard {tag}"})
     assert c1.status_code == 201
     sid1 = c1.json()["id"]
-    ok1 = client.post(f"/api/sops/{sid1}/action/approve", headers=plant_head, json={"signature_password": "PlantHead@123", "signature_meaning": "Approve v1.0"})
+    ok1 = client.post(f"/api/sops/{sid1}/action/approve", headers=plant_head, json={"signature_password": "PlantHead@123", "signature_meaning": "Approve v1.0", "content_rev": 1})
     assert ok1.status_code == 200
     assert ok1.json()["status"] == "approved"
 
@@ -499,7 +499,7 @@ def test_sop_approve_status_guard(client):
     c2 = client.post("/api/sops", headers=manager, json={"sop_code": f"SOP-STAT2-{tag}", "title": f"Status Guard Rej {tag}"})
     assert c2.status_code == 201
     sid2 = c2.json()["id"]
-    assert client.post(f"/api/sops/{sid2}/action/reject", headers=plant_head, json={"reason": "Needs update"}).status_code == 200
+    assert client.post(f"/api/sops/{sid2}/action/reject", headers=plant_head, json={"reason": "Needs update", "content_rev": 1}).status_code == 200
 
     for hdr, pwd in ((quality, "Quality@123"), (manager, "Manager@123")):
         r = client.post(f"/api/sops/{sid2}/action/approve", headers=hdr, json={"signature_password": pwd, "signature_meaning": "Rejected"})
@@ -509,8 +509,13 @@ def test_sop_approve_status_guard(client):
     with SessionLocal() as db:
         assert db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid2).count() == 0
 
-    assert client.post(f"/api/sops/{sid2}/action/revise", headers=manager, json={}).json()["status"] == "draft"
-    assert client.post(f"/api/sops/{sid2}/action/approve", headers=quality, json={"signature_password": "Quality@123", "signature_meaning": "Approved v1.1"}).status_code == 200
+    rev_s2 = client.post(f"/api/sops/{sid2}/action/revise", headers=manager, json={}).json()
+    assert rev_s2["status"] == "draft"
+    assert client.post(
+        f"/api/sops/{sid2}/action/approve",
+        headers=quality,
+        json={"signature_password": "Quality@123", "signature_meaning": "Approved v1.1", "content_rev": rev_s2["content_rev"]},
+    ).status_code == 200
 
 
 

@@ -325,22 +325,22 @@ def test_sop_reject_requires_non_empty_reason(client):
     sid = sop["id"]
 
     # Rejecting draft SOP with empty, null, or non-string reasons -> 422 (never 500)
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={}).status_code == 422
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"content_rev": 1}).status_code == 422
     for invalid_reason in (5, [], {}, True, None, "  "):
-        bad_res = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": invalid_reason})
+        bad_res = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"content_rev": 1, "reason": invalid_reason})
         assert bad_res.status_code == 422, f"Expected 422 for {invalid_reason!r}, got {bad_res.status_code}: {bad_res.text}"
 
     # Valid reason succeeds -> 200
-    ok_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"reason": "Missing torque tolerance"})
+    ok_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"content_rev": 1, "reason": "Missing torque tolerance"})
     assert ok_rej.status_code == 200
     assert ok_rej.json()["rejection_reason"] == "Missing torque tolerance"
 
     # Draft revision also enforces non-empty string rejection reason -> 422 (never 500)
-    assert client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).status_code == 200
+    rev0 = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     assert client.post(
         f"/api/sops/{sid}/action/approve",
         headers=mgr,
-        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve v1.1"},
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve v1.1", "content_rev": rev0["content_rev"]},
     ).status_code == 200
     rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev_id = rev["revision_id"]
@@ -348,10 +348,10 @@ def test_sop_reject_requires_non_empty_reason(client):
         bad_rev_res = client.post(
             f"/api/sops/{sid}/action/reject",
             headers=qa,
-            json={"revision_id": rev_id, "reason": invalid_reason},
+            json={"revision_id": rev_id, "content_rev": rev["content_rev"], "reason": invalid_reason},
         )
         assert bad_rev_res.status_code == 422, f"Expected 422 on rev for {invalid_reason!r}, got {bad_rev_res.status_code}: {bad_rev_res.text}"
-    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"revision_id": rev_id, "reason": "Need PPE diagram"}).status_code == 200
+    assert client.post(f"/api/sops/{sid}/action/reject", headers=qa, json={"revision_id": rev_id, "content_rev": rev["content_rev"], "reason": "Need PPE diagram"}).status_code == 200
 
 
 def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monkeypatch):
@@ -707,7 +707,7 @@ def test_sop_editor_cannot_approve_own_modifications_draft_and_revision(client):
     b_app = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=mgr,
-        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve own edit"},
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve own edit", "content_rev": 2},
     )
     assert b_app.status_code == 403
 
@@ -715,7 +715,7 @@ def test_sop_editor_cannot_approve_own_modifications_draft_and_revision(client):
     a_app = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=eng,
-        json={"signature_password": DEMO_ENG[1], "signature_meaning": "Approve B edit"},
+        json={"signature_password": DEMO_ENG[1], "signature_meaning": "Approve B edit", "content_rev": 2},
     )
     assert a_app.status_code == 403
 
@@ -723,7 +723,7 @@ def test_sop_editor_cannot_approve_own_modifications_draft_and_revision(client):
     c_app = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"signature_password": DEMO_QA[1], "signature_meaning": "Independent QA Signoff"},
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Independent QA Signoff", "content_rev": 2},
     )
     assert c_app.status_code == 200, c_app.text
     assert c_app.json()["status"] == "approved"
@@ -743,17 +743,17 @@ def test_sop_editor_cannot_approve_own_modifications_draft_and_revision(client):
     assert client.post(
         f"/api/sops/{sid}/action/approve",
         headers=mgr,
-        json={"revision_id": rev_id, "signature_password": DEMO_MGR[1], "signature_meaning": "Approve own rev edit"},
+        json={"revision_id": rev_id, "signature_password": DEMO_MGR[1], "signature_meaning": "Approve own rev edit", "content_rev": 2},
     ).status_code == 403
     assert client.post(
         f"/api/sops/{sid}/action/approve",
         headers=eng,
-        json={"revision_id": rev_id, "signature_password": DEMO_ENG[1], "signature_meaning": "Approve own rev"},
+        json={"revision_id": rev_id, "signature_password": DEMO_ENG[1], "signature_meaning": "Approve own rev", "content_rev": 2},
     ).status_code == 403
     rev_ok = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "QA Approve Rev"},
+        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "QA Approve Rev", "content_rev": 2},
     )
     assert rev_ok.status_code == 200, rev_ok.text
     assert rev_ok.json()["effective_version"] == "1.1"
@@ -933,7 +933,7 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
     app_conflict = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"signature_password": DEMO_QA[1], "signature_meaning": "Sign v1.0"},
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Sign v1.0", "content_rev": 1},
     )
     assert app_conflict.status_code == 409, app_conflict.text
     assert app_conflict.json()["detail"] == "This SOP was changed while you were approving it. Review the latest version and approve again."
@@ -952,7 +952,7 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
     app_ok = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"signature_password": DEMO_QA[1], "signature_meaning": "Approve reviewed"},
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Approve reviewed", "content_rev": 3},
     )
     assert app_ok.status_code == 200, app_ok.text
     with SessionLocal() as db:
@@ -978,7 +978,7 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
     rev_conflict = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Sign rev 1.1"},
+        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Sign rev 1.1", "content_rev": 1},
     )
     assert rev_conflict.status_code == 409
     assert rev_conflict.json()["detail"] == "This SOP was changed while you were approving it. Review the latest version and approve again."
@@ -994,7 +994,6 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
         assert not db.scalar(select(m.SOPVersion).where(m.SOPVersion.sop_id == sid, m.SOPVersion.title == "Concurrent Rev Unseen"))
 
     # 3. Reject also enforces content_rev guard against concurrent edit
-    orig_exec = None
     with SessionLocal() as db:
         cur_sop_rev = db.get(m.SOPRevision, rev_id).content_rev
         assert cur_sop_rev == 2
@@ -1018,7 +1017,7 @@ def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, 
     rej_conflict = client.post(
         f"/api/sops/{sid}/action/reject",
         headers=qa,
-        json={"revision_id": rev_id, "reason": "Safety missing"},
+        json={"revision_id": rev_id, "reason": "Safety missing", "content_rev": 2},
     )
     monkeypatch.undo()
     assert rej_conflict.status_code == 409
@@ -1061,14 +1060,14 @@ def test_sop_all_contributors_blocked_from_approving_and_rejected_revise_resets(
         res = client.post(
             f"/api/sops/{sid}/action/approve",
             headers=hdr,
-            json={"signature_password": pw, "signature_meaning": "Contributor self approve"},
+            json={"signature_password": pw, "signature_meaning": "Contributor self approve", "content_rev": 3},
         )
         assert res.status_code == 403
 
     ph_ok = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=ph,
-        json={"signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver signoff"},
+        json={"signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver signoff", "content_rev": 3},
     )
     assert ph_ok.status_code == 200, ph_ok.text
     assert ph_ok.json()["status"] == "approved"
@@ -1083,14 +1082,14 @@ def test_sop_all_contributors_blocked_from_approving_and_rejected_revise_resets(
         res = client.post(
             f"/api/sops/{sid}/action/approve",
             headers=hdr,
-            json={"revision_id": rev_id, "signature_password": pw, "signature_meaning": "Rev contributor blocked"},
+            json={"revision_id": rev_id, "signature_password": pw, "signature_meaning": "Rev contributor blocked", "content_rev": 3},
         )
         assert res.status_code == 403
 
     ph_rev_ok = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=ph,
-        json={"revision_id": rev_id, "signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver rev signoff"},
+        json={"revision_id": rev_id, "signature_password": DEMO_PH[1], "signature_meaning": "Fourth approver rev signoff", "content_rev": 3},
     )
     assert ph_rev_ok.status_code == 200, ph_rev_ok.text
     assert ph_rev_ok.json()["effective_version"] == "1.1"
@@ -1103,25 +1102,27 @@ def test_sop_all_contributors_blocked_from_approving_and_rejected_revise_resets(
     ).json()
     sid2 = sop2["id"]
     assert client.put(f"/api/sops/{sid2}", headers=mgr, json={"title": "Mgr Edited Before Reject"}).status_code == 200
-    assert client.post(f"/api/sops/{sid2}/action/reject", headers=admin, json={"reason": "Missing step"}).status_code == 200
+    assert client.post(f"/api/sops/{sid2}/action/reject", headers=admin, json={"reason": "Missing step", "content_rev": 2}).status_code == 200
 
-    # Quality revises rejected SOP -> contributors reset to ONLY Quality
-    assert client.post(f"/api/sops/{sid2}/action/revise", headers=qa, json={}).status_code == 200
+    # Quality revises rejected SOP -> contributors reset to ONLY Quality; contributor_ids reflects only Quality
+    rev_fresh = client.post(f"/api/sops/{sid2}/action/revise", headers=qa, json={})
+    assert rev_fresh.status_code == 200
+    fresh_crev = rev_fresh.json()["content_rev"]
     assert client.post(
         f"/api/sops/{sid2}/action/approve",
         headers=qa,
-        json={"signature_password": DEMO_QA[1], "signature_meaning": "Reviser blocked"},
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Reviser blocked", "content_rev": fresh_crev},
     ).status_code == 403
     mgr_new_ok = client.post(
         f"/api/sops/{sid2}/action/approve",
         headers=mgr,
-        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve fresh revised draft"},
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve fresh revised draft", "content_rev": fresh_crev},
     )
     assert mgr_new_ok.status_code == 200, mgr_new_ok.text
 
 
 def test_sop_approve_and_reject_validate_supplied_content_rev(client):
-    """Approve/reject with stale content_rev returns 409 before esignature; matching or omitted succeeds."""
+    """Approve/reject require positive int content_rev (422 if missing/invalid), 409 if stale before esig, 200 if current."""
     eng = login(client, *DEMO_ENG)
     qa = login(client, *DEMO_QA)
     tag = uuid.uuid4().hex[:6].upper()
@@ -1143,6 +1144,33 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
 
     with SessionLocal() as db:
         esig_before = db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count()
+
+    # Missing or invalid content_rev -> 422 before esig on both approve & reject
+    for bad_payload in (
+        {"signature_password": DEMO_QA[1], "signature_meaning": "Missing content_rev"},
+        {"content_rev": None, "signature_password": DEMO_QA[1], "signature_meaning": "Null content_rev"},
+        {"content_rev": 0, "signature_password": DEMO_QA[1], "signature_meaning": "Zero content_rev"},
+        {"content_rev": -2, "signature_password": DEMO_QA[1], "signature_meaning": "Neg content_rev"},
+        {"content_rev": "abc", "signature_password": DEMO_QA[1], "signature_meaning": "Bad str content_rev"},
+        {"content_rev": 1.5, "signature_password": DEMO_QA[1], "signature_meaning": "Float content_rev"},
+        {"content_rev": True, "signature_password": DEMO_QA[1], "signature_meaning": "Bool content_rev"},
+    ):
+        r_bad = client.post(f"/api/sops/{sid}/action/approve", headers=qa, json=bad_payload)
+        assert r_bad.status_code == 422, f"Expected 422 for {bad_payload}: {r_bad.status_code} {r_bad.text}"
+
+    for bad_rej in (
+        {"reason": "Missing crev"},
+        {"content_rev": 0, "reason": "Zero crev"},
+        {"content_rev": -1, "reason": "Neg crev"},
+        {"content_rev": "xyz", "reason": "Bad str"},
+        {"content_rev": 1.5, "reason": "Float"},
+        {"content_rev": False, "reason": "Bool"},
+    ):
+        r_bad_rej = client.post(f"/api/sops/{sid}/action/reject", headers=qa, json=bad_rej)
+        assert r_bad_rej.status_code == 422, f"Expected 422 on reject for {bad_rej}: {r_bad_rej.status_code} {r_bad_rej.text}"
+
+    with SessionLocal() as db:
+        assert db.query(m.ElectronicSignature).filter_by(entity_type="sop_document", entity_id=sid).count() == esig_before
 
     # Approve with stale content_rev=1 -> 409 before esig (no esig recorded, stays draft)
     stale_app = client.post(
@@ -1177,7 +1205,7 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     assert ok_app.status_code == 200, ok_app.text
     assert ok_app.json()["status"] == "approved"
 
-    # 2. Draft Revision: test stale reject (409), matching reject (200), omitted content_rev legacy compat (200)
+    # 2. Draft Revision: test missing/invalid (422), stale (409), matching (200) for both approve & reject
     rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev_id = rev["revision_id"]
     listed2 = next(x for x in client.get("/api/sops", headers=qa).json() if x["id"] == sid)
@@ -1185,6 +1213,16 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     edit_r = client.put(f"/api/sops/{sid}/revisions/{rev_id}", headers=eng, json={"title": "Rev v1.1 Edited"}).json()
     assert edit_r["content_rev"] == 2
 
+    assert client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Missing rev crev"},
+    ).status_code == 422
+    assert client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=qa,
+        json={"revision_id": rev_id, "reason": "Missing rev crev"},
+    ).status_code == 422
     assert client.post(
         f"/api/sops/{sid}/action/reject",
         headers=qa,
@@ -1203,25 +1241,12 @@ def test_sop_approve_and_reject_validate_supplied_content_rev(client):
     )
     assert ok_rej_rev.status_code == 200
 
-    # New draft revision edited, then approved WITHOUT content_rev (legacy API compat) -> 200
     rev2 = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
     rev2_id = rev2["revision_id"]
-    client.put(f"/api/sops/{sid}/revisions/{rev2_id}", headers=eng, json={"title": "Rev Legacy Compat"})
-    legacy_app = client.post(
+    client.put(f"/api/sops/{sid}/revisions/{rev2_id}", headers=eng, json={"title": "Rev v1.2 Checked"})
+    ok_app_rev = client.post(
         f"/api/sops/{sid}/action/approve",
         headers=qa,
-        json={"revision_id": rev2_id, "signature_password": DEMO_QA[1], "signature_meaning": "Legacy no content_rev"},
+        json={"revision_id": rev2_id, "content_rev": 2, "signature_password": DEMO_QA[1], "signature_meaning": "Matched content_rev=2"},
     )
-    assert legacy_app.status_code == 200, legacy_app.text
-
-    # Draft SOP legacy reject without content_rev -> 200
-    sop_leg = client.post(
-        "/api/sops",
-        headers=eng,
-        json={"sop_code": f"SOP-LEGREJ-{tag}", "title": "Legacy Reject", "version": "1.0", "procedure_steps": ["S1"]},
-    ).json()
-    assert client.post(
-        f"/api/sops/{sop_leg['id']}/action/reject",
-        headers=qa,
-        json={"reason": "No content_rev field"},
-    ).status_code == 200
+    assert ok_app_rev.status_code == 200, ok_app_rev.text

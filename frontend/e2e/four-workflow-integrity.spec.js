@@ -40,7 +40,7 @@ test.describe('Four workflow integrity UI verification', () => {
       (
         await request.post(`/api/sops/${sop.id}/action/approve`, {
           headers: mgrHeaders,
-          data: { signature_password: MANAGER.password, signature_meaning: 'Approve v1.0' },
+          data: { signature_password: MANAGER.password, signature_meaning: 'Approve v1.0', content_rev: sop.content_rev || 1 },
         })
       ).ok(),
     ).toBe(true)
