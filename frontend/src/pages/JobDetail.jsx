@@ -338,6 +338,18 @@ export default function JobDetail() {
                 </button>
               )
             })}
+          {can('job.approve') &&
+            (job.status === 'sent_for_approval' || job.status === 'planned') &&
+            !job.actions.includes('approve') &&
+            (job.created_by_id === user?.id || job.assigned_by_id === user?.id) && (
+              <span
+                className="small muted"
+                style={{ alignSelf: 'center' }}
+                title="Another authorized approver must approve this work order"
+              >
+                Peer approval req.
+              </span>
+            )}
         </div>
       )}
 

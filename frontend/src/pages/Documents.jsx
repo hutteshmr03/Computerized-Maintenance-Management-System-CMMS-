@@ -102,13 +102,23 @@ export default function Documents() {
     }
   }
 
-  const handleSopAction = (sopId, action) => {
+  const handleSopAction = (sopId, action, revision = null) => {
     if (action === 'approve' && user?.require_part11_esig !== false) {
-      const target = (sops || []).find((s) => s.id === sopId) || viewSop
-      setApproveSopTarget(target || { id: sopId, sop_code: `SOP #${sopId}` })
+      const parentSop = (sops || []).find((s) => s.id === sopId) || viewSop
+      const targetRev = revision || (parentSop?.pending_revision?.status === 'draft' ? parentSop.pending_revision : null)
+      setApproveSopTarget(
+        parentSop
+          ? {
+              ...parentSop,
+              _revisionId: targetRev?.id || null,
+              _targetVersion: targetRev?.version || parentSop.version,
+            }
+          : { id: sopId, sop_code: `SOP #${sopId}` },
+      )
       return
     }
-    executeSopAction(sopId, action, {})
+    const payload = revision?.id ? { revision_id: revision.id } : {}
+    executeSopAction(sopId, action, payload)
   }
 
   const sum = docsData?.summary || {}
@@ -129,11 +139,16 @@ export default function Documents() {
 
   const filteredSops = allSops.filter((s) => {
     const q = searchTerm.trim().toLowerCase()
-    const matchSt = sopStatusFilter === 'all' || s.status === sopStatusFilter
+    const rev = s.pending_revision
+    const matchSt =
+      sopStatusFilter === 'all' ||
+      s.status === sopStatusFilter ||
+      ((sopStatusFilter === 'draft' || sopStatusFilter === 'rejected') && rev?.status === sopStatusFilter)
     const matchQ =
       !q ||
       s.sop_code?.toLowerCase().includes(q) ||
       s.title?.toLowerCase().includes(q) ||
+      rev?.title?.toLowerCase().includes(q) ||
       s.category?.toLowerCase().includes(q)
     return matchSt && matchQ
   })
@@ -184,7 +199,7 @@ export default function Documents() {
         </div>
         <div className="kp" style={{ borderTopColor: '#d97706' }}>
           <span>SOPs Under Review</span>
-          <b>{allSops.filter((s) => s.status === 'draft').length}</b>
+          <b>{allSops.filter((s) => s.status === 'draft' || s.pending_revision?.status === 'draft').length}</b>
           <div className="small muted">Awaiting QA / Manager sign-off</div>
         </div>
       </div>
@@ -324,15 +339,32 @@ export default function Documents() {
                 <tbody>
                   {filteredSops.map((s) => {
                     const sm = SOP_STATUS[s.status] || SOP_STATUS.draft
+                    const rev = s.pending_revision
+                    const revMeta = rev ? (SOP_STATUS[rev.status] || SOP_STATUS.draft) : null
+                    const activeDraft = s.status === 'draft' ? s : (rev?.status === 'draft' ? rev : null)
+                    const activeRevId = rev?.status === 'draft' ? rev.id : null
+                    const hasActiveDraft = Boolean(activeDraft)
                     return (
                       <tr key={s.id}>
                         <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{s.sop_code}</td>
                         <td>
                           <strong>{s.title}</strong>
                           <div className="small muted">{s.asset_name} &bull; {(s.procedure_steps || []).length} step(s)</div>
+                          {rev && (
+                            <div className="small muted" style={{ marginTop: '3px' }}>
+                              {rev.status === 'draft' ? 'Draft revision' : 'Rejected revision'} v{rev.version} &bull; Author: {rev.author_name}
+                            </div>
+                          )}
                         </td>
                         <td>{s.category}</td>
-                        <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>v{s.version}</td>
+                        <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+                          v{s.version}
+                          {rev && (
+                            <div className="small muted" style={{ fontWeight: 500 }}>
+                              Rev v{rev.version}
+                            </div>
+                          )}
+                        </td>
                         <td style={{ fontSize: '12px' }}>{s.review_due_date ? fmtDate(s.review_due_date) : '—'}</td>
                         <td>
                           <span className="b" style={{ background: sm.bg, color: sm.color, border: `1px solid ${sm.border}`, fontSize: '11px' }}>
@@ -340,7 +372,7 @@ export default function Documents() {
                           </span>
                           {s.status === 'approved' && s.approved_by && (
                             <div className="small muted" style={{ marginTop: '3px' }}>
-                              By {s.approved_by}
+                              Active • By {s.approved_by}
                             </div>
                           )}
                           {s.status === 'rejected' && (
@@ -349,32 +381,45 @@ export default function Documents() {
                               {s.rejection_reason ? ` — ${s.rejection_reason}` : ''}
                             </div>
                           )}
+                          {rev && revMeta && (
+                            <div style={{ marginTop: '4px' }}>
+                              <span className="b" style={{ background: revMeta.bg, color: revMeta.color, border: `1px solid ${revMeta.border}`, fontSize: '10.5px' }}>
+                                v{rev.version} {revMeta.label}
+                              </span>
+                              {rev.status === 'rejected' && (
+                                <div className="small" style={{ color: 'var(--tint-red-text, #b91c1c)', marginTop: '2px' }}>
+                                  {rev.rejected_by ? `By ${rev.rejected_by}` : 'Rejected'}
+                                  {rev.rejection_reason ? ` — ${rev.rejection_reason}` : ''}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
                             View Steps
                           </button>
-                          {canApproveSop && s.status === 'draft' && !isSelfAuthored(s) && (
+                          {canApproveSop && activeDraft && !isSelfAuthored(activeDraft) && (
                             <>
-                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve')}>
+                              <button type="button" className="bt p" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => handleSopAction(s.id, 'approve', activeRevId ? rev : null)}>
                                 Approve
                               </button>
                               <button
                                 type="button"
                                 className="bt"
                                 style={{ fontSize: '11.5px', padding: '4px 10px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                                onClick={() => setRejectSopTarget(s)}
+                                onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version })}
                               >
                                 Reject
                               </button>
                             </>
                           )}
-                          {canApproveSop && s.status === 'draft' && isSelfAuthored(s) && (
+                          {canApproveSop && activeDraft && isSelfAuthored(activeDraft) && (
                             <span className="small muted" title="Another authorized approver must sign off">
                               Peer approval req.
                             </span>
                           )}
-                          {canUpload && (s.status === 'approved' || s.status === 'rejected') && (
+                          {canUpload && !hasActiveDraft && (s.status === 'approved' || s.status === 'rejected') && (
                             <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px' }} onClick={() => handleSopAction(s.id, 'revise')}>
                               New Rev
                             </button>
@@ -418,6 +463,10 @@ export default function Documents() {
         <Modal title={`${viewSop.sop_code} (v${viewSop.version}) — ${viewSop.title}`} onClose={() => setViewSop(null)}>
           <div className="stack" style={{ gap: '12px' }}>
             <div style={{ background: 'var(--subtle)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
+              <div>
+                <strong>{viewSop.status === 'approved' ? 'Current Approved Version' : 'Status'}:</strong>{' '}
+                v{viewSop.version} ({(SOP_STATUS[viewSop.status] || SOP_STATUS.draft).label})
+              </div>
               <div><strong>Category:</strong> {viewSop.category} &bull; <strong>Scope:</strong> {viewSop.asset_name}</div>
               <div>
                 <strong>Author:</strong> {viewSop.author_name}{' '}
@@ -430,6 +479,20 @@ export default function Documents() {
                 </div>
               )}
             </div>
+            {viewSop.pending_revision && (
+              <div style={{ background: 'var(--tint-amber-bg)', border: '1px solid var(--tint-amber-border)', borderRadius: '8px', padding: '10px 12px', fontSize: '12.5px' }}>
+                <div>
+                  <strong>{viewSop.pending_revision.status === 'draft' ? 'Draft Revision Pending Approval' : 'Rejected Working Revision'}:</strong>{' '}
+                  v{viewSop.pending_revision.version} ({(SOP_STATUS[viewSop.pending_revision.status] || SOP_STATUS.draft).label})
+                </div>
+                <div><strong>Revision Author:</strong> {viewSop.pending_revision.author_name}</div>
+                {viewSop.pending_revision.status === 'rejected' && viewSop.pending_revision.rejection_reason && (
+                  <div style={{ marginTop: '4px', color: 'var(--tint-red-text, #b91c1c)' }}>
+                    <strong>Rejection Reason:</strong> {viewSop.pending_revision.rejection_reason}
+                  </div>
+                )}
+              </div>
+            )}
             {viewSop.purpose && (
               <div>
                 <div style={{ fontWeight: 700, fontSize: '12.5px' }}>Purpose &amp; Scope</div>
@@ -467,26 +530,34 @@ export default function Documents() {
               </div>
             )}
             <div className="row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
-              {canApproveSop && viewSop.status === 'draft' && !isSelfAuthored(viewSop) && (
-                <>
-                  <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve')}>
-                    Approve &amp; Publish SOP
-                  </button>
-                  <button
-                    type="button"
-                    className="bt"
-                    style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                    onClick={() => setRejectSopTarget(viewSop)}
-                  >
-                    Reject SOP
-                  </button>
-                </>
-              )}
-              {canApproveSop && viewSop.status === 'draft' && isSelfAuthored(viewSop) && (
-                <span className="small muted" style={{ alignSelf: 'center' }}>
-                  Another authorized approver must approve this SOP.
-                </span>
-              )}
+              {(() => {
+                const rev = viewSop.pending_revision
+                const draftObj = viewSop.status === 'draft' ? viewSop : (rev?.status === 'draft' ? rev : null)
+                const revId = rev?.status === 'draft' ? rev.id : null
+                if (!canApproveSop || !draftObj) return null
+                if (isSelfAuthored(draftObj)) {
+                  return (
+                    <span className="small muted" style={{ alignSelf: 'center' }}>
+                      Another authorized approver must approve this SOP.
+                    </span>
+                  )
+                }
+                return (
+                  <>
+                    <button type="button" className="bt p" onClick={() => handleSopAction(viewSop.id, 'approve', revId ? rev : null)}>
+                      {revId ? `Approve Revision v${draftObj.version}` : 'Approve & Publish SOP'}
+                    </button>
+                    <button
+                      type="button"
+                      className="bt"
+                      style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
+                      onClick={() => setRejectSopTarget({ ...viewSop, _revisionId: revId, _targetVersion: draftObj.version })}
+                    >
+                      {revId ? `Reject Revision v${draftObj.version}` : 'Reject SOP'}
+                    </button>
+                  </>
+                )
+              })()}
               <button type="button" className="bt" onClick={() => setViewSop(null)}>Close</button>
             </div>
           </div>
@@ -495,14 +566,17 @@ export default function Documents() {
       {approveSopTarget && (
         <Part11SignModal
           title={`Approve Controlled SOP — ${approveSopTarget.sop_code}`}
-          subtitle={`Sign to approve ${approveSopTarget.sop_code} (v${approveSopTarget.version || '1.0'}) for plant use.`}
+          subtitle={`Sign to approve ${approveSopTarget.sop_code} (v${approveSopTarget._targetVersion || approveSopTarget.version || '1.0'}) for plant use.`}
           defaultMeaning={`Approved controlled SOP ${approveSopTarget.sop_code}`}
           submitLabel="Approve & Sign SOP"
           busy={approvingSop}
           onConfirm={async (sigPayload) => {
             setApprovingSop(true)
             try {
-              await executeSopAction(approveSopTarget.id, 'approve', sigPayload)
+              const payload = approveSopTarget._revisionId
+                ? { ...sigPayload, revision_id: approveSopTarget._revisionId }
+                : sigPayload
+              await executeSopAction(approveSopTarget.id, 'approve', payload)
             } finally {
               setApprovingSop(false)
             }
@@ -515,7 +589,10 @@ export default function Documents() {
           sop={rejectSopTarget}
           onClose={() => setRejectSopTarget(null)}
           onConfirm={async (reason) => {
-            await executeSopAction(rejectSopTarget.id, 'reject', { reason })
+            const payload = rejectSopTarget._revisionId
+              ? { reason, revision_id: rejectSopTarget._revisionId }
+              : { reason }
+            await executeSopAction(rejectSopTarget.id, 'reject', payload)
             setRejectSopTarget(null)
           }}
         />
@@ -547,7 +624,7 @@ function RejectSopModal({ sop, onClose, onConfirm }) {
       <form onSubmit={submit} className="stack" style={{ gap: '12px' }}>
         <ErrorNote error={err} />
         <div className="small muted">
-          {sop.title} (v{sop.version || '1.0'})
+          {sop.title} (v{sop._targetVersion || sop.version || '1.0'})
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
           <label>Rejection Reason (Optional)</label>

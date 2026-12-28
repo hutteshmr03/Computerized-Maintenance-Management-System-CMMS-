@@ -2176,8 +2176,20 @@ def job_dict(db: Session, job: m.Job, user: m.User) -> dict:
                 "unit_cost": p.unit_cost,
                 "location_bin": p.part.location_bin,
                 "warehouse_id": getattr(p, "warehouse_id", None),
-                "warehouse_name": p.warehouse.name if getattr(p, "warehouse", None) else "Central Maintenance Store",
+                "warehouse_name": (
+                    p.warehouse.name
+                    if getattr(p, "warehouse", None)
+                    else (
+                        "BOM Recommendation"
+                        if (getattr(p, "status", "") == "recommended" and not getattr(p, "is_stock_reserved", False))
+                        else "Central Maintenance Store"
+                    )
+                ),
                 "status": getattr(p, "status", "reserved") or "reserved",
+                "is_stock_reserved": bool(getattr(p, "is_stock_reserved", False)),
+                "reserved_qty": int(getattr(p, "reserved_qty", 0) or 0),
+                "reserved_stock_id": getattr(p, "reserved_stock_id", None),
+                "reservation_source": getattr(p, "reservation_source", "bom_recommended") or "bom_recommended",
             }
             for p in job.parts
         ],
@@ -3332,7 +3344,21 @@ def _generate_wo_from_plan(
 
     if plan.asset:
         for bom_item in plan.asset.boms:
-            db.add(m.JobPart(organization_id=org_id, job_id=wo.id, part_id=bom_item.part_id, qty=bom_item.qty_recommended, unit_cost=bom_item.part.unit_cost))
+            db.add(
+                m.JobPart(
+                    organization_id=org_id,
+                    job_id=wo.id,
+                    part_id=bom_item.part_id,
+                    warehouse_id=None,
+                    reserved_stock_id=None,
+                    reserved_qty=0,
+                    is_stock_reserved=False,
+                    reservation_source="bom_recommended",
+                    qty=bom_item.qty_recommended,
+                    unit_cost=bom_item.part.unit_cost,
+                    status="recommended",
+                )
+            )
 
     if plan.loto_required:
         db.add(m.WorkOrderLOTO(organization_id=org_id, job_id=wo.id, step_number=1, hazard_description="Main 415V electrical switch locked & tagged out", loto_type="electrical"))
@@ -4154,8 +4180,6 @@ def reschedule_job(
     job = load_in_tenant(db, m.Job, job_id, user)
     _assert_job_access(user, job)
     _require_any_perm(user, db, "job.plan")
-    if "assigned_to" in body and body["assigned_to"]:
-        load_in_tenant(db, m.User, int(body["assigned_to"]), user)
     start_val = body.get("scheduled_start") or body.get("start")
     if start_val:
         job.scheduled_start = datetime.fromisoformat(start_val.replace("Z", "+00:00") if isinstance(start_val, str) else start_val)
@@ -4167,10 +4191,17 @@ def reschedule_job(
         job.scheduled_end = datetime.fromisoformat(body["end"].replace("Z", "+00:00") if isinstance(body["end"], str) else body["end"])
     if "due_date" in body and body["due_date"]:
         job.due_date = date.fromisoformat(body["due_date"])
-    if "assigned_to" in body:
-        job.assigned_to = body["assigned_to"]
-    audit(db, user, "reschedule", "job", job.id, f"Rescheduled {job.wo_number} to {job.scheduled_start}")
+    _apply_job_assignment_update(
+        db,
+        job,
+        user,
+        assigned_to=body["assigned_to"] if "assigned_to" in body else _UNSET,
+        contractor_id=body["contractor_id"] if "contractor_id" in body else _UNSET,
+        record_audit=False,
+    )
+    audit(db, user, "reschedule", "job", job.id, f"Rescheduled {job.wo_number} to {job.scheduled_start}", organization_id=job.organization_id)
     db.commit()
+    db.refresh(job)
     return job_dict(db, job, user)
 
 
@@ -4216,6 +4247,7 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
             cost_centre_id=cc.id if cc else asset.cost_centre_id,
             created_by=user.id,
             assigned_to=body.assigned_to or user.id,
+            assigned_by_id=user.id if (body.assigned_to or body.contractor_id) else None,
             contractor_id=body.contractor_id,
             loto_required=loto_req,
             warranty_at_creation=asset.under_warranty,
@@ -4225,9 +4257,23 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
         organization_id=org_id,
     )
 
-    # Pre-fill parts from asset Bill of Materials (BOM)
+    # Pre-fill parts from asset Bill of Materials (BOM) as unreserved recommendations
     for b in asset.boms:
-        db.add(m.JobPart(organization_id=org_id, job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
+        db.add(
+            m.JobPart(
+                organization_id=org_id,
+                job_id=job.id,
+                part_id=b.part_id,
+                warehouse_id=None,
+                reserved_stock_id=None,
+                reserved_qty=0,
+                is_stock_reserved=False,
+                reservation_source="bom_recommended",
+                qty=b.qty_recommended,
+                unit_cost=b.part.unit_cost,
+                status="recommended",
+            )
+        )
 
     # Checklists
     tasks = body.checklists or [
@@ -4388,11 +4434,207 @@ ACTION_PERMS = {
 }
 
 
+_UNSET = object()
+
+
+def _parse_optional_user_id(raw_val) -> int | None:
+    if raw_val is None or raw_val == "":
+        return None
+    if isinstance(raw_val, bool):
+        raise HTTPException(422, "Invalid user ID.")
+    try:
+        uid = int(raw_val)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Invalid user ID.")
+    if uid <= 0:
+        return None
+    return uid
+
+
 def _load_assignable_user(db: Session, target_user_id: int, actor: m.User) -> m.User:
     target = load_in_tenant(db, m.User, target_user_id, actor)
     if (getattr(target, "status", None) or "active") == "inactive":
         raise HTTPException(400, "Cannot assign work to an inactive user.")
     return target
+
+
+def _apply_job_assignment_update(
+    db: Session,
+    job: m.Job,
+    actor: m.User,
+    *,
+    assigned_to=_UNSET,
+    contractor_id=_UNSET,
+    record_audit: bool = True,
+) -> tuple[bool, list[int]]:
+    """Validate and update job assignees while preserving assigner SoD accountability."""
+    changed = False
+    newly_assigned_ids: list[int] = []
+    newly_assigned_names: list[str] = []
+
+    if assigned_to is not _UNSET:
+        next_uid = _parse_optional_user_id(assigned_to)
+        if next_uid is not None:
+            target = _load_assignable_user(db, next_uid, actor)
+            if next_uid != job.assigned_to:
+                job.assigned_to = next_uid
+                job.assigned_by_id = actor.id
+                changed = True
+                newly_assigned_ids.append(next_uid)
+                newly_assigned_names.append(target.name)
+            elif job.assigned_by_id is None:
+                job.assigned_by_id = actor.id
+                changed = True
+        elif job.assigned_to is not None:
+            # Unassigning must never clear assigned_by_id so approval restrictions remain intact
+            job.assigned_to = None
+            changed = True
+
+    if contractor_id is not _UNSET:
+        next_cid = _parse_optional_user_id(contractor_id)
+        if next_cid is not None:
+            target_c = _load_assignable_user(db, next_cid, actor)
+            if next_cid != job.contractor_id:
+                job.contractor_id = next_cid
+                job.assigned_by_id = actor.id
+                changed = True
+                newly_assigned_ids.append(next_cid)
+                newly_assigned_names.append(target_c.name)
+        elif job.contractor_id is not None:
+            job.contractor_id = None
+            changed = True
+
+    if record_audit and newly_assigned_names:
+        audit(
+            db,
+            actor,
+            "assign",
+            "job",
+            job.id,
+            f"Assigned #{job.id} to {', '.join(newly_assigned_names)}",
+            organization_id=job.organization_id,
+        )
+    return changed, newly_assigned_ids
+
+
+def _is_genuine_job_part_reservation(jp: m.JobPart) -> bool:
+    """Return True only when explicit warehouse stock reservation provenance & quantity exist."""
+    return (
+        bool(getattr(jp, "is_stock_reserved", False))
+        and (getattr(jp, "reservation_source", "") or "") == "warehouse_reservation"
+        and getattr(jp, "reserved_stock_id", None) is not None
+        and int(getattr(jp, "reserved_qty", 0) or 0) > 0
+        and (getattr(jp, "status", "") or "") == "reserved"
+    )
+
+
+def _release_genuine_job_part(
+    db: Session,
+    job: m.Job,
+    jp: m.JobPart,
+    actor: m.User,
+    *,
+    target_status: str,
+    tx_notes: str,
+) -> bool:
+    """
+    Safely release only genuine warehouse reservations belonging to this job part.
+    Unreserved BOM recommendations update status without touching InventoryStock.
+    Inconsistent or ambiguous legacy reservations fail with HTTP 409 for rollback.
+    """
+    src = (getattr(jp, "reservation_source", "bom_recommended") or "bom_recommended")
+    cur_status = (getattr(jp, "status", "reserved") or "reserved")
+
+    if cur_status in ("returned", "issued"):
+        return False
+
+    if src == "legacy_ambiguous" and cur_status == "reserved":
+        raise HTTPException(
+            409,
+            f"Job part #{jp.id} has an ambiguous historical reservation requiring manual inventory reconciliation.",
+        )
+
+    if not _is_genuine_job_part_reservation(jp):
+        # Unreserved BOM recommendation: never touch warehouse reserved_qty or on_hand
+        db.execute(
+            update(m.JobPart)
+            .where(
+                m.JobPart.id == jp.id,
+                m.JobPart.job_id == job.id,
+                m.JobPart.is_stock_reserved == False,  # noqa: E712
+                m.JobPart.status.in_(("recommended", "reserved")),
+            )
+            .values(status=target_status, reserved_qty=0)
+        )
+        return False
+
+    qty_to_release = int(jp.reserved_qty or 0)
+    stock_row = db.get(m.InventoryStock, jp.reserved_stock_id)
+    if (
+        stock_row is None
+        or stock_row.organization_id != job.organization_id
+        or stock_row.part_id != jp.part_id
+        or (jp.warehouse_id is not None and stock_row.warehouse_id != jp.warehouse_id)
+    ):
+        raise HTTPException(409, "Inconsistent warehouse reservation ownership; release refused.")
+
+    jp_res = db.execute(
+        update(m.JobPart)
+        .where(
+            m.JobPart.id == jp.id,
+            m.JobPart.job_id == job.id,
+            m.JobPart.is_stock_reserved == True,  # noqa: E712
+            m.JobPart.reservation_source == "warehouse_reservation",
+            m.JobPart.reserved_stock_id == stock_row.id,
+            m.JobPart.reserved_qty == qty_to_release,
+            m.JobPart.reserved_qty > 0,
+            m.JobPart.status == "reserved",
+        )
+        .values(
+            status=target_status,
+            reserved_qty=0,
+            is_stock_reserved=False,
+        )
+    )
+    if (jp_res.rowcount or 0) == 0:
+        raise HTTPException(409, "Reservation state changed concurrently; release refused.")
+
+    now_ts = utcnow()
+    stock_res = db.execute(
+        update(m.InventoryStock)
+        .where(
+            m.InventoryStock.id == stock_row.id,
+            m.InventoryStock.organization_id == job.organization_id,
+            m.InventoryStock.reserved_qty >= qty_to_release,
+        )
+        .values(
+            reserved_qty=m.InventoryStock.reserved_qty - qty_to_release,
+            updated_at=now_ts,
+        )
+    )
+    if (stock_res.rowcount or 0) == 0:
+        raise HTTPException(
+            409,
+            f"Warehouse reserved stock ({stock_row.reserved_qty}) is less than job reservation ({qty_to_release}); inventory reconciliation required.",
+        )
+
+    db.refresh(stock_row)
+    db.refresh(jp)
+    if jp.part:
+        sync_part_total_stock(db, jp.part)
+    record_inventory_tx(
+        db,
+        "unreserve",
+        jp.part_id,
+        stock_row.warehouse_id,
+        qty_to_release,
+        actor.name,
+        job_id=job.id,
+        reference=job.wo_number or f"WO-{job.id}",
+        notes=tx_notes,
+        organization_id=job.organization_id,
+    )
+    return True
 
 
 def _missing_mandatory_checklist_steps(job: m.Job) -> list[int]:
@@ -4441,16 +4683,40 @@ def perform_job_action(
 
     elif action == "plan":
         job.status = "planned"
-        if "assigned_to" in body:
-            if body["assigned_to"]:
-                _load_assignable_user(db, int(body["assigned_to"]), user)
-            job.assigned_to = body["assigned_to"]
+        _apply_job_assignment_update(
+            db,
+            job,
+            user,
+            assigned_to=body["assigned_to"] if "assigned_to" in body else _UNSET,
+            contractor_id=body["contractor_id"] if "contractor_id" in body else _UNSET,
+        )
         if "scheduled_start" in body and body["scheduled_start"]:
             start_str = body["scheduled_start"]
             job.scheduled_start = datetime.fromisoformat(start_str.replace("Z", "+00:00") if isinstance(start_str, str) else start_str)
 
     elif action == "approve":
-        job.status = "approved"
+        allowed_approve_statuses = (
+            ("created", "planned", "sent_for_approval")
+            if (user.role == "super_admin" or "*" in user_perms)
+            else ("planned", "sent_for_approval")
+        )
+        app_res = db.execute(
+            update(m.Job)
+            .where(
+                m.Job.id == job.id,
+                m.Job.status.in_(allowed_approve_statuses),
+                or_(m.Job.created_by.is_(None), m.Job.created_by != user.id),
+                or_(m.Job.assigned_by_id.is_(None), m.Job.assigned_by_id != user.id),
+            )
+            .values(status="approved")
+        )
+        if (app_res.rowcount or 0) == 0:
+            db.rollback()
+            fresh_job = db.get(m.Job, job.id)
+            if fresh_job and (fresh_job.created_by == user.id or getattr(fresh_job, "assigned_by_id", None) == user.id):
+                raise HTTPException(403, "Another authorized approver must approve this work order.")
+            raise HTTPException(409, f"Cannot 'approve' a job that is in '{fresh_job.status if fresh_job else job.status}'.")
+        db.refresh(job)
         notify(db, [job.assigned_to, job.contractor_id], f"Job #{job.id} approved: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "reject":
@@ -4462,24 +4728,15 @@ def perform_job_action(
         notify(db, [job.created_by], f"Job #{job.id} was rejected: {reason}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "assign":
-        assigned_to = body.get("assigned_to")
-        contractor_id = body.get("contractor_id")
-        if assigned_to is not None:
-            if assigned_to:
-                _load_assignable_user(db, int(assigned_to), user)
-            job.assigned_to = int(assigned_to) if assigned_to else None
-        if contractor_id is not None:
-            if contractor_id:
-                _load_assignable_user(db, int(contractor_id), user)
-            job.contractor_id = int(contractor_id) if contractor_id else None
-
-        assignee_id = job.assigned_to or job.contractor_id
-        if assignee_id:
-            job.assigned_by_id = user.id
-            assignee = db.get(m.User, assignee_id)
-            assignee_name = assignee.name if assignee else "user"
-            notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
-            audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}", organization_id=job.organization_id)
+        _, newly_assigned = _apply_job_assignment_update(
+            db,
+            job,
+            user,
+            assigned_to=body["assigned_to"] if "assigned_to" in body else _UNSET,
+            contractor_id=body["contractor_id"] if "contractor_id" in body else _UNSET,
+        )
+        for uid in newly_assigned:
+            notify(db, [uid], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "start":
         if job.loto_required and not job.loto_signed:
@@ -4554,56 +4811,86 @@ def perform_job_action(
         low_alert_recipients = users_with_role(db, "store_manager", "maintenance_manager", "admin", organization_id=job.organization_id)
         for jp in job.parts:
             part = jp.part
-            if not part or getattr(jp, "status", "reserved") == "returned":
+            cur_status = getattr(jp, "status", "reserved") or "reserved"
+            if not part or cur_status in ("returned", "issued"):
                 continue
+            if (getattr(jp, "reservation_source", "") or "") == "legacy_ambiguous" and cur_status == "reserved":
+                raise HTTPException(
+                    409,
+                    f"Job part #{jp.id} has an ambiguous historical reservation requiring manual inventory reconciliation.",
+                )
+
+            was_genuine = _is_genuine_job_part_reservation(jp)
             wh_id = getattr(jp, "warehouse_id", None) or default_wh.id
-            stock_row = db.scalar(
-                select(m.InventoryStock).where(
-                    m.InventoryStock.warehouse_id == wh_id,
-                    m.InventoryStock.part_id == part.id,
+            stock_row = (
+                db.get(m.InventoryStock, jp.reserved_stock_id)
+                if was_genuine
+                else db.scalar(
+                    select(m.InventoryStock).where(
+                        m.InventoryStock.warehouse_id == wh_id,
+                        m.InventoryStock.part_id == part.id,
+                    )
                 )
             )
             if stock_row:
                 issue_now = utcnow()
-                if getattr(jp, "status", "reserved") == "reserved":
+                qty_to_release = int(jp.reserved_qty or 0) if was_genuine else 0
+                if was_genuine:
                     jp_issue_res = db.execute(
                         update(m.JobPart)
                         .where(
                             m.JobPart.id == jp.id,
-                            func.coalesce(m.JobPart.status, "reserved") == "reserved",
+                            m.JobPart.is_stock_reserved == True,  # noqa: E712
+                            m.JobPart.reserved_qty == qty_to_release,
+                            m.JobPart.status == "reserved",
                         )
-                        .values(status="issued")
+                        .values(status="issued", reserved_qty=0, is_stock_reserved=False)
                     )
-                    was_reserved = (jp_issue_res.rowcount or 0) > 0
                 else:
                     jp_issue_res = db.execute(
                         update(m.JobPart)
                         .where(
                             m.JobPart.id == jp.id,
-                            func.coalesce(m.JobPart.status, "reserved") != "issued",
+                            m.JobPart.is_stock_reserved == False,  # noqa: E712
+                            m.JobPart.status.in_(("recommended", "reserved")),
                         )
-                        .values(status="issued")
+                        .values(status="issued", reserved_qty=0)
                     )
-                    was_reserved = False
                 if (jp_issue_res.rowcount or 0) > 0:
                     qty_i = int(jp.qty or 0)
-                    db.execute(
-                        update(m.InventoryStock)
-                        .where(m.InventoryStock.id == stock_row.id)
-                        .values(
-                            reserved_qty=case(
-                                (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
-                                else_=0,
+                    if was_genuine:
+                        st_res = db.execute(
+                            update(m.InventoryStock)
+                            .where(
+                                m.InventoryStock.id == stock_row.id,
+                                m.InventoryStock.reserved_qty >= qty_to_release,
                             )
-                            if was_reserved
-                            else m.InventoryStock.reserved_qty,
-                            on_hand=case(
-                                (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
-                                else_=0,
-                            ),
-                            updated_at=issue_now,
+                            .values(
+                                reserved_qty=m.InventoryStock.reserved_qty - qty_to_release,
+                                on_hand=case(
+                                    (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
+                                    else_=0,
+                                ),
+                                updated_at=issue_now,
+                            )
                         )
-                    )
+                        if (st_res.rowcount or 0) == 0:
+                            raise HTTPException(
+                                409,
+                                f"Warehouse reserved stock ({stock_row.reserved_qty}) is less than job reservation ({qty_to_release}); inventory reconciliation required.",
+                            )
+                    else:
+                        db.execute(
+                            update(m.InventoryStock)
+                            .where(m.InventoryStock.id == stock_row.id)
+                            .values(
+                                on_hand=case(
+                                    (m.InventoryStock.on_hand >= qty_i, m.InventoryStock.on_hand - qty_i),
+                                    else_=0,
+                                ),
+                                updated_at=issue_now,
+                            )
+                        )
                     db.refresh(stock_row)
                     db.refresh(jp)
                     sync_part_total_stock(db, part)
@@ -4658,47 +4945,27 @@ def perform_job_action(
         reason = (body.get("reason") or "").strip()
         if not reason:
             raise HTTPException(422, "Please state the reason for cancelling.")
-        job.status = "cancelled"
-        job.rejection_reason = reason
-        default_wh = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
-        for jp in job.parts:
-            if (getattr(jp, "status", "reserved") or "reserved") != "reserved":
-                continue
-            wh_id = getattr(jp, "warehouse_id", None) or default_wh.id
-            stock_row = get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
-            jp_rel = db.execute(
-                update(m.JobPart)
-                .where(m.JobPart.id == jp.id, func.coalesce(m.JobPart.status, "reserved") == "reserved")
-                .values(status="returned")
+        cancel_res = db.execute(
+            update(m.Job)
+            .where(
+                m.Job.id == job.id,
+                m.Job.status.in_(("created", "planned")),
             )
-            if (jp_rel.rowcount or 0) > 0:
-                qty_i = int(jp.qty or 0)
-                db.execute(
-                    update(m.InventoryStock)
-                    .where(m.InventoryStock.id == stock_row.id)
-                    .values(
-                        reserved_qty=case(
-                            (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
-                            else_=0,
-                        ),
-                        updated_at=now,
-                    )
-                )
-                db.refresh(stock_row)
-                if jp.part:
-                    sync_part_total_stock(db, jp.part)
-                record_inventory_tx(
-                    db,
-                    "unreserve",
-                    jp.part_id,
-                    wh_id,
-                    jp.qty,
-                    user.name,
-                    job_id=job.id,
-                    reference=job.wo_number or f"WO-{job.id}",
-                    notes=f"Released upon work order cancellation: {reason}",
-                    organization_id=job.organization_id,
-                )
+            .values(status="cancelled", rejection_reason=reason)
+        )
+        if (cancel_res.rowcount or 0) == 0:
+            db.rollback()
+            raise HTTPException(409, "Work order has already been cancelled or moved to another status.")
+        db.refresh(job)
+        for jp in job.parts:
+            _release_genuine_job_part(
+                db,
+                job,
+                jp,
+                user,
+                target_status="returned",
+                tx_notes=f"Released upon work order cancellation: {reason}",
+            )
         notify(
             db,
             [job.assigned_to, job.contractor_id],
@@ -4728,41 +4995,32 @@ def assign_job_direct(
     if job.status in ("completed", "closed", "rejected", "cancelled"):
         raise HTTPException(409, f"Cannot assign a work order in '{job.status}' status.")
 
-    assigned_to = body.get("assigned_to")
-    contractor_id = body.get("contractor_id")
-    if assigned_to is not None:
-        if assigned_to:
-            _load_assignable_user(db, int(assigned_to), user)
-        job.assigned_to = int(assigned_to) if assigned_to else None
-    if contractor_id is not None:
-        if contractor_id:
-            _load_assignable_user(db, int(contractor_id), user)
-        job.contractor_id = int(contractor_id) if contractor_id else None
-
-    assignee_id = job.assigned_to or job.contractor_id
-    if assignee_id:
-        job.assigned_by_id = user.id
-        assignee = db.get(m.User, assignee_id)
-        assignee_name = assignee.name if assignee else "user"
-        if job.assigned_to:
-            existing_lead = db.scalar(
-                select(m.WorkOrderAssignment).where(
-                    m.WorkOrderAssignment.job_id == job.id,
-                    m.WorkOrderAssignment.user_id == job.assigned_to,
-                )
+    _, newly_assigned = _apply_job_assignment_update(
+        db,
+        job,
+        user,
+        assigned_to=body["assigned_to"] if "assigned_to" in body else _UNSET,
+        contractor_id=body["contractor_id"] if "contractor_id" in body else _UNSET,
+    )
+    if job.assigned_to and job.assigned_to in newly_assigned:
+        existing_lead = db.scalar(
+            select(m.WorkOrderAssignment).where(
+                m.WorkOrderAssignment.job_id == job.id,
+                m.WorkOrderAssignment.user_id == job.assigned_to,
             )
-            if not existing_lead:
-                prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == job.assigned_to))
-                db.add(m.WorkOrderAssignment(
-                    organization_id=job.organization_id,
-                    job_id=job.id,
-                    user_id=job.assigned_to,
-                    shift_id=prof.shift_id if prof else None,
-                    role_in_job="lead",
-                    assigned_by=user.name,
-                ))
-        notify(db, [assignee_id], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
-        audit(db, user, "assign", "job", job.id, f"Assigned #{job.id} to {assignee_name}", organization_id=job.organization_id)
+        )
+        if not existing_lead:
+            prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == job.assigned_to))
+            db.add(m.WorkOrderAssignment(
+                organization_id=job.organization_id,
+                job_id=job.id,
+                user_id=job.assigned_to,
+                shift_id=prof.shift_id if prof else None,
+                role_in_job="lead",
+                assigned_by=user.name,
+            ))
+    for uid in newly_assigned:
+        notify(db, [uid], f"Work order #{job.id} assigned to you: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
     db.commit()
     db.refresh(job)
     return job_dict(db, job, user)
@@ -5144,8 +5402,11 @@ def assign_technician_to_job(
         )
 
     if body.role_in_job == "lead" or not job.assigned_to:
-        job.assigned_to = body.user_id
-    job.assigned_by_id = user.id
+        if job.assigned_to != body.user_id or job.assigned_by_id is None:
+            job.assigned_to = body.user_id
+            job.assigned_by_id = user.id
+    elif job.assigned_by_id is None or not existing:
+        job.assigned_by_id = user.id
 
     notify(db, [body.user_id], f"Work order {job.wo_number or '#' + str(job.id)} assigned to you ({body.role_in_job}): {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
     audit(db, user, "assign_technician", "job", job.id, f"Assigned {tech_user.name} ({body.role_in_job}) to {job.wo_number}", organization_id=job.organization_id)
@@ -5394,6 +5655,10 @@ def add_job_part(
         job_id=job.id,
         part_id=part.id,
         warehouse_id=stock_row.warehouse_id,
+        reserved_stock_id=stock_row.id,
+        reserved_qty=qty,
+        is_stock_reserved=True,
+        reservation_source="warehouse_reservation",
         qty=qty,
         unit_cost=part.unit_cost,
         status="reserved",
@@ -5427,39 +5692,16 @@ def remove_job_part(
     _require_any_perm(user, db, "job.work")
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
     if jp.job_id == job_id:
-        if getattr(jp, "status", "reserved") == "reserved" and getattr(jp, "warehouse_id", None):
-            stock_row = db.scalar(
-                select(m.InventoryStock).where(
-                    m.InventoryStock.warehouse_id == jp.warehouse_id,
-                    m.InventoryStock.part_id == jp.part_id,
-                )
+        cur_status = getattr(jp, "status", "reserved") or "reserved"
+        if cur_status == "reserved" or getattr(jp, "reservation_source", "") == "legacy_ambiguous":
+            _release_genuine_job_part(
+                db,
+                job,
+                jp,
+                user,
+                target_status="returned",
+                tx_notes="Reservation released",
             )
-            if stock_row:
-                qty_i = int(jp.qty or 0)
-                db.execute(
-                    update(m.InventoryStock)
-                    .where(m.InventoryStock.id == stock_row.id)
-                    .values(
-                        reserved_qty=case(
-                            (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
-                            else_=0,
-                        ),
-                        updated_at=utcnow(),
-                    )
-                )
-                db.refresh(stock_row)
-                record_inventory_tx(
-                    db,
-                    "unreserve",
-                    jp.part_id,
-                    jp.warehouse_id,
-                    jp.qty,
-                    user.name,
-                    job_id=job_id,
-                    reference=f"WO-{job_id}",
-                    notes="Reservation released",
-                    organization_id=jp.organization_id,
-                )
         db.delete(jp)
         db.commit()
     return {"message": "Part removed."}
@@ -5479,40 +5721,27 @@ def return_job_part(
     jp = load_in_tenant(db, m.JobPart, jp_id, user)
     if jp.job_id != job_id:
         raise HTTPException(404, "Work order part allocation not found.")
-    if getattr(jp, "status", "reserved") == "returned":
+    prev_status = getattr(jp, "status", "reserved") or "reserved"
+    if prev_status == "returned":
         raise HTTPException(409, "Parts already returned to warehouse.")
 
-    wh_main = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
-    wh_id = getattr(jp, "warehouse_id", None) or wh_main.id
-    stock_row = get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
-    prev_status = getattr(jp, "status", "reserved") or "reserved"
-    jp_res = db.execute(
-        update(m.JobPart)
-        .where(
-            m.JobPart.id == jp.id,
-            func.coalesce(m.JobPart.status, "reserved") != "returned",
+    if prev_status == "issued":
+        wh_main = ensure_inventory_warehouses(db, organization_id=job.organization_id, site_id=job.site_id, create_if_missing=True)
+        wh_id = getattr(jp, "warehouse_id", None) or wh_main.id
+        stock_row = (
+            db.get(m.InventoryStock, jp.reserved_stock_id)
+            if getattr(jp, "reserved_stock_id", None)
+            else get_or_create_stock_row(db, wh_id, jp.part_id, organization_id=job.organization_id)
         )
-        .values(status="returned")
-    )
-    if (jp_res.rowcount or 0) == 0:
-        raise HTTPException(409, "Parts already returned to warehouse.")
-    db.refresh(jp)
-    now_ts = utcnow()
-    qty_i = int(jp.qty or 0)
-    if prev_status == "reserved":
-        db.execute(
-            update(m.InventoryStock)
-            .where(m.InventoryStock.id == stock_row.id)
-            .values(
-                reserved_qty=case(
-                    (m.InventoryStock.reserved_qty >= qty_i, m.InventoryStock.reserved_qty - qty_i),
-                    else_=0,
-                ),
-                updated_at=now_ts,
-            )
+        jp_res = db.execute(
+            update(m.JobPart)
+            .where(m.JobPart.id == jp.id, m.JobPart.status == "issued")
+            .values(status="returned", reserved_qty=0, is_stock_reserved=False)
         )
-        tx_type = "unreserve"
-    else:
+        if (jp_res.rowcount or 0) == 0:
+            raise HTTPException(409, "Parts already returned to warehouse.")
+        now_ts = utcnow()
+        qty_i = int(jp.qty or 0)
         db.execute(
             update(m.InventoryStock)
             .where(m.InventoryStock.id == stock_row.id)
@@ -5521,24 +5750,69 @@ def return_job_part(
                 updated_at=now_ts,
             )
         )
-        tx_type = "return"
-    db.refresh(stock_row)
-    if jp.part:
-        sync_part_total_stock(db, jp.part)
-    record_inventory_tx(
-        db,
-        tx_type,
-        jp.part_id,
-        wh_id,
-        jp.qty,
-        user.name,
-        job_id=job_id,
-        reference=f"WO-{job_id}",
-        notes="Returned unused material to store",
-        organization_id=job.organization_id,
-    )
+        db.refresh(stock_row)
+        db.refresh(jp)
+        if jp.part:
+            sync_part_total_stock(db, jp.part)
+        record_inventory_tx(
+            db,
+            "return",
+            jp.part_id,
+            stock_row.warehouse_id,
+            jp.qty,
+            user.name,
+            job_id=job_id,
+            reference=f"WO-{job_id}",
+            notes="Returned unused material to store",
+            organization_id=job.organization_id,
+        )
+    else:
+        _release_genuine_job_part(
+            db,
+            job,
+            jp,
+            user,
+            target_status="returned",
+            tx_notes="Returned unused material to store",
+        )
     db.commit()
+    db.refresh(job)
     return job_dict(db, job, user)
+
+
+@app.get("/api/inventory/reconciliation")
+def list_inventory_reconciliation(
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require_any("part.view", "part.manage")),
+):
+    """Report legacy or ambiguous job_part reservations requiring manual reconciliation."""
+    rows = db.scalars(
+        tenant_scope(
+            select(m.JobPart)
+            .options(joinedload(m.JobPart.part), joinedload(m.JobPart.warehouse))
+            .where(m.JobPart.reservation_source == "legacy_ambiguous"),
+            m.JobPart,
+            user,
+        ).order_by(m.JobPart.id.asc())
+    ).all()
+    return {
+        "ambiguous_count": len(rows),
+        "items": [
+            {
+                "id": jp.id,
+                "job_id": jp.job_id,
+                "part_id": jp.part_id,
+                "part_sku": jp.part.sku if jp.part else "",
+                "part_name": jp.part.name if jp.part else "",
+                "warehouse_id": jp.warehouse_id,
+                "warehouse_name": jp.warehouse.name if jp.warehouse else None,
+                "qty": jp.qty,
+                "status": jp.status,
+                "reservation_source": jp.reservation_source,
+            }
+            for jp in rows
+        ],
+    }
 
 
 @app.post("/api/jobs/{job_id}/photos")
@@ -7209,6 +7483,15 @@ def upload_central_document(
     return {"id": doc.id, "title": doc.title, "version": doc.version, "url": signed_file_url(safe_name)}
 
 
+def _next_sop_version(version_str: str) -> str:
+    parts = (version_str or "1.0").split(".")
+    try:
+        minor = int(parts[-1]) + 1
+        return f"{'.'.join(parts[:-1])}.{minor}" if len(parts) > 1 else f"{parts[0]}.{minor}"
+    except Exception:
+        return f"{version_str or '1.0'}.1"
+
+
 @app.get("/api/sops")
 def list_sops(
     status: str = "",
@@ -7221,16 +7504,40 @@ def list_sops(
     ensure_sops_seeded(db)
     db.commit()
     stmt = tenant_scope(select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)), m.SOPDocument, user).order_by(m.SOPDocument.sop_code)
-    if status and status != "all":
-        stmt = stmt.where(m.SOPDocument.status == status)
     if category and category != "all":
         stmt = stmt.where(m.SOPDocument.category == category)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.SOPDocument.asset_id == asset_id)
 
-    return [
-        {
+    sops = db.scalars(stmt).all()
+    sop_ids = [s.id for s in sops]
+    rev_by_sop: dict[int, m.SOPRevision] = {}
+    if sop_ids:
+        rev_rows = db.scalars(
+            tenant_scope(
+                select(m.SOPRevision).where(
+                    m.SOPRevision.sop_id.in_(sop_ids),
+                    m.SOPRevision.status.in_(("draft", "rejected")),
+                ),
+                m.SOPRevision,
+                user,
+            ).order_by(m.SOPRevision.id.desc())
+        ).all()
+        for rv in rev_rows:
+            if rv.sop_id not in rev_by_sop:
+                rev_by_sop[rv.sop_id] = rv
+
+    out = []
+    for s in sops:
+        rev = rev_by_sop.get(s.id)
+        if status and status != "all":
+            if status in ("draft", "rejected"):
+                if s.status != status and (not rev or rev.status != status):
+                    continue
+            elif s.status != status:
+                continue
+        out.append({
             "id": s.id,
             "sop_code": s.sop_code,
             "title": s.title,
@@ -7251,9 +7558,31 @@ def list_sops(
             "rejection_reason": getattr(s, "rejection_reason", "") or "",
             "review_due_date": s.review_due_date.isoformat() if s.review_due_date else None,
             "updated_at": s.updated_at.isoformat() if s.updated_at else None,
-        }
-        for s in db.scalars(stmt).all()
-    ]
+            "pending_revision": (
+                {
+                    "id": rev.id,
+                    "sop_id": rev.sop_id,
+                    "version": rev.version,
+                    "title": rev.title,
+                    "category": rev.category,
+                    "asset_id": rev.asset_id,
+                    "purpose": rev.purpose,
+                    "safety_precautions": rev.safety_precautions,
+                    "procedure_steps": list(rev.procedure_steps or []),
+                    "status": rev.status,
+                    "author_id": rev.author_id,
+                    "author_name": rev.author_name,
+                    "rejected_by": rev.rejected_by or "",
+                    "rejection_reason": rev.rejection_reason or "",
+                    "review_due_date": rev.review_due_date.isoformat() if rev.review_due_date else None,
+                    "created_at": rev.created_at.isoformat() if rev.created_at else None,
+                    "updated_at": rev.updated_at.isoformat() if rev.updated_at else None,
+                }
+                if rev
+                else None
+            ),
+        })
+    return out
 
 
 class SOPIn(BaseModel):
@@ -7354,95 +7683,349 @@ def sop_workflow_action(
     sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
     perms = get_user_permissions(user, db)
     now = utcnow()
+    payload = body or {}
+    rev_id_raw = payload.get("revision_id")
+    target_rev: m.SOPRevision | None = None
+    if rev_id_raw is not None:
+        try:
+            rev_id = int(rev_id_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Invalid revision_id.")
+        target_rev = db.get(m.SOPRevision, rev_id)
+        if not target_rev or target_rev.sop_id != sop.id or target_rev.organization_id != sop.organization_id:
+            raise HTTPException(404, "SOP revision not found.")
+
     esig = None
+    res_revision_id: int | None = None
+    res_status = sop.status
+    res_version = sop.version
+    res_rejected_by = getattr(sop, "rejected_by", "") or ""
+    res_rejection_reason = getattr(sop, "rejection_reason", "") or ""
+
     if action == "approve":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to approve SOPs.")
-        if sop.status != "draft":
+        if target_rev is not None:
+            if target_rev.status != "draft":
+                raise HTTPException(
+                    409,
+                    f"Cannot approve SOP revision in status '{target_rev.status}'; only draft SOP revisions can be approved.",
+                )
+        elif sop.status == "approved":
+            target_rev = db.scalar(
+                select(m.SOPRevision).where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "draft")
+            )
+            if target_rev is None:
+                raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
+        elif sop.status != "draft":
             raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
-        author_id = getattr(sop, "author_id", None)
+
+        auth_obj = target_rev if target_rev is not None else sop
+        author_id = getattr(auth_obj, "author_id", None)
         norm = lambda s: " ".join((s or "").split()).lower()
         user_names = {norm(n) for n in (user.name, getattr(user, "full_name", None)) if norm(n)}
         is_self_author = (
             (author_id is not None and author_id == user.id)
-            or (author_id is None and norm(sop.author_name) in user_names)
+            or (author_id is None and norm(auth_obj.author_name) in user_names)
         )
         if is_self_author:
             raise HTTPException(403, "You cannot approve an SOP that you authored or revised. Another authorized approver must sign off.")
+
+        target_ver = target_rev.version if target_rev is not None else sop.version
         esig = verify_and_record_esig(
             db,
             user,
             "sop_document",
             sop.id,
             "sop_approve",
-            body,
-            f"Approved controlled SOP {sop.sop_code} v{sop.version}",
+            payload,
+            f"Approved controlled SOP {sop.sop_code} v{target_ver}",
             organization_id=sop.organization_id,
         )
-        sop.status = "approved"
-        sop.approved_by = user.name
-        sop.approved_at = now
-        sop.rejected_by = ""
-        sop.rejection_reason = ""
-        _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
-        if getattr(sop, "author_id", None) and sop.author_id != user.id:
-            notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was approved by {user.name}", "/documents", organization_id=sop.organization_id)
+
+        if target_rev is not None:
+            upd_rev = db.execute(
+                update(m.SOPRevision)
+                .where(m.SOPRevision.id == target_rev.id, m.SOPRevision.status == "draft")
+                .values(status="promoted", updated_at=now)
+            )
+            if (upd_rev.rowcount or 0) == 0:
+                db.rollback()
+                raise HTTPException(409, "SOP revision is no longer in draft status.")
+            db.refresh(target_rev)
+
+            prev_version = sop.version
+            archived_snap = m.SOPVersion(
+                organization_id=sop.organization_id,
+                sop_id=sop.id,
+                version=prev_version,
+                title=sop.title,
+                category=sop.category,
+                purpose=sop.purpose,
+                safety_precautions=sop.safety_precautions,
+                procedure_steps=list(sop.procedure_steps or []),
+                status="archived",
+                author_name=sop.author_name,
+                approved_by=sop.approved_by or "",
+                approved_at=sop.approved_at,
+                change_notes=f"Archived v{prev_version} upon approval of v{target_rev.version} by {user.name}"[:240],
+                created_at=now,
+            )
+            db.add(archived_snap)
+            db.flush()
+
+            sop.version = target_rev.version
+            sop.title = target_rev.title
+            sop.category = target_rev.category
+            sop.asset_id = target_rev.asset_id
+            sop.purpose = target_rev.purpose
+            sop.safety_precautions = target_rev.safety_precautions
+            sop.procedure_steps = list(target_rev.procedure_steps or [])
+            sop.author_id = target_rev.author_id
+            sop.author_name = target_rev.author_name
+            sop.review_due_date = target_rev.review_due_date
+            sop.status = "approved"
+            sop.approved_by = user.name
+            sop.approved_at = now
+            sop.rejected_by = ""
+            sop.rejection_reason = ""
+            sop.updated_at = now
+            _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
+            audit(
+                db,
+                user,
+                "sop_archive_superseded",
+                "sop_document",
+                sop.id,
+                f"Archived {sop.sop_code} (v{prev_version}) superseded by v{sop.version}",
+                organization_id=sop.organization_id,
+            )
+            if target_rev.author_id and target_rev.author_id != user.id:
+                notify(db, [target_rev.author_id], f"SOP {sop.sop_code} (v{sop.version}) was approved by {user.name}", "/documents", organization_id=sop.organization_id)
+            res_revision_id = target_rev.id
+            res_status = sop.status
+            res_version = sop.version
+            res_rejected_by = ""
+            res_rejection_reason = ""
+        else:
+            upd_sop = db.execute(
+                update(m.SOPDocument)
+                .where(m.SOPDocument.id == sop.id, m.SOPDocument.status == "draft")
+                .values(
+                    status="approved",
+                    approved_by=user.name,
+                    approved_at=now,
+                    rejected_by="",
+                    rejection_reason="",
+                    updated_at=now,
+                )
+            )
+            if (upd_sop.rowcount or 0) == 0:
+                db.rollback()
+                raise HTTPException(409, "SOP is no longer in draft status.")
+            db.refresh(sop)
+            _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
+            if getattr(sop, "author_id", None) and sop.author_id != user.id:
+                notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was approved by {user.name}", "/documents", organization_id=sop.organization_id)
+            res_status = sop.status
+            res_version = sop.version
+            res_rejected_by = ""
+            res_rejection_reason = ""
     elif action == "reject":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to reject SOPs.")
-        if sop.status != "draft":
+        if target_rev is not None:
+            if target_rev.status != "draft":
+                raise HTTPException(409, f"Cannot reject SOP revision in status '{target_rev.status}'; only draft SOP revisions can be rejected.")
+        elif sop.status == "approved":
+            target_rev = db.scalar(
+                select(m.SOPRevision).where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "draft")
+            )
+            if target_rev is None:
+                raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
+        elif sop.status != "draft":
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
-        reason = ((body or {}).get("reason") or "").strip()[:300]
-        sop.status = "rejected"
-        sop.approved_by = ""
-        sop.approved_at = None
-        sop.rejected_by = user.name
-        sop.rejection_reason = reason
-        _snapshot_sop_version(db, sop, change_notes=f"Rejected v{sop.version} by {user.name}" + (f": {reason}" if reason else ""))
-        if getattr(sop, "author_id", None) and sop.author_id != user.id:
-            notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was rejected by {user.name}" + (f" ({reason})" if reason else ""), "/documents", organization_id=sop.organization_id)
+
+        reason = (payload.get("reason") or "").strip()[:300]
+        if target_rev is not None:
+            upd_rev = db.execute(
+                update(m.SOPRevision)
+                .where(m.SOPRevision.id == target_rev.id, m.SOPRevision.status == "draft")
+                .values(status="rejected", rejected_by=user.name, rejection_reason=reason, updated_at=now)
+            )
+            if (upd_rev.rowcount or 0) == 0:
+                db.rollback()
+                raise HTTPException(409, "SOP revision is no longer in draft status.")
+            db.refresh(target_rev)
+            db.add(
+                m.SOPVersion(
+                    organization_id=sop.organization_id,
+                    sop_id=sop.id,
+                    version=target_rev.version,
+                    title=target_rev.title,
+                    category=target_rev.category,
+                    purpose=target_rev.purpose,
+                    safety_precautions=target_rev.safety_precautions,
+                    procedure_steps=list(target_rev.procedure_steps or []),
+                    status="rejected",
+                    author_name=target_rev.author_name,
+                    approved_by="",
+                    approved_at=None,
+                    change_notes=(f"Rejected v{target_rev.version} by {user.name}" + (f": {reason}" if reason else ""))[:240],
+                    created_at=now,
+                )
+            )
+            db.flush()
+            if target_rev.author_id and target_rev.author_id != user.id:
+                notify(db, [target_rev.author_id], f"SOP {sop.sop_code} (v{target_rev.version}) was rejected by {user.name}" + (f" ({reason})" if reason else ""), "/documents", organization_id=sop.organization_id)
+            res_revision_id = target_rev.id
+            res_status = target_rev.status
+            res_version = target_rev.version
+            res_rejected_by = target_rev.rejected_by
+            res_rejection_reason = target_rev.rejection_reason
+        else:
+            sop.status = "rejected"
+            sop.approved_by = ""
+            sop.approved_at = None
+            sop.rejected_by = user.name
+            sop.rejection_reason = reason
+            sop.updated_at = now
+            _snapshot_sop_version(db, sop, change_notes=f"Rejected v{sop.version} by {user.name}" + (f": {reason}" if reason else ""))
+            if getattr(sop, "author_id", None) and sop.author_id != user.id:
+                notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was rejected by {user.name}" + (f" ({reason})" if reason else ""), "/documents", organization_id=sop.organization_id)
+            res_status = sop.status
+            res_version = sop.version
+            res_rejected_by = sop.rejected_by
+            res_rejection_reason = sop.rejection_reason
     elif action == "revise":
         if "doc.manage" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to revise SOPs.")
-        existing_cur = db.scalar(
-            select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
-        )
-        if not existing_cur:
-            _snapshot_sop_version(db, sop, change_notes=f"Snapshot prior to revision from v{sop.version}")
-        parts = (sop.version or "1.0").split(".")
-        try:
-            minor = int(parts[-1]) + 1
-            sop.version = f"{parts[0]}.{minor}"
-        except Exception as exc:
-            logger.warning("Could not parse SOP version '%s', appending .1: %s", sop.version, exc)
-            sop.version = f"{sop.version}.1"
-        sop.status = "draft"
-        sop.author_id = user.id
-        sop.author_name = user.name
-        sop.approved_by = ""
-        sop.approved_at = None
-        sop.rejected_by = ""
-        sop.rejection_reason = ""
-        _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
+        if sop.status == "approved":
+            existing_cur = db.scalar(
+                select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
+            )
+            if not existing_cur:
+                _snapshot_sop_version(db, sop, change_notes=f"Snapshot prior to revision from v{sop.version}")
+
+            existing_draft = db.scalar(
+                select(m.SOPRevision).where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "draft")
+            )
+            if existing_draft:
+                raise HTTPException(409, f"Draft revision v{existing_draft.version} already exists for {sop.sop_code}.")
+
+            latest_rev = db.scalar(
+                select(m.SOPRevision)
+                .where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status == "rejected")
+                .order_by(m.SOPRevision.id.desc())
+            )
+            src = latest_rev if latest_rev is not None else sop
+            base_ver = latest_rev.version if latest_rev is not None else sop.version
+            if latest_rev is not None:
+                latest_rev.status = "superseded"
+                latest_rev.updated_at = now
+
+            new_ver = _next_sop_version(base_ver)
+            new_rev = m.SOPRevision(
+                organization_id=sop.organization_id,
+                sop_id=sop.id,
+                version=new_ver,
+                title=src.title,
+                category=src.category,
+                asset_id=src.asset_id,
+                purpose=src.purpose,
+                safety_precautions=src.safety_precautions,
+                procedure_steps=list(src.procedure_steps or []),
+                status="draft",
+                author_id=user.id,
+                author_name=user.name,
+                rejected_by="",
+                rejection_reason="",
+                review_due_date=src.review_due_date,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_rev)
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                raise HTTPException(409, f"Draft revision already exists for {sop.sop_code}.")
+
+            db.add(
+                m.SOPVersion(
+                    organization_id=sop.organization_id,
+                    sop_id=sop.id,
+                    version=new_ver,
+                    title=new_rev.title,
+                    category=new_rev.category,
+                    purpose=new_rev.purpose,
+                    safety_precautions=new_rev.safety_precautions,
+                    procedure_steps=list(new_rev.procedure_steps or []),
+                    status="draft",
+                    author_name=new_rev.author_name,
+                    approved_by="",
+                    approved_at=None,
+                    change_notes=f"Opened draft revision v{new_ver} by {user.name}"[:240],
+                    created_at=now,
+                )
+            )
+            db.flush()
+            res_revision_id = new_rev.id
+            res_status = new_rev.status
+            res_version = new_rev.version
+            res_rejected_by = ""
+            res_rejection_reason = ""
+        elif sop.status == "rejected":
+            existing_cur = db.scalar(
+                select(m.SOPVersion).where(m.SOPVersion.sop_id == sop.id, m.SOPVersion.version == sop.version)
+            )
+            if not existing_cur:
+                _snapshot_sop_version(db, sop, change_notes=f"Snapshot prior to revision from v{sop.version}")
+            sop.version = _next_sop_version(sop.version)
+            sop.status = "draft"
+            sop.author_id = user.id
+            sop.author_name = user.name
+            sop.approved_by = ""
+            sop.approved_at = None
+            sop.rejected_by = ""
+            sop.rejection_reason = ""
+            sop.updated_at = now
+            _snapshot_sop_version(db, sop, change_notes=f"Opened draft revision v{sop.version} by {user.name}")
+            res_status = sop.status
+            res_version = sop.version
+            res_rejected_by = ""
+            res_rejection_reason = ""
+        else:
+            raise HTTPException(409, f"Cannot revise SOP in status '{sop.status}'.")
     elif action == "archive":
         if "sop.approve" not in perms and "*" not in perms:
             raise HTTPException(403, "Not authorized to archive SOPs.")
         sop.status = "archived"
+        sop.updated_at = now
+        db.execute(
+            update(m.SOPRevision)
+            .where(m.SOPRevision.sop_id == sop.id, m.SOPRevision.status.in_(("draft", "rejected")))
+            .values(status="superseded", updated_at=now)
+        )
         _snapshot_sop_version(db, sop, change_notes=f"Archived v{sop.version} by {user.name}")
+        res_status = sop.status
+        res_version = sop.version
     else:
         raise HTTPException(422, "Invalid SOP action. Use approve, reject, revise, or archive.")
 
-    sop.updated_at = now
-    audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{sop.version})", organization_id=sop.organization_id)
+    audit(db, user, f"sop_{action}", "sop_document", sop.id, f"{action.title()} {sop.sop_code} (v{res_version})", organization_id=sop.organization_id)
     db.commit()
     return {
         "id": sop.id,
+        "revision_id": res_revision_id,
         "sop_code": sop.sop_code,
-        "status": sop.status,
-        "version": sop.version,
+        "status": res_status,
+        "version": res_version,
+        "effective_status": sop.status,
+        "effective_version": sop.version,
         "approved_by": sop.approved_by,
-        "rejected_by": getattr(sop, "rejected_by", "") or "",
-        "rejection_reason": getattr(sop, "rejection_reason", "") or "",
+        "rejected_by": res_rejected_by,
+        "rejection_reason": res_rejection_reason,
         "electronic_signature": {
             "id": esig.id,
             "signer_name": esig.signer_name,
@@ -9934,7 +10517,21 @@ def convert_request_to_job(
     )
 
     for b in asset.boms:
-        db.add(m.JobPart(organization_id=req.organization_id, job_id=job.id, part_id=b.part_id, qty=b.qty_recommended, unit_cost=b.part.unit_cost))
+        db.add(
+            m.JobPart(
+                organization_id=req.organization_id,
+                job_id=job.id,
+                part_id=b.part_id,
+                warehouse_id=None,
+                reserved_stock_id=None,
+                reserved_qty=0,
+                is_stock_reserved=False,
+                reservation_source="bom_recommended",
+                qty=b.qty_recommended,
+                unit_cost=b.part.unit_cost,
+                status="recommended",
+            )
+        )
 
     tasks = [
         f"Verify operator-reported symptom ({req.category}) on {asset.name}",
