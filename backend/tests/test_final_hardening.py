@@ -438,8 +438,8 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
     assert part_row["quality_pct"] == 98.5
     assert part_row["performance_quality_basis"] == "assumed"
 
-    # 4. Alembic 0027 & 0028 upgrade & downgrade roundtrip on disposable SQLite
-    db_file = tmp_path / "mig0028.db"
+    # 4. Alembic 0027, 0028 & 0029 upgrade & downgrade roundtrip on disposable SQLite
+    db_file = tmp_path / "mig0029.db"
     db_url = normalize_database_url(f"sqlite:///{db_file}")
     monkeypatch.setenv("DATABASE_URL", db_url)
     eng = create_engine(db_url)
@@ -447,6 +447,8 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
         with eng.begin() as conn:
             conn.execute(text("CREATE TABLE assets (id INTEGER PRIMARY KEY, name VARCHAR(140))"))
             conn.execute(text("CREATE TABLE job_parts (id INTEGER PRIMARY KEY, qty INTEGER)"))
+            conn.execute(text("CREATE TABLE sop_documents (id INTEGER PRIMARY KEY, title VARCHAR(180), status VARCHAR(20))"))
+            conn.execute(text("CREATE TABLE sop_revisions (id INTEGER PRIMARY KEY, sop_id INTEGER, title VARCHAR(180), status VARCHAR(20))"))
         cfg = Config(os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic.ini"))
         cfg.set_main_option("sqlalchemy.url", db_url)
         cfg.set_main_option("script_location", os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic"))
@@ -457,6 +459,13 @@ def test_oee_zero_floor_and_per_asset_performance_quality(client, tmp_path, monk
             insp = sa_inspect(conn)
             assert {"oee_performance_pct", "oee_quality_pct"}.issubset({c["name"] for c in insp.get_columns("assets")})
             assert {"budget_credited_on_return", "budget_charged_amount"}.issubset({c["name"] for c in insp.get_columns("job_parts")})
+            assert {"last_edited_by_id", "content_rev"}.issubset({c["name"] for c in insp.get_columns("sop_documents")})
+            assert {"last_edited_by_id", "content_rev"}.issubset({c["name"] for c in insp.get_columns("sop_revisions")})
+        command.downgrade(cfg, "0028_jp_budget_charged_amount")
+        with eng.connect() as conn:
+            insp = sa_inspect(conn)
+            assert "last_edited_by_id" not in {c["name"] for c in insp.get_columns("sop_documents")}
+            assert "content_rev" not in {c["name"] for c in insp.get_columns("sop_revisions")}
         command.downgrade(cfg, "0027_asset_oee_jp_credit")
         with eng.connect() as conn:
             insp = sa_inspect(conn)
@@ -658,3 +667,368 @@ def test_update_asset_location_bypass_blocked_and_transfer_works(client):
             .order_by(m.LocationHistory.id.desc())
         ).all()
         assert any(row.to_location == loc_b["name"] and row.from_location == loc_a["name"] for row in lh)
+
+
+def test_sop_editor_cannot_approve_own_modifications_draft_and_revision(client):
+    """A creates SOP/revision, B edits it -> neither B nor A can approve (403); independent C can approve."""
+    eng = login(client, *DEMO_ENG)
+    qa = login(client, *DEMO_QA)
+    mgr = login(client, *DEMO_MGR)
+    tag = uuid.uuid4().hex[:6].upper()
+
+    # Ensure Quality Manager can edit SOPs via existing doc.manage grant or Admin grants? Quality already has doc.manage & sop.approve?
+    # Check permissions; use Admin/Manager/Engineer roles cleanly (note QA, Mgr, Eng, Admin).
+    qa_me = client.get("/api/me", headers=qa).json()
+    eng_me = client.get("/api/me", headers=eng).json()
+    mgr_me = client.get("/api/me", headers=mgr).json()
+
+    # 1. Draft SOP: A (Eng) creates, B (Mgr) edits, B & A get 403 on approve, C (QA) approves
+    sop = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-EDCHK-{tag}", "title": "Initial Title By A", "version": "1.0", "procedure_steps": ["Step 1"]},
+    ).json()
+    sid = sop["id"]
+
+    edit_res = client.put(
+        f"/api/sops/{sid}",
+        headers=mgr,
+        json={"title": "Edited Title By B", "procedure_steps": ["Step 1", "Step 2 by B"]},
+    )
+    assert edit_res.status_code == 200, edit_res.text
+    assert edit_res.json()["last_edited_by_id"] == mgr_me["id"]
+    assert edit_res.json()["content_rev"] == 2
+
+    # B (editor) cannot approve -> 403
+    b_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=mgr,
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Approve own edit"},
+    )
+    assert b_app.status_code == 403
+
+    # A (original author) also still cannot approve -> 403
+    a_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=eng,
+        json={"signature_password": DEMO_ENG[1], "signature_meaning": "Approve B edit"},
+    )
+    assert a_app.status_code == 403
+
+    # C (independent QA) approves -> 200
+    c_app = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Independent QA Signoff"},
+    )
+    assert c_app.status_code == 200, c_app.text
+    assert c_app.json()["status"] == "approved"
+
+    # 2. Draft Revision: A (Eng) revises, B (Mgr) edits revision, B & A get 403 on approve, C (QA) approves
+    rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
+    rev_id = rev["revision_id"]
+    edit_rev = client.put(
+        f"/api/sops/{sid}/revisions/{rev_id}",
+        headers=mgr,
+        json={"title": "Rev Edited By B"},
+    )
+    assert edit_rev.status_code == 200, edit_rev.text
+    assert edit_rev.json()["last_edited_by_id"] == mgr_me["id"]
+    assert edit_rev.json()["content_rev"] == 2
+
+    assert client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=mgr,
+        json={"revision_id": rev_id, "signature_password": DEMO_MGR[1], "signature_meaning": "Approve own rev edit"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=eng,
+        json={"revision_id": rev_id, "signature_password": DEMO_ENG[1], "signature_meaning": "Approve own rev"},
+    ).status_code == 403
+    rev_ok = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "QA Approve Rev"},
+    )
+    assert rev_ok.status_code == 200, rev_ok.text
+    assert rev_ok.json()["effective_version"] == "1.1"
+    with SessionLocal() as db:
+        sop_db = db.get(m.SOPDocument, sid)
+        assert sop_db.author_id == eng_me["id"]
+        assert sop_db.last_edited_by_id == mgr_me["id"]
+        assert qa_me["id"] not in (sop_db.author_id, sop_db.last_edited_by_id)
+
+
+def test_recommended_parts_excluded_from_cost_reports_kpis_and_budget(client):
+    """BOM-recommended (unreserved) parts cost 0 everywhere until reserved/issued."""
+    admin = login(client, *DEMO_ADMIN)
+    mgr = login(client, *DEMO_MGR)
+    tech = login(client, *DEMO_TECH)
+    store = login(client, *DEMO_STORE)
+
+    locs = client.get("/api/locations", headers=admin).json()
+    wh_id = client.get("/api/warehouses", headers=store).json()[0]["id"]
+    cc = client.post(
+        "/api/cost-centres",
+        headers=admin,
+        json={"code": f"CC-REC-{uuid.uuid4().hex[:5]}", "name": "Recommended Cost CC", "budget_annual": 100000.0},
+    ).json()
+    part = client.post(
+        "/api/parts",
+        headers=store,
+        json={
+            "sku": f"BOM-REC-{uuid.uuid4().hex[:6]}",
+            "name": "BOM Seal Kit",
+            "category": "Mechanical",
+            "stock": 10,
+            "warehouse_id": wh_id,
+            "min_level": 1,
+            "unit_cost": 200.0,
+        },
+    ).json()
+    asset = client.post(
+        "/api/assets",
+        headers=admin,
+        json={"name": f"BOM Cost Asset {uuid.uuid4().hex[:4]}", "location_id": locs[0]["id"], "requires_calibration": False},
+    ).json()
+    assert client.post(
+        f"/api/assets/{asset['id']}/bom",
+        headers=admin,
+        json={"part_id": part["id"], "qty_recommended": 3, "notes": "Standard kit"},
+    ).status_code == 201
+
+    kpi_before = client.get("/api/reports/kpis", headers=mgr).json()
+
+    # Repair WO auto-populates BOM item with status="recommended" (3 * 200 = 600 if mistakenly counted)
+    job = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={
+            "asset_id": asset["id"],
+            "type": "repair",
+            "title": "Recommended Only WO",
+            "priority": "medium",
+            "cost_centre_id": cc["id"],
+        },
+    ).json()
+    jid = job["id"]
+    assert any(p["status"] == "recommended" for p in job["parts"])
+    assert job["parts_cost"] == 0.0
+
+    assert client.post(f"/api/jobs/{jid}/action/send", headers=tech, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/approve", headers=mgr, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{jid}/action/start", headers=tech, json={}).status_code == 200
+    work_res = client.put(
+        f"/api/jobs/{jid}/work",
+        headers=tech,
+        json={"breakdown_reason": "Noise", "action_taken": "Adjusted", "labour_hours": 2, "labour_rate": 100},
+    )
+    assert work_res.status_code == 200
+    assert work_res.json()["parts_cost"] == 0.0
+    assert work_res.json()["total_cost"] == 200.0  # labour (200) + 0 recommended parts
+
+    for step in client.get(f"/api/jobs/{jid}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True})
+    rev_rec = client.post(
+        f"/api/jobs/{jid}/action/review",
+        headers=tech,
+        json={"contractor_invoice_amount": 50},
+    )
+    assert rev_rec.status_code == 200, rev_rec.text
+    assert rev_rec.json()["parts_cost"] == 0.0
+    assert rev_rec.json()["total_cost"] == 250.0  # labour (200) + contractor (50), recommended parts = 0
+    close_rec = client.post(
+        f"/api/jobs/{jid}/action/close",
+        headers=mgr,
+        json={"signature_password": DEMO_MGR[1], "signature_meaning": "Close Recommended Only WO"},
+    )
+    assert close_rec.status_code == 200, close_rec.text
+    assert close_rec.json()["parts_cost"] == 0.0
+    assert close_rec.json()["total_cost"] == 250.0  # labour (200) + contractor (50), recommended parts = 0
+
+    # Cost centre received ONLY labour + contractor (250), recommended part not charged
+    cc_after_rec = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
+    assert cc_after_rec["budget_spent"] == 250.0
+    with SessionLocal() as db:
+        rec_jp = db.scalar(select(m.JobPart).where(m.JobPart.job_id == jid))
+        assert rec_jp.status == "recommended"
+        assert rec_jp.budget_charged_amount is None
+
+    costing1 = client.get("/api/costing/summary", headers=mgr).json()
+    asset_row1 = next(r for r in costing1["by_asset"] if r["asset_id"] == asset["id"])
+    assert asset_row1["parts_cost"] == 0.0
+    kpi_after_rec = client.get("/api/reports/kpis", headers=mgr).json()
+    assert round(kpi_after_rec["total_cost"] - kpi_before["total_cost"], 2) == 250.0
+
+    # Second WO where user actually reserves & issues 2 units (2 * 200 = 400) -> counts everywhere
+    job2 = client.post(
+        "/api/jobs",
+        headers=tech,
+        json={"asset_id": asset["id"], "type": "repair", "title": "Reserved Part WO", "priority": "medium", "cost_centre_id": cc["id"]},
+    ).json()
+    j2id = job2["id"]
+    client.post(f"/api/jobs/{j2id}/action/send", headers=tech, json={})
+    client.post(f"/api/jobs/{j2id}/action/approve", headers=mgr, json={})
+    client.post(f"/api/jobs/{j2id}/action/start", headers=tech, json={})
+    add_res = client.post(f"/api/jobs/{j2id}/parts", headers=tech, json={"part_id": part["id"], "qty": 2, "warehouse_id": wh_id})
+    assert add_res.status_code == 201
+    assert add_res.json()["parts_cost"] == 400.0
+    client.put(
+        f"/api/jobs/{j2id}/work",
+        headers=tech,
+        json={"breakdown_reason": "Leaking seal", "action_taken": "Installed seal kit"},
+    )
+    for step in client.get(f"/api/jobs/{j2id}", headers=tech).json()["checklists"]:
+        if step["is_mandatory"] and not step["is_completed"]:
+            client.post(f"/api/jobs/{j2id}/checklists/{step['id']}/toggle", headers=tech, json={"completed": True})
+    assert client.post(
+        f"/api/jobs/{j2id}/action/close",
+        headers=tech,
+        json={"signature_password": DEMO_TECH[1], "signature_meaning": "Close Consumed WO"},
+    ).status_code == 200
+
+    cc_after_cons = next(c for c in client.get("/api/cost-centres", headers=admin).json() if c["id"] == cc["id"])
+    assert cc_after_cons["budget_spent"] == 650.0  # 250 + 400
+    costing2 = client.get("/api/costing/summary", headers=mgr).json()
+    asset_row2 = next(r for r in costing2["by_asset"] if r["asset_id"] == asset["id"])
+    assert asset_row2["parts_cost"] == 400.0
+
+
+def test_concurrent_sop_edit_blocks_approve_and_reject_with_content_rev(client, monkeypatch):
+    """Concurrent edit during approve or reject returns 409 and never snapshots unseen edits."""
+    from sqlalchemy import update as sa_update
+    from app import main as app_main
+
+    eng = login(client, *DEMO_ENG)
+    qa = login(client, *DEMO_QA)
+    tag = uuid.uuid4().hex[:6].upper()
+
+    sop = client.post(
+        "/api/sops",
+        headers=eng,
+        json={"sop_code": f"SOP-CONC-{tag}", "title": "Original Draft Title", "version": "1.0", "procedure_steps": ["Original step"]},
+    ).json()
+    sid = sop["id"]
+
+    # 1. Simulate edit occurring between approver load & final promotion UPDATE on draft SOP
+    orig_esig = app_main.verify_and_record_esig
+
+    def race_edit_on_sop(*args, **kwargs):
+        with SessionLocal() as db2:
+            db2.execute(
+                sa_update(m.SOPDocument)
+                .where(m.SOPDocument.id == sid)
+                .values(title="Concurrent Unseen Title", content_rev=m.SOPDocument.content_rev + 1)
+            )
+            db2.commit()
+        return orig_esig(*args, **kwargs)
+
+    monkeypatch.setattr(app_main, "verify_and_record_esig", race_edit_on_sop)
+    app_conflict = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Sign v1.0"},
+    )
+    assert app_conflict.status_code == 409, app_conflict.text
+    assert app_conflict.json()["detail"] == "This SOP was changed while you were approving it. Review the latest version and approve again."
+    monkeypatch.undo()
+
+    with SessionLocal() as db:
+        sop_after = db.get(m.SOPDocument, sid)
+        assert sop_after.status == "draft"
+        assert sop_after.content_rev == 2
+        snaps = db.scalars(select(m.SOPVersion).where(m.SOPVersion.sop_id == sid)).all()
+        assert not any(sn.status == "approved" for sn in snaps)
+        assert not any("Concurrent Unseen Title" in sn.title for sn in snaps)
+
+    # Normal edit then approve still works cleanly and snapshot contains edited content
+    assert client.put(f"/api/sops/{sid}", headers=eng, json={"title": "Reviewed Final Title"}).status_code == 200
+    app_ok = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"signature_password": DEMO_QA[1], "signature_meaning": "Approve reviewed"},
+    )
+    assert app_ok.status_code == 200, app_ok.text
+    with SessionLocal() as db:
+        snaps = db.scalars(select(m.SOPVersion).where(m.SOPVersion.sop_id == sid, m.SOPVersion.status == "approved")).all()
+        assert len(snaps) == 1
+        assert snaps[0].title == "Reviewed Final Title"
+
+    # 2. Same concurrent edit race on draft SOPRevision -> 409, revision stays draft, approved v1.0 untouched
+    rev = client.post(f"/api/sops/{sid}/action/revise", headers=eng, json={}).json()
+    rev_id = rev["revision_id"]
+
+    def race_edit_on_rev(*args, **kwargs):
+        with SessionLocal() as db2:
+            db2.execute(
+                sa_update(m.SOPRevision)
+                .where(m.SOPRevision.id == rev_id)
+                .values(title="Concurrent Rev Unseen", content_rev=m.SOPRevision.content_rev + 1)
+            )
+            db2.commit()
+        return orig_esig(*args, **kwargs)
+
+    monkeypatch.setattr(app_main, "verify_and_record_esig", race_edit_on_rev)
+    rev_conflict = client.post(
+        f"/api/sops/{sid}/action/approve",
+        headers=qa,
+        json={"revision_id": rev_id, "signature_password": DEMO_QA[1], "signature_meaning": "Sign rev 1.1"},
+    )
+    assert rev_conflict.status_code == 409
+    assert rev_conflict.json()["detail"] == "This SOP was changed while you were approving it. Review the latest version and approve again."
+    monkeypatch.undo()
+
+    with SessionLocal() as db:
+        rev_after = db.get(m.SOPRevision, rev_id)
+        sop_eff = db.get(m.SOPDocument, sid)
+        assert rev_after.status == "draft"
+        assert rev_after.content_rev == 2
+        assert sop_eff.status == "approved"
+        assert sop_eff.title == "Reviewed Final Title"
+        assert not db.scalar(select(m.SOPVersion).where(m.SOPVersion.sop_id == sid, m.SOPVersion.title == "Concurrent Rev Unseen"))
+
+    # 3. Reject also enforces content_rev guard against concurrent edit
+    orig_exec = None
+    with SessionLocal() as db:
+        cur_sop_rev = db.get(m.SOPRevision, rev_id).content_rev
+        assert cur_sop_rev == 2
+
+    from sqlalchemy.orm import Session as _OrmSession
+    orig_db_execute = _OrmSession.execute
+
+    def race_during_reject(self, stmt, *args, **kwargs):
+        if getattr(stmt, "is_update", False) and getattr(stmt.table, "name", "") == "sop_revisions":
+            monkeypatch.setattr(_OrmSession, "execute", orig_db_execute)
+            with SessionLocal() as db3:
+                db3.execute(
+                    sa_update(m.SOPRevision)
+                    .where(m.SOPRevision.id == rev_id)
+                    .values(title="Edited During Reject", content_rev=m.SOPRevision.content_rev + 1)
+                )
+                db3.commit()
+        return orig_db_execute(self, stmt, *args, **kwargs)
+
+    monkeypatch.setattr(_OrmSession, "execute", race_during_reject)
+    rej_conflict = client.post(
+        f"/api/sops/{sid}/action/reject",
+        headers=qa,
+        json={"revision_id": rev_id, "reason": "Safety missing"},
+    )
+    monkeypatch.undo()
+    assert rej_conflict.status_code == 409
+    with SessionLocal() as db:
+        assert db.get(m.SOPRevision, rev_id).status == "draft"
+
+    # Editing an already-approved SOP directly gives 409; conditional _apply_sop_draft_edits returns "This SOP is no longer a draft."
+    assert client.put(f"/api/sops/{sid}", headers=eng, json={"title": "Blocked"}).status_code == 409
+    with SessionLocal() as db:
+        sop_ro = db.get(m.SOPDocument, sid)
+        u_eng = db.scalar(select(m.User).where(m.User.email == DEMO_ENG[0]))
+        try:
+            app_main._apply_sop_draft_edits(db, u_eng, sop_ro, app_main.SOPDraftUpdateIn(title="Concurrent Closed"))
+            assert False, "Expected 409"
+        except app_main.HTTPException as ex:
+            assert ex.status_code == 409
+            assert ex.detail == "This SOP is no longer a draft."

@@ -198,12 +198,14 @@ class SOPDocument(Base):
     procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(20), default="draft")  # draft | approved | rejected | archived
     author_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_edited_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
     approved_by: Mapped[str] = mapped_column(String(100), default="")
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     rejected_by: Mapped[str] = mapped_column(String(100), default="")
     rejection_reason: Mapped[str] = mapped_column(String(300), default="")
     review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    content_rev: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -257,10 +259,12 @@ class SOPRevision(Base):
     procedure_steps: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(20), default="draft")  # draft | rejected | superseded | promoted
     author_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_edited_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     author_name: Mapped[str] = mapped_column(String(100), default="Maintenance Engineer")
     rejected_by: Mapped[str] = mapped_column(String(100), default="")
     rejection_reason: Mapped[str] = mapped_column(String(300), default="")
     review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    content_rev: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

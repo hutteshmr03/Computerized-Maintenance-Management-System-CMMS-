@@ -94,8 +94,14 @@ def _run_schema_self_heal_with_engine(target_engine):
         ])
         add_missing_columns("sop_documents", [
             ("author_id", "INTEGER"),
+            ("last_edited_by_id", "INTEGER"),
             ("rejected_by", "VARCHAR(100) DEFAULT ''"),
             ("rejection_reason", "VARCHAR(300) DEFAULT ''"),
+            ("content_rev", "INTEGER NOT NULL DEFAULT 1"),
+        ])
+        add_missing_columns("sop_revisions", [
+            ("last_edited_by_id", "INTEGER"),
+            ("content_rev", "INTEGER NOT NULL DEFAULT 1"),
         ])
         add_missing_columns("purchase_requests", [
             ("rejection_reason", "VARCHAR(300) DEFAULT ''"),

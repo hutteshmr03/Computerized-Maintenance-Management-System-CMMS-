@@ -2091,11 +2091,11 @@ def _require_any_perm(user: m.User, db: Session, *permissions: str) -> None:
 
 
 def _job_parts_cost(job: m.Job) -> float:
-    """Sum qty * unit_cost for non-returned parts on a work order."""
+    """Sum qty * unit_cost for active/consumed parts on a work order, excluding recommended and returned parts."""
     return sum(
         float(p.qty or 0) * float(p.unit_cost or 0.0)
         for p in (job.parts or [])
-        if (getattr(p, "status", "reserved") or "reserved") != "returned"
+        if (getattr(p, "status", "reserved") or "reserved") not in ("returned", "recommended")
     )
 
 
@@ -5069,7 +5069,7 @@ def perform_job_action(
             contractor_cost = job.contractor_invoice_amount or 0.0
             job.cost_centre.budget_spent += (parts_cost + labour_cost + contractor_cost)
             for jp in (job.parts or []):
-                if (getattr(jp, "status", "reserved") or "reserved") != "returned":
+                if (getattr(jp, "status", "reserved") or "reserved") not in ("returned", "recommended"):
                     jp.budget_charged_amount = float(jp.qty or 0) * float(jp.unit_cost or 0.0)
 
         # Update linked PM plan metrics upon PM WO completion
@@ -7732,7 +7732,9 @@ def list_sops(
             "procedure_steps": list(s.procedure_steps or []),
             "status": s.status,
             "author_id": s.author_id,
+            "last_edited_by_id": getattr(s, "last_edited_by_id", None),
             "author_name": s.author_name,
+            "content_rev": int(getattr(s, "content_rev", 1) or 1),
             "approved_by": s.approved_by,
             "approved_at": s.approved_at.isoformat() if s.approved_at else None,
             "rejected_by": getattr(s, "rejected_by", "") or "",
@@ -7752,7 +7754,9 @@ def list_sops(
                     "procedure_steps": list(rev.procedure_steps or []),
                     "status": rev.status,
                     "author_id": rev.author_id,
+                    "last_edited_by_id": getattr(rev, "last_edited_by_id", None),
                     "author_name": rev.author_name,
+                    "content_rev": int(getattr(rev, "content_rev", 1) or 1),
                     "rejected_by": rev.rejected_by or "",
                     "rejection_reason": rev.rejection_reason or "",
                     "review_due_date": rev.review_due_date.isoformat() if rev.review_due_date else None,
@@ -7836,32 +7840,48 @@ def _apply_sop_draft_edits(
     target: m.SOPDocument | m.SOPRevision,
     body: SOPDraftUpdateIn,
 ) -> None:
+    model_cls = type(target)
+    updates: dict[str, object] = {
+        "last_edited_by_id": user.id,
+        "updated_at": utcnow(),
+        "content_rev": model_cls.content_rev + 1,
+    }
     if body.title is not None:
         clean_title = body.title.strip()
         if not clean_title:
             raise HTTPException(422, "SOP title cannot be empty.")
-        target.title = clean_title
+        updates["title"] = clean_title
     if body.category is not None:
-        target.category = body.category.strip() or "Maintenance"
+        updates["category"] = body.category.strip() or "Maintenance"
     if "asset_id" in body.model_fields_set:
         if body.asset_id is not None:
             asset = load_in_tenant(db, m.Asset, body.asset_id, user)
             if asset.organization_id != target.organization_id:
                 raise HTTPException(404, "Asset not found.")
-            target.asset_id = asset.id
+            updates["asset_id"] = asset.id
             if hasattr(target, "site_id"):
-                target.site_id = asset.site_id
+                updates["site_id"] = asset.site_id
         else:
-            target.asset_id = None
+            updates["asset_id"] = None
     if body.purpose is not None:
-        target.purpose = body.purpose.strip()
+        updates["purpose"] = body.purpose.strip()
     if body.safety_precautions is not None:
-        target.safety_precautions = body.safety_precautions.strip()
+        updates["safety_precautions"] = body.safety_precautions.strip()
     if body.procedure_steps is not None:
-        target.procedure_steps = [str(st).strip() for st in body.procedure_steps if str(st).strip()]
+        updates["procedure_steps"] = [str(st).strip() for st in body.procedure_steps if str(st).strip()]
     if "review_due_date" in body.model_fields_set:
-        target.review_due_date = body.review_due_date
-    target.updated_at = utcnow()
+        updates["review_due_date"] = body.review_due_date
+
+    res = db.execute(
+        update(model_cls)
+        .where(model_cls.id == target.id, model_cls.status == "draft")
+        .values(**updates)
+    )
+    if (res.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(409, "This SOP is no longer a draft.")
+    db.expire(target)
+    db.refresh(target)
 
 
 @app.put("/api/sops/{sop_id}")
@@ -7894,6 +7914,8 @@ def update_sop_draft(
         "procedure_steps": list(sop.procedure_steps or []),
         "review_due_date": sop.review_due_date.isoformat() if sop.review_due_date else None,
         "status": sop.status,
+        "last_edited_by_id": sop.last_edited_by_id,
+        "content_rev": sop.content_rev,
     }
 
 
@@ -7933,7 +7955,9 @@ def update_sop_revision(
         "review_due_date": rev.review_due_date.isoformat() if rev.review_due_date else None,
         "status": rev.status,
         "author_id": rev.author_id,
+        "last_edited_by_id": rev.last_edited_by_id,
         "author_name": rev.author_name,
+        "content_rev": rev.content_rev,
         "updated_at": rev.updated_at.isoformat() if rev.updated_at else None,
     }
 
@@ -8027,11 +8051,14 @@ def sop_workflow_action(
             raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
 
         auth_obj = target_rev if target_rev is not None else sop
+        seen_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
         author_id = getattr(auth_obj, "author_id", None)
+        last_edited_by_id = getattr(auth_obj, "last_edited_by_id", None)
         norm = lambda s: " ".join((s or "").split()).lower()
         user_names = {norm(n) for n in (user.name, getattr(user, "full_name", None)) if norm(n)}
         is_self_author = (
             (author_id is not None and author_id == user.id)
+            or (last_edited_by_id is not None and last_edited_by_id == user.id)
             or (author_id is None and norm(auth_obj.author_name) in user_names)
         )
         if is_self_author:
@@ -8045,18 +8072,28 @@ def sop_workflow_action(
             sop.id,
             "sop_approve",
             payload,
-            f"Approved controlled SOP {sop.sop_code} v{target_ver}",
+            f"Approved controlled SOP {sop.sop_code} v{target_ver} (rev {seen_content_rev})",
             organization_id=sop.organization_id,
         )
 
         if target_rev is not None:
             upd_rev = db.execute(
                 update(m.SOPRevision)
-                .where(m.SOPRevision.id == target_rev.id, m.SOPRevision.status == "draft")
+                .where(
+                    m.SOPRevision.id == target_rev.id,
+                    m.SOPRevision.status == "draft",
+                    m.SOPRevision.content_rev == seen_content_rev,
+                )
                 .values(status="promoted", updated_at=now)
             )
             if (upd_rev.rowcount or 0) == 0:
                 db.rollback()
+                still_rev = db.get(m.SOPRevision, target_rev.id)
+                if still_rev and still_rev.status == "draft":
+                    raise HTTPException(
+                        409,
+                        "This SOP was changed while you were approving it. Review the latest version and approve again.",
+                    )
                 raise HTTPException(409, "SOP revision is no longer in draft status.")
             db.refresh(target_rev)
 
@@ -8088,8 +8125,10 @@ def sop_workflow_action(
             sop.safety_precautions = target_rev.safety_precautions
             sop.procedure_steps = list(target_rev.procedure_steps or [])
             sop.author_id = target_rev.author_id
+            sop.last_edited_by_id = target_rev.last_edited_by_id
             sop.author_name = target_rev.author_name
             sop.review_due_date = target_rev.review_due_date
+            sop.content_rev = target_rev.content_rev
             sop.status = "approved"
             sop.approved_by = user.name
             sop.approved_at = now
@@ -8116,7 +8155,11 @@ def sop_workflow_action(
         else:
             upd_sop = db.execute(
                 update(m.SOPDocument)
-                .where(m.SOPDocument.id == sop.id, m.SOPDocument.status == "draft")
+                .where(
+                    m.SOPDocument.id == sop.id,
+                    m.SOPDocument.status == "draft",
+                    m.SOPDocument.content_rev == seen_content_rev,
+                )
                 .values(
                     status="approved",
                     approved_by=user.name,
@@ -8128,6 +8171,12 @@ def sop_workflow_action(
             )
             if (upd_sop.rowcount or 0) == 0:
                 db.rollback()
+                still_sop = db.get(m.SOPDocument, sop.id)
+                if still_sop and still_sop.status == "draft":
+                    raise HTTPException(
+                        409,
+                        "This SOP was changed while you were approving it. Review the latest version and approve again.",
+                    )
                 raise HTTPException(409, "SOP is no longer in draft status.")
             db.refresh(sop)
             _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
@@ -8159,6 +8208,8 @@ def sop_workflow_action(
         elif sop.status != "draft":
             raise HTTPException(409, f"Cannot reject SOP in status '{sop.status}'; only draft SOPs can be rejected.")
 
+        auth_obj = target_rev if target_rev is not None else sop
+        seen_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
         raw_reason = payload.get("reason")
         if raw_reason is None:
             reason = ""
@@ -8171,11 +8222,21 @@ def sop_workflow_action(
         if target_rev is not None:
             upd_rev = db.execute(
                 update(m.SOPRevision)
-                .where(m.SOPRevision.id == target_rev.id, m.SOPRevision.status == "draft")
+                .where(
+                    m.SOPRevision.id == target_rev.id,
+                    m.SOPRevision.status == "draft",
+                    m.SOPRevision.content_rev == seen_content_rev,
+                )
                 .values(status="rejected", rejected_by=user.name, rejection_reason=reason, updated_at=now)
             )
             if (upd_rev.rowcount or 0) == 0:
                 db.rollback()
+                still_rev = db.get(m.SOPRevision, target_rev.id)
+                if still_rev and still_rev.status == "draft":
+                    raise HTTPException(
+                        409,
+                        "This SOP was changed while you were rejecting it. Review the latest version and try again.",
+                    )
                 raise HTTPException(409, "SOP revision is no longer in draft status.")
             db.refresh(target_rev)
             db.add(
@@ -8205,12 +8266,32 @@ def sop_workflow_action(
             res_rejected_by = target_rev.rejected_by
             res_rejection_reason = target_rev.rejection_reason
         else:
-            sop.status = "rejected"
-            sop.approved_by = ""
-            sop.approved_at = None
-            sop.rejected_by = user.name
-            sop.rejection_reason = reason
-            sop.updated_at = now
+            rej_sop = db.execute(
+                update(m.SOPDocument)
+                .where(
+                    m.SOPDocument.id == sop.id,
+                    m.SOPDocument.status == "draft",
+                    m.SOPDocument.content_rev == seen_content_rev,
+                )
+                .values(
+                    status="rejected",
+                    approved_by="",
+                    approved_at=None,
+                    rejected_by=user.name,
+                    rejection_reason=reason,
+                    updated_at=now,
+                )
+            )
+            if (rej_sop.rowcount or 0) == 0:
+                db.rollback()
+                still_sop = db.get(m.SOPDocument, sop.id)
+                if still_sop and still_sop.status == "draft":
+                    raise HTTPException(
+                        409,
+                        "This SOP was changed while you were rejecting it. Review the latest version and try again.",
+                    )
+                raise HTTPException(409, "SOP is no longer in draft status.")
+            db.refresh(sop)
             _snapshot_sop_version(db, sop, change_notes=f"Rejected v{sop.version} by {user.name}" + (f": {reason}" if reason else ""))
             if getattr(sop, "author_id", None) and sop.author_id != user.id:
                 notify(db, [sop.author_id], f"SOP {sop.sop_code} (v{sop.version}) was rejected by {user.name}" + (f" ({reason})" if reason else ""), "/documents", organization_id=sop.organization_id)
@@ -8305,7 +8386,9 @@ def sop_workflow_action(
             sop.version = _next_sop_version(sop.version)
             sop.status = "draft"
             sop.author_id = user.id
+            sop.last_edited_by_id = None
             sop.author_name = user.name
+            sop.content_rev = int(getattr(sop, "content_rev", 1) or 1) + 1
             sop.approved_by = ""
             sop.approved_at = None
             sop.rejected_by = ""
