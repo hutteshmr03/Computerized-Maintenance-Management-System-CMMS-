@@ -9202,17 +9202,42 @@ def resolve_sop_legacy_review(
 ):
     """Authorized QA resolution or re-authoring of an unresolved legacy SOP draft."""
     sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
-    payload = body or {}
-    rev_id_raw = payload.get("revision_id")
+    payload = {} if body is None else body
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Request body must be a JSON object.")
+
     target_rev: m.SOPRevision | None = None
-    if rev_id_raw is not None:
-        try:
-            rev_id = int(rev_id_raw)
-        except (TypeError, ValueError):
-            raise HTTPException(422, "Invalid revision_id.")
-        target_rev = db.get(m.SOPRevision, rev_id)
+    if "revision_id" in payload:
+        rev_id_raw = payload["revision_id"]
+        if type(rev_id_raw) is not int or rev_id_raw <= 0:
+            raise HTTPException(422, "revision_id must be a positive integer.")
+        target_rev = db.get(m.SOPRevision, rev_id_raw)
         if not target_rev or target_rev.sop_id != sop.id or target_rev.organization_id != sop.organization_id:
             raise HTTPException(404, "SOP revision not found.")
+
+    if "resolution" in payload:
+        raw_resolution = payload["resolution"]
+        if type(raw_resolution) is not str:
+            raise HTTPException(422, "Resolution must be 'reauthor' or 'verified'.")
+        resolution = raw_resolution.strip().lower()
+        if not resolution or resolution not in ("reauthor", "verified"):
+            raise HTTPException(422, "Resolution must be 'reauthor' or 'verified'.")
+    else:
+        resolution = "reauthor"
+
+    notes = payload.get("notes")
+    if type(notes) is not str or not notes.strip():
+        raise HTTPException(422, "Review rationale notes are required.")
+    clean_notes = notes.strip()[:300]
+
+    if "verified_author_id" in payload:
+        raw_va = payload["verified_author_id"]
+        if type(raw_va) is not int or raw_va <= 0:
+            raise HTTPException(422, "verified_author_id must be a positive integer user ID.")
+    if "verified_contributor_ids" in payload:
+        raw_vcs = payload["verified_contributor_ids"]
+        if not isinstance(raw_vcs, list) or not all(type(cid) is int and cid > 0 for cid in raw_vcs):
+            raise HTTPException(422, "verified_contributor_ids must be a list of positive integer user IDs.")
 
     target = target_rev if target_rev is not None else sop
     if target.status != "draft":
@@ -9220,14 +9245,24 @@ def resolve_sop_legacy_review(
     if not bool(getattr(target, "legacy_review_required", False)):
         raise HTTPException(409, "SOP draft does not require legacy review.")
 
-    notes = payload.get("notes")
-    if not isinstance(notes, str) or not notes.strip():
-        raise HTTPException(422, "Review rationale notes are required.")
-    clean_notes = notes.strip()[:300]
-
-    resolution = (payload.get("resolution") or "reauthor").strip().lower()
-    if resolution not in ("reauthor", "verified"):
-        raise HTTPException(422, "Resolution must be 'reauthor' or 'verified'.")
+    # Pre-validate referenced users before mutating any state.
+    resolved_verified_author: m.User | None = None
+    resolved_verified_contributors: list[int] = []
+    if resolution == "verified":
+        if "verified_author_id" in payload:
+            v_author = db.get(m.User, payload["verified_author_id"])
+            if not v_author or int(v_author.organization_id or 1) != int(sop.organization_id or 1):
+                raise HTTPException(422, "Verified author must belong to the SOP organization.")
+            resolved_verified_author = v_author
+        elif target.author_id is None:
+            raise HTTPException(422, "Verified resolution requires a resolved author_id or verified_author_id.")
+        if "verified_contributor_ids" in payload:
+            for cid in payload["verified_contributor_ids"]:
+                cu = db.get(m.User, cid)
+                if not cu or int(cu.organization_id or 1) != int(sop.organization_id or 1):
+                    raise HTTPException(422, "All verified contributors must belong to the SOP organization.")
+                if cid not in resolved_verified_contributors:
+                    resolved_verified_contributors.append(cid)
 
     now = utcnow()
     before_state = {
@@ -9249,17 +9284,9 @@ def resolve_sop_legacy_review(
             revision_id=(target_rev.id if target_rev is not None else None),
         )
     else:
-        verified_author_id = payload.get("verified_author_id")
-        if verified_author_id is not None:
-            if type(verified_author_id) is not int:
-                raise HTTPException(422, "verified_author_id must be an integer user ID.")
-            v_author = db.get(m.User, verified_author_id)
-            if not v_author or int(v_author.organization_id or 1) != int(sop.organization_id or 1):
-                raise HTTPException(422, "Verified author must belong to the SOP organization.")
-            target.author_id = v_author.id
-            target.author_name = v_author.name
-        if target.author_id is None:
-            raise HTTPException(422, "Verified resolution requires a resolved author_id or verified_author_id.")
+        if resolved_verified_author is not None:
+            target.author_id = resolved_verified_author.id
+            target.author_name = resolved_verified_author.name
 
         _record_sop_contributor(
             db,
@@ -9268,21 +9295,14 @@ def resolve_sop_legacy_review(
             sop_id=(None if target_rev is not None else sop.id),
             revision_id=(target_rev.id if target_rev is not None else None),
         )
-        contrib_ids = payload.get("verified_contributor_ids")
-        if contrib_ids is not None:
-            if not isinstance(contrib_ids, list) or not all(type(cid) is int for cid in contrib_ids):
-                raise HTTPException(422, "verified_contributor_ids must be a list of integer user IDs.")
-            for cid in contrib_ids:
-                cu = db.get(m.User, cid)
-                if not cu or int(cu.organization_id or 1) != int(sop.organization_id or 1):
-                    raise HTTPException(422, "All verified contributors must belong to the SOP organization.")
-                _record_sop_contributor(
-                    db,
-                    sop.organization_id,
-                    cid,
-                    sop_id=(None if target_rev is not None else sop.id),
-                    revision_id=(target_rev.id if target_rev is not None else None),
-                )
+        for cid in resolved_verified_contributors:
+            _record_sop_contributor(
+                db,
+                sop.organization_id,
+                cid,
+                sop_id=(None if target_rev is not None else sop.id),
+                revision_id=(target_rev.id if target_rev is not None else None),
+            )
 
     target.legacy_review_required = False
     target.legacy_review_notes = ""
@@ -10609,21 +10629,32 @@ def resolve_custom_role_ownership(
     if role.name in SYSTEM_BUILTIN_ROLES or bool(getattr(role, "is_global", False)):
         raise HTTPException(409, "Built-in global roles do not require organization ownership resolution.")
 
-    payload = body or {}
-    action = (payload.get("action") or "assign").strip().lower()
-    if action not in ("assign", "split"):
-        raise HTTPException(422, "Action must be 'assign' or 'split'.")
+    payload = {} if body is None else body
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Request body must be a JSON object.")
+
+    if "action" in payload:
+        raw_action = payload["action"]
+        if type(raw_action) is not str:
+            raise HTTPException(422, "Action must be 'assign' or 'split'.")
+        action = raw_action.strip().lower()
+        if not action or action not in ("assign", "split"):
+            raise HTTPException(422, "Action must be 'assign' or 'split'.")
+    else:
+        action = "assign"
 
     assigned_users = db.scalars(select(m.User).where(m.User.role == role.name)).all()
     assigned_orgs = sorted({int(u.organization_id) for u in assigned_users if u.organization_id is not None})
 
     if action == "assign":
-        target_org = payload.get("organization_id")
+        if "organization_id" not in payload:
+            raise HTTPException(422, "Valid positive integer organization_id is required.")
+        target_org = payload["organization_id"]
         if type(target_org) is not int or target_org <= 0:
             raise HTTPException(422, "Valid positive integer organization_id is required.")
         org = db.get(m.Organization, target_org)
         if not org:
-            raise HTTPException(404, "Target organization not found.")
+            raise HTTPException(422, "Target organization not found.")
         other_orgs = [oid for oid in assigned_orgs if oid != target_org]
         if other_orgs:
             raise HTTPException(
