@@ -206,6 +206,8 @@ class SOPDocument(Base):
     rejection_reason: Mapped[str] = mapped_column(String(300), default="")
     review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     content_rev: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    legacy_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    legacy_review_notes: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -265,6 +267,8 @@ class SOPRevision(Base):
     rejection_reason: Mapped[str] = mapped_column(String(300), default="")
     review_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     content_rev: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    legacy_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    legacy_review_notes: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

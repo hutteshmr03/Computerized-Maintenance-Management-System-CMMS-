@@ -99,10 +99,14 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("rejected_by", "VARCHAR(100) DEFAULT ''"),
             ("rejection_reason", "VARCHAR(300) DEFAULT ''"),
             ("content_rev", "INTEGER NOT NULL DEFAULT 1"),
+            ("legacy_review_required", bool_false_def),
+            ("legacy_review_notes", "VARCHAR(300) DEFAULT ''"),
         ])
         add_missing_columns("sop_revisions", [
             ("last_edited_by_id", "INTEGER"),
             ("content_rev", "INTEGER NOT NULL DEFAULT 1"),
+            ("legacy_review_required", bool_false_def),
+            ("legacy_review_notes", "VARCHAR(300) DEFAULT ''"),
         ])
         add_missing_columns("purchase_requests", [
             ("rejection_reason", "VARCHAR(300) DEFAULT ''"),

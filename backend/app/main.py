@@ -8402,6 +8402,8 @@ def list_sops(
             "contributor_ids": sorted(s_contribs),
             "author_name": s.author_name,
             "content_rev": int(getattr(s, "content_rev", 1) or 1),
+            "legacy_review_required": bool(getattr(s, "legacy_review_required", False)),
+            "legacy_review_notes": getattr(s, "legacy_review_notes", "") or "",
             "approved_by": s.approved_by,
             "approved_at": s.approved_at.isoformat() if s.approved_at else None,
             "rejected_by": getattr(s, "rejected_by", "") or "",
@@ -8425,6 +8427,8 @@ def list_sops(
                     "contributor_ids": sorted(r_contribs),
                     "author_name": rev.author_name,
                     "content_rev": int(getattr(rev, "content_rev", 1) or 1),
+                    "legacy_review_required": bool(getattr(rev, "legacy_review_required", False)),
+                    "legacy_review_notes": getattr(rev, "legacy_review_notes", "") or "",
                     "rejected_by": rev.rejected_by or "",
                     "rejection_reason": rev.rejection_reason or "",
                     "review_due_date": rev.review_due_date.isoformat() if rev.review_due_date else None,
@@ -8738,6 +8742,11 @@ def sop_workflow_action(
             raise HTTPException(409, f"Cannot approve SOP in status '{sop.status}'; only draft SOPs can be approved.")
 
         auth_obj = target_rev if target_rev is not None else sop
+        if bool(getattr(auth_obj, "legacy_review_required", False)):
+            raise HTTPException(
+                409,
+                "Legacy SOP draft requires manual QA review or re-authoring before approval.",
+            )
         current_content_rev = int(getattr(auth_obj, "content_rev", 1) or 1)
         author_id = getattr(auth_obj, "author_id", None)
         last_edited_by_id = getattr(auth_obj, "last_edited_by_id", None)
@@ -8850,6 +8859,8 @@ def sop_workflow_action(
             sop.approved_at = now
             sop.rejected_by = ""
             sop.rejection_reason = ""
+            sop.legacy_review_required = False
+            sop.legacy_review_notes = ""
             sop.updated_at = now
             _snapshot_sop_version(db, sop, change_notes=f"Approved v{sop.version} by {user.name}")
             audit(
@@ -9121,6 +9132,8 @@ def sop_workflow_action(
             sop.approved_at = None
             sop.rejected_by = ""
             sop.rejection_reason = ""
+            sop.legacy_review_required = False
+            sop.legacy_review_notes = ""
             sop.updated_at = now
             db.execute(
                 delete(m.SOPContributor).where(
@@ -9175,6 +9188,165 @@ def sop_workflow_action(
             "signed_at": esig.signed_at.isoformat() if esig.signed_at else None,
         } if esig else None,
     }
+
+
+@app.post("/api/sops/{sop_id}/resolve-legacy-review")
+def resolve_sop_legacy_review(
+    sop_id: int,
+    body: dict | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(require("sop.approve")),
+):
+    """Authorized QA resolution or re-authoring of an unresolved legacy SOP draft."""
+    sop = load_in_tenant(db, m.SOPDocument, sop_id, user)
+    payload = body or {}
+    rev_id_raw = payload.get("revision_id")
+    target_rev: m.SOPRevision | None = None
+    if rev_id_raw is not None:
+        try:
+            rev_id = int(rev_id_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Invalid revision_id.")
+        target_rev = db.get(m.SOPRevision, rev_id)
+        if not target_rev or target_rev.sop_id != sop.id or target_rev.organization_id != sop.organization_id:
+            raise HTTPException(404, "SOP revision not found.")
+
+    target = target_rev if target_rev is not None else sop
+    if target.status != "draft":
+        raise HTTPException(409, f"Cannot resolve legacy review for SOP in status '{target.status}'; only drafts require draft review.")
+    if not bool(getattr(target, "legacy_review_required", False)):
+        raise HTTPException(409, "SOP draft does not require legacy review.")
+
+    notes = payload.get("notes")
+    if not isinstance(notes, str) or not notes.strip():
+        raise HTTPException(422, "Review rationale notes are required.")
+    clean_notes = notes.strip()[:300]
+
+    resolution = (payload.get("resolution") or "reauthor").strip().lower()
+    if resolution not in ("reauthor", "verified"):
+        raise HTTPException(422, "Resolution must be 'reauthor' or 'verified'.")
+
+    now = utcnow()
+    before_state = {
+        "author_id": target.author_id,
+        "last_edited_by_id": getattr(target, "last_edited_by_id", None),
+        "legacy_review_required": True,
+        "content_rev": int(getattr(target, "content_rev", 1) or 1),
+    }
+
+    if resolution == "reauthor":
+        target.author_id = user.id
+        target.author_name = user.name
+        target.last_edited_by_id = user.id
+        _record_sop_contributor(
+            db,
+            sop.organization_id,
+            user.id,
+            sop_id=(None if target_rev is not None else sop.id),
+            revision_id=(target_rev.id if target_rev is not None else None),
+        )
+    else:
+        verified_author_id = payload.get("verified_author_id")
+        if verified_author_id is not None:
+            if type(verified_author_id) is not int:
+                raise HTTPException(422, "verified_author_id must be an integer user ID.")
+            v_author = db.get(m.User, verified_author_id)
+            if not v_author or int(v_author.organization_id or 1) != int(sop.organization_id or 1):
+                raise HTTPException(422, "Verified author must belong to the SOP organization.")
+            target.author_id = v_author.id
+            target.author_name = v_author.name
+        if target.author_id is None:
+            raise HTTPException(422, "Verified resolution requires a resolved author_id or verified_author_id.")
+
+        _record_sop_contributor(
+            db,
+            sop.organization_id,
+            int(target.author_id),
+            sop_id=(None if target_rev is not None else sop.id),
+            revision_id=(target_rev.id if target_rev is not None else None),
+        )
+        contrib_ids = payload.get("verified_contributor_ids")
+        if contrib_ids is not None:
+            if not isinstance(contrib_ids, list) or not all(type(cid) is int for cid in contrib_ids):
+                raise HTTPException(422, "verified_contributor_ids must be a list of integer user IDs.")
+            for cid in contrib_ids:
+                cu = db.get(m.User, cid)
+                if not cu or int(cu.organization_id or 1) != int(sop.organization_id or 1):
+                    raise HTTPException(422, "All verified contributors must belong to the SOP organization.")
+                _record_sop_contributor(
+                    db,
+                    sop.organization_id,
+                    cid,
+                    sop_id=(None if target_rev is not None else sop.id),
+                    revision_id=(target_rev.id if target_rev is not None else None),
+                )
+
+    target.legacy_review_required = False
+    target.legacy_review_notes = ""
+    target.content_rev = int(getattr(target, "content_rev", 1) or 1) + 1
+    target.updated_at = now
+    db.flush()
+
+    db.add(
+        m.AuditLog(
+            organization_id=sop.organization_id,
+            user_name=user.name,
+            action="sop_resolve_legacy_review",
+            entity="sop_document",
+            entity_id=sop.id,
+            before_state=json.dumps(before_state),
+            after_state=json.dumps({
+                "resolution": resolution,
+                "author_id": target.author_id,
+                "legacy_review_required": False,
+                "content_rev": int(target.content_rev),
+                "notes": clean_notes,
+            }),
+            detail=f"Resolved legacy review for {sop.sop_code} v{target.version} ({resolution}): {clean_notes}",
+        )
+    )
+    db.commit()
+    return {
+        "id": sop.id,
+        "revision_id": target_rev.id if target_rev is not None else None,
+        "sop_code": sop.sop_code,
+        "version": target.version,
+        "status": target.status,
+        "author_id": target.author_id,
+        "legacy_review_required": False,
+        "content_rev": int(target.content_rev),
+    }
+
+
+@app.post("/api/admin/reconcile/sops")
+def admin_reconcile_sops(
+    apply: bool = False,
+    organization_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Run safe historical SOP contributor reconciliation (dry-run by default)."""
+    if not is_admin_user(user):
+        raise HTTPException(403, "Admin role required to reconcile historical SOPs.")
+    from .reconcile import reconcile_historical_sops
+
+    scoped_org: int | None
+    if user.role == "super_admin":
+        scoped_org = organization_id
+    else:
+        scoped_org = require_tenant_org_id(user)
+        if organization_id is not None and int(organization_id) != int(scoped_org):
+            raise HTTPException(403, "Cross-organization reconciliation is restricted to Super Admin.")
+
+    report = reconcile_historical_sops(
+        db,
+        apply=bool(apply),
+        organization_id=scoped_org,
+        actor=user,
+    )
+    if apply:
+        db.commit()
+    return report
 
 
 @app.get("/api/signatures")
