@@ -9265,62 +9265,80 @@ def resolve_sop_legacy_review(
                     resolved_verified_contributors.append(cid)
 
     now = utcnow()
+    seen_crev = int(getattr(target, "content_rev", 1) or 1)
     before_state = {
         "author_id": target.author_id,
         "last_edited_by_id": getattr(target, "last_edited_by_id", None),
         "legacy_review_required": True,
-        "content_rev": int(getattr(target, "content_rev", 1) or 1),
+        "content_rev": seen_crev,
     }
 
     if resolution == "reauthor":
-        target.author_id = user.id
-        target.author_name = user.name
-        target.last_edited_by_id = user.id
-        _record_sop_contributor(
-            db,
-            sop.organization_id,
-            user.id,
-            sop_id=(None if target_rev is not None else sop.id),
-            revision_id=(target_rev.id if target_rev is not None else None),
-        )
+        new_author_id = user.id
+        new_author_name = user.name
+        new_last_edited_by_id = user.id
+        contrib_to_add = [user.id]
     else:
-        if resolved_verified_author is not None:
-            target.author_id = resolved_verified_author.id
-            target.author_name = resolved_verified_author.name
+        new_author_id = resolved_verified_author.id if resolved_verified_author is not None else int(target.author_id)
+        new_author_name = resolved_verified_author.name if resolved_verified_author is not None else target.author_name
+        new_last_edited_by_id = getattr(target, "last_edited_by_id", None)
+        contrib_to_add = [int(new_author_id), *resolved_verified_contributors]
 
+    next_crev = seen_crev + 1
+    model_cls = m.SOPRevision if target_rev is not None else m.SOPDocument
+    upd = db.execute(
+        update(model_cls)
+        .where(
+            model_cls.id == target.id,
+            model_cls.status == "draft",
+            model_cls.legacy_review_required == True,
+            model_cls.content_rev == seen_crev,
+        )
+        .values(
+            author_id=new_author_id,
+            author_name=new_author_name,
+            last_edited_by_id=new_last_edited_by_id,
+            legacy_review_required=False,
+            legacy_review_notes="",
+            content_rev=next_crev,
+            updated_at=now,
+        )
+    )
+    if (upd.rowcount or 0) == 0:
+        db.rollback()
+        raise HTTPException(
+            409,
+            "SOP draft was modified or already resolved concurrently. Refresh and try again.",
+        )
+
+    db.expire(target)
+    db.refresh(target)
+
+    for cid in dict.fromkeys(contrib_to_add):
         _record_sop_contributor(
             db,
             sop.organization_id,
-            int(target.author_id),
+            int(cid),
             sop_id=(None if target_rev is not None else sop.id),
             revision_id=(target_rev.id if target_rev is not None else None),
         )
-        for cid in resolved_verified_contributors:
-            _record_sop_contributor(
-                db,
-                sop.organization_id,
-                cid,
-                sop_id=(None if target_rev is not None else sop.id),
-                revision_id=(target_rev.id if target_rev is not None else None),
-            )
-
-    target.legacy_review_required = False
-    target.legacy_review_notes = ""
-    target.content_rev = int(getattr(target, "content_rev", 1) or 1) + 1
-    target.updated_at = now
-    db.flush()
 
     db.add(
         m.AuditLog(
             organization_id=sop.organization_id,
+            at=now,
             user_name=user.name,
             action="sop_resolve_legacy_review",
             entity="sop_document",
             entity_id=sop.id,
             before_state=json.dumps(before_state),
             after_state=json.dumps({
+                "sop_id": sop.id,
+                "revision_id": target_rev.id if target_rev is not None else None,
+                "version": target.version,
                 "resolution": resolution,
                 "author_id": target.author_id,
+                "last_edited_by_id": getattr(target, "last_edited_by_id", None),
                 "legacy_review_required": False,
                 "content_rev": int(target.content_rev),
                 "notes": clean_notes,

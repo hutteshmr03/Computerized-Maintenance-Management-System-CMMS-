@@ -7,7 +7,7 @@ import json
 import sys
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,14 @@ from .db import SessionLocal, utcnow
 from .security import SYSTEM_BUILTIN_ROLES
 
 _SOP_AUTHOR_ACTIONS = frozenset({"create_sop", "sop_revise"})
-_SOP_EDITOR_ACTIONS = frozenset({"sop_edit", "sop_update", "edit_sop", "sop_draft_edit"})
+_SOP_EDITOR_ACTIONS = frozenset({
+    "sop_edit",
+    "sop_update",
+    "edit_sop",
+    "sop_draft_edit",
+    "sop_edit_draft",
+    "sop_edit_revision",
+})
 _SOP_SIGNER_ONLY_ACTIONS = frozenset({
     "sop_approve",
     "sop_reject",
@@ -64,6 +71,43 @@ def _resolve_org_user_by_audit(
     if len(matches) > 1:
         return ("ambiguous", None)
     return ("unresolved", None)
+
+
+def _find_valid_legacy_resolution(
+    audits: list[m.AuditLog],
+    *,
+    org_id: int,
+    sop_id: int,
+    revision_id: int | None,
+    version: str,
+    author_id: int | None,
+    existing_contribs: set[int],
+) -> tuple[m.AuditLog | None, dict[str, Any]]:
+    """Return latest QA resolution covering this exact org, SOP, revision, version & author."""
+    if author_id is None:
+        return (None, {})
+    for a in reversed(audits):
+        if a.action != "sop_resolve_legacy_review":
+            continue
+        if int(getattr(a, "organization_id", 0) or 0) != int(org_id):
+            continue
+        if a.entity_id != sop_id:
+            continue
+        st = _parse_json_dict(a.after_state)
+        if st.get("legacy_review_required") is not False:
+            continue
+        if st.get("sop_id") is not None and int(st["sop_id"]) != int(sop_id):
+            continue
+        if st.get("revision_id") != revision_id:
+            continue
+        if str(st.get("version") or "") != str(version or ""):
+            continue
+        if st.get("author_id") is None or int(st["author_id"]) != int(author_id):
+            continue
+        if int(author_id) not in existing_contribs:
+            continue
+        return (a, st)
+    return (None, {})
 
 
 def _record_contributor_if_missing(
@@ -232,6 +276,23 @@ def reconcile_historical_sops(
                 # Preserve existing author_id if super-admin authored, unless invalid user_id
                 pass
 
+        # Identify matching manual QA resolution (never crosses org, SOP, revision, version, or author).
+        doc_res_audit, doc_res_state = (
+            _find_valid_legacy_resolution(
+                audits,
+                org_id=org_id,
+                sop_id=sop.id,
+                revision_id=None,
+                version=sop.version,
+                author_id=sop.author_id,
+                existing_contribs=existing_sop_contribs,
+            )
+            if sop.status == "draft" and not bool(getattr(sop, "legacy_review_required", False))
+            else (None, {})
+        )
+        doc_res_at = doc_res_audit.at if doc_res_audit is not None else None
+        doc_res_crev = int(doc_res_state.get("content_rev") or 0) if doc_res_audit is not None else None
+
         # Identify direct SOP draft editor events (excluding window covered by working SOPRevision objects).
         rev_windows = [
             (
@@ -241,7 +302,9 @@ def reconcile_historical_sops(
             for r in revs
         ]
         editor_ids: list[int] = []
+        post_res_editor_ids: list[int] = []
         latest_editor_id: int | None = None
+        post_res_ambiguous_reasons: list[str] = []
         for a in audits:
             if a.action not in _SOP_EDITOR_ACTIONS:
                 continue
@@ -255,15 +318,26 @@ def reconcile_historical_sops(
             )
             if in_rev_window and revs:
                 continue
+            is_post_res = bool(
+                doc_res_audit is not None
+                and a.id > doc_res_audit.id
+                and (doc_res_at is None or a.at is None or a.at >= doc_res_at)
+            )
             status_tag, uid = _resolve_org_user_by_audit(
                 a, org_id, users_by_id, users_by_org_name
             )
             if status_tag == "resolved" and uid is not None:
                 if uid not in editor_ids:
                     editor_ids.append(uid)
+                if is_post_res and uid not in post_res_editor_ids:
+                    post_res_editor_ids.append(uid)
                 latest_editor_id = uid
             elif status_tag in ("ambiguous", "unresolved"):
-                ambiguous_reasons.append(f"Unresolvable {a.action} audit actor '{a.user_name}'")
+                msg = f"Unresolvable {a.action} audit actor '{a.user_name}'"
+                if doc_res_at is None or is_post_res:
+                    ambiguous_reasons.append(msg)
+                    if is_post_res:
+                        post_res_ambiguous_reasons.append(msg)
 
         proposed_author_id = (
             int(sop.author_id)
@@ -288,6 +362,21 @@ def reconcile_historical_sops(
                 draft_unresolved_reasons.append(
                     "Missing author_id and no unambiguous org-scoped creation audit evidence."
                 )
+            elif doc_res_audit is not None:
+                # Already covered by manual QA review up to doc_res_at / doc_res_crev;
+                # only flag if post-resolution edits occurred without attributable tracking.
+                draft_unresolved_reasons = list(post_res_ambiguous_reasons)
+                cur_crev = int(getattr(sop, "content_rev", 1) or 1)
+                modified_after_res = (
+                    cur_crev != doc_res_crev
+                    or (doc_res_at and sop.updated_at and (sop.updated_at - doc_res_at).total_seconds() > 5)
+                )
+                if modified_after_res and not post_res_editor_ids:
+                    res_last_ed = doc_res_state.get("last_edited_by_id")
+                    if proposed_last_editor_id is None or proposed_last_editor_id == res_last_ed:
+                        draft_unresolved_reasons.append(
+                            "Draft modified after legacy review without attributable editor history."
+                        )
             elif (
                 sop.created_at
                 and sop.updated_at
@@ -329,40 +418,64 @@ def reconcile_historical_sops(
         recovered_contributors += len(needed_contribs)
 
         if apply and (changes or (needs_flag and review_note != (getattr(sop, "legacy_review_notes", "") or ""))):
+            seen_crev = int(getattr(sop, "content_rev", 1) or 1)
+            seen_flag = bool(getattr(sop, "legacy_review_required", False))
             before_state = {
                 "author_id": sop.author_id,
                 "last_edited_by_id": getattr(sop, "last_edited_by_id", None),
                 "contributor_ids": sorted(int(x) for x in existing_sop_contribs),
-                "legacy_review_required": bool(getattr(sop, "legacy_review_required", False)),
+                "legacy_review_required": seen_flag,
             }
+            col_updates: dict[str, Any] = {}
             if sop.author_id is None and proposed_author_id is not None:
-                sop.author_id = proposed_author_id
+                col_updates["author_id"] = proposed_author_id
             if getattr(sop, "last_edited_by_id", None) is None and proposed_last_editor_id is not None:
-                sop.last_edited_by_id = proposed_last_editor_id
-            for uid in needed_contribs:
-                _record_contributor_if_missing(db, org_id, uid, sop_id=sop.id)
+                col_updates["last_edited_by_id"] = proposed_last_editor_id
             if needs_flag:
-                sop.legacy_review_required = True
-                sop.legacy_review_notes = review_note
-            after_contribs = set(existing_sop_contribs) | set(needed_contribs)
-            after_state = {
-                "author_id": sop.author_id,
-                "last_edited_by_id": getattr(sop, "last_edited_by_id", None),
-                "contributor_ids": sorted(int(x) for x in after_contribs),
-                "legacy_review_required": bool(getattr(sop, "legacy_review_required", False)),
-            }
-            db.add(
-                m.AuditLog(
-                    organization_id=org_id,
-                    user_name=actor.name if actor else "system_reconcile",
-                    action="sop_reconcile",
-                    entity="sop_document",
-                    entity_id=sop.id,
-                    before_state=json.dumps(before_state),
-                    after_state=json.dumps(after_state),
-                    detail=f"Reconciled {sop.sop_code} v{sop.version}: {', '.join(changes) or item_status}",
+                col_updates["legacy_review_required"] = True
+                col_updates["legacy_review_notes"] = review_note
+
+            proceed = True
+            if col_updates:
+                upd_res = db.execute(
+                    update(m.SOPDocument)
+                    .where(
+                        m.SOPDocument.id == sop.id,
+                        m.SOPDocument.status == sop.status,
+                        m.SOPDocument.content_rev == seen_crev,
+                        m.SOPDocument.legacy_review_required == seen_flag,
+                    )
+                    .values(**col_updates)
                 )
-            )
+                if (upd_res.rowcount or 0) == 0:
+                    proceed = False
+                    db.expire(sop)
+                else:
+                    db.expire(sop)
+                    db.refresh(sop)
+
+            if proceed:
+                for uid in needed_contribs:
+                    _record_contributor_if_missing(db, org_id, uid, sop_id=sop.id)
+                after_contribs = set(existing_sop_contribs) | set(needed_contribs)
+                after_state = {
+                    "author_id": sop.author_id,
+                    "last_edited_by_id": getattr(sop, "last_edited_by_id", None),
+                    "contributor_ids": sorted(int(x) for x in after_contribs),
+                    "legacy_review_required": bool(getattr(sop, "legacy_review_required", False)),
+                }
+                db.add(
+                    m.AuditLog(
+                        organization_id=org_id,
+                        user_name=actor.name if actor else "system_reconcile",
+                        action="sop_reconcile",
+                        entity="sop_document",
+                        entity_id=sop.id,
+                        before_state=json.dumps(before_state),
+                        after_state=json.dumps(after_state),
+                        detail=f"Reconciled {sop.sop_code} v{sop.version}: {', '.join(changes) or item_status}",
+                    )
+                )
 
         # --- 2) Analyze any linked SOPRevision rows ---
         rev_reports: list[dict[str, Any]] = []
@@ -402,8 +515,26 @@ def reconcile_historical_sops(
                     rev_ambiguous.append("Multiple conflicting revision author entries")
                     rev_author_cands = []
 
+            rev_res_audit, rev_res_state = (
+                _find_valid_legacy_resolution(
+                    audits,
+                    org_id=org_id,
+                    sop_id=sop.id,
+                    revision_id=rev.id,
+                    version=rev.version,
+                    author_id=rev.author_id,
+                    existing_contribs=existing_rev_contribs,
+                )
+                if rev.status == "draft" and not bool(getattr(rev, "legacy_review_required", False))
+                else (None, {})
+            )
+            rev_res_at = rev_res_audit.at if rev_res_audit is not None else None
+            rev_res_crev = int(rev_res_state.get("content_rev") or 0) if rev_res_audit is not None else None
+
             rev_editors: list[int] = []
+            rev_post_res_editors: list[int] = []
             rev_last_editor: int | None = None
+            rev_post_res_ambiguous: list[str] = []
             for a in audits:
                 if a.action not in _SOP_EDITOR_ACTIONS:
                     continue
@@ -411,15 +542,26 @@ def reconcile_historical_sops(
                     continue
                 if rev_ceil and a.at and a.at > rev_ceil:
                     continue
+                is_post_res = bool(
+                    rev_res_audit is not None
+                    and a.id > rev_res_audit.id
+                    and (rev_res_at is None or a.at is None or a.at >= rev_res_at)
+                )
                 st_tag, uid = _resolve_org_user_by_audit(
                     a, org_id, users_by_id, users_by_org_name
                 )
                 if st_tag == "resolved" and uid is not None:
                     if uid not in rev_editors:
                         rev_editors.append(uid)
+                    if is_post_res and uid not in rev_post_res_editors:
+                        rev_post_res_editors.append(uid)
                     rev_last_editor = uid
                 elif st_tag in ("ambiguous", "unresolved"):
-                    rev_ambiguous.append(f"Unresolvable revision editor '{a.user_name}'")
+                    msg = f"Unresolvable revision editor '{a.user_name}'"
+                    if rev_res_at is None or is_post_res:
+                        rev_ambiguous.append(msg)
+                        if is_post_res:
+                            rev_post_res_ambiguous.append(msg)
 
             rev_prop_author = (
                 int(rev.author_id)
@@ -440,6 +582,19 @@ def reconcile_historical_sops(
             if rev.status == "draft":
                 if rev_prop_author is None:
                     rev_unresolved.append("Revision draft lacks unambiguous author_id evidence.")
+                elif rev_res_audit is not None:
+                    rev_unresolved = list(rev_post_res_ambiguous)
+                    cur_rev_crev = int(getattr(rev, "content_rev", 1) or 1)
+                    rev_mod_after = (
+                        cur_rev_crev != rev_res_crev
+                        or (rev_res_at and rev.updated_at and (rev.updated_at - rev_res_at).total_seconds() > 5)
+                    )
+                    if rev_mod_after and not rev_post_res_editors:
+                        res_rev_last = rev_res_state.get("last_edited_by_id")
+                        if rev_prop_last is None or rev_prop_last == res_rev_last:
+                            rev_unresolved.append(
+                                "Revision draft modified after legacy review without attributable editor history."
+                            )
                 elif (
                     rev.created_at
                     and rev.updated_at
@@ -468,25 +623,49 @@ def reconcile_historical_sops(
                 flagged_unresolved += 1
 
             if apply and (rev_changes or (rev_needs_flag and rev_note != (getattr(rev, "legacy_review_notes", "") or ""))):
+                seen_r_crev = int(getattr(rev, "content_rev", 1) or 1)
+                seen_r_flag = bool(getattr(rev, "legacy_review_required", False))
+                rev_col_updates: dict[str, Any] = {}
                 if rev.author_id is None and rev_prop_author is not None:
-                    rev.author_id = rev_prop_author
+                    rev_col_updates["author_id"] = rev_prop_author
                 if getattr(rev, "last_edited_by_id", None) is None and rev_prop_last is not None:
-                    rev.last_edited_by_id = rev_prop_last
-                for uid in rev_needed_contribs:
-                    _record_contributor_if_missing(db, org_id, uid, sop_id=sop.id, revision_id=rev.id)
+                    rev_col_updates["last_edited_by_id"] = rev_prop_last
                 if rev_needs_flag:
-                    rev.legacy_review_required = True
-                    rev.legacy_review_notes = rev_note
-                db.add(
-                    m.AuditLog(
-                        organization_id=org_id,
-                        user_name=actor.name if actor else "system_reconcile",
-                        action="sop_reconcile",
-                        entity="sop_document",
-                        entity_id=sop.id,
-                        detail=f"Reconciled {sop.sop_code} revision id={rev.id} v{rev.version}: {', '.join(rev_changes) or 'flagged'}",
+                    rev_col_updates["legacy_review_required"] = True
+                    rev_col_updates["legacy_review_notes"] = rev_note
+
+                rev_proceed = True
+                if rev_col_updates:
+                    upd_r = db.execute(
+                        update(m.SOPRevision)
+                        .where(
+                            m.SOPRevision.id == rev.id,
+                            m.SOPRevision.status == rev.status,
+                            m.SOPRevision.content_rev == seen_r_crev,
+                            m.SOPRevision.legacy_review_required == seen_r_flag,
+                        )
+                        .values(**rev_col_updates)
                     )
-                )
+                    if (upd_r.rowcount or 0) == 0:
+                        rev_proceed = False
+                        db.expire(rev)
+                    else:
+                        db.expire(rev)
+                        db.refresh(rev)
+
+                if rev_proceed:
+                    for uid in rev_needed_contribs:
+                        _record_contributor_if_missing(db, org_id, uid, sop_id=sop.id, revision_id=rev.id)
+                    db.add(
+                        m.AuditLog(
+                            organization_id=org_id,
+                            user_name=actor.name if actor else "system_reconcile",
+                            action="sop_reconcile",
+                            entity="sop_document",
+                            entity_id=sop.id,
+                            detail=f"Reconciled {sop.sop_code} revision id={rev.id} v{rev.version}: {', '.join(rev_changes) or 'flagged'}",
+                        )
+                    )
 
             rev_reports.append({
                 "revision_id": rev.id,

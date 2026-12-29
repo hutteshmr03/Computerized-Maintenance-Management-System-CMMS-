@@ -565,3 +565,365 @@ def test_reconcile_cli_dry_run_default_and_migration_0034(tmp_path):
     out = json.loads(proc.stdout)
     assert out["mode"] == "dry_run"
     assert "sops" in out
+
+
+def test_verified_and_reauthored_drafts_remain_resolved_across_repeated_reconcile(client):
+    """Phase 7 Issue 4: verified & reauthored SOPDocument and SOPRevision stay resolved & idempotent."""
+    adm_hdr = _login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    qual_hdr = _login(client, "quality@cmms.test", "Quality@123")
+    mgr_hdr = _login(client, "manager@cmms.test", "Manager@123")
+    plant_hdr = _login(client, "planthead@cmms.test", "PlantHead@123")
+    eng_id = _find_user_id(1, "engineer@cmms.test")
+    mgr_id = _find_user_id(1, "manager@cmms.test")
+    qual_id = _find_user_id(1, "quality@cmms.test")
+
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        t0 = utcnow() - timedelta(hours=3)
+        doc_ver = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-VERDOC-01",
+            title="Verified Doc Stay Resolved",
+            version="1.0",
+            status="draft",
+            author_id=None,
+            author_name="Legacy Engineer",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0,
+        )
+        doc_re = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-REDOC-01",
+            title="Reauthored Doc Stay Resolved",
+            version="1.0",
+            status="draft",
+            author_id=None,
+            author_name="Unknown Old User",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0,
+        )
+        doc_par = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-VERPAR-01",
+            title="Parent For Working Rev",
+            version="1.0",
+            status="approved",
+            author_id=eng_id,
+            author_name="Kiran Engineer",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0,
+        )
+        db.add_all([doc_ver, doc_re, doc_par])
+        db.flush()
+        rev_ver = m.SOPRevision(
+            organization_id=1,
+            sop_id=doc_par.id,
+            version="1.1",
+            title="Verified Working Rev Stay Resolved",
+            status="draft",
+            author_id=None,
+            author_name="Legacy Rev Author",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0,
+        )
+        db.add(rev_ver)
+        db.flush()
+        # Ambiguous pre-resolution editor log on doc_ver -> reviewed & accepted by QA
+        db.add(
+            m.AuditLog(
+                organization_id=1,
+                at=t0 + timedelta(minutes=10),
+                user_name="Ambiguous Ghost Editor",
+                action="sop_edit",
+                entity="sop_document",
+                entity_id=doc_ver.id,
+                detail="Legacy pre-review edit",
+            )
+        )
+        db.commit()
+        ver_id, re_id, par_id, rver_id = doc_ver.id, doc_re.id, doc_par.id, rev_ver.id
+
+    # 1. First reconcile flags all 3 unresolved drafts
+    assert client.post("/api/admin/reconcile/sops?apply=true", headers=adm_hdr).status_code == 200
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        assert db.get(m.SOPDocument, ver_id).legacy_review_required is True
+        assert db.get(m.SOPDocument, re_id).legacy_review_required is True
+        assert db.get(m.SOPRevision, rver_id).legacy_review_required is True
+
+    # 2. Authorized QA verification / re-authoring clears legacy_review_required
+    r_v = client.post(
+        f"/api/sops/{ver_id}/resolve-legacy-review",
+        json={"resolution": "verified", "verified_author_id": eng_id, "notes": "Verified via logbook"},
+        headers=qual_hdr,
+    )
+    assert r_v.status_code == 200, r_v.text
+    r_re = client.post(
+        f"/api/sops/{re_id}/resolve-legacy-review",
+        json={"resolution": "reauthor", "notes": "Re-authored by QA"},
+        headers=qual_hdr,
+    )
+    assert r_re.status_code == 200, r_re.text
+    r_rv = client.post(
+        f"/api/sops/{par_id}/resolve-legacy-review",
+        json={"revision_id": rver_id, "resolution": "verified", "verified_author_id": eng_id, "notes": "Verified revision author"},
+        headers=qual_hdr,
+    )
+    assert r_rv.status_code == 200, r_rv.text
+
+    # 3. Repeated reconcile (dry-run & apply twice) must NOT re-flag or duplicate sop_reconcile logs
+    dry_again = client.post("/api/admin/reconcile/sops", headers=adm_hdr).json()
+    for target_id in (ver_id, re_id):
+        entry = next(i for i in dry_again["items"] if i["sop_id"] == target_id)
+        assert entry["legacy_review_required"] is False
+        assert entry["classification"] == "clean"
+
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        counts_before = {
+            tid: len(
+                db.scalars(
+                    select(m.AuditLog).where(
+                        m.AuditLog.entity == "sop_document",
+                        m.AuditLog.entity_id == tid,
+                        m.AuditLog.action == "sop_reconcile",
+                    )
+                ).all()
+            )
+            for tid in (ver_id, re_id, par_id)
+        }
+
+    for _ in range(2):
+        assert client.post("/api/admin/reconcile/sops?apply=true", headers=adm_hdr).status_code == 200
+
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        dv = db.get(m.SOPDocument, ver_id)
+        dre = db.get(m.SOPDocument, re_id)
+        rrv = db.get(m.SOPRevision, rver_id)
+        assert dv.legacy_review_required is False and dv.author_id == eng_id
+        assert dre.legacy_review_required is False and dre.author_id == qual_id
+        assert rrv.legacy_review_required is False and rrv.author_id == eng_id
+        for target_id in (ver_id, re_id, par_id):
+            rec_logs = db.scalars(
+                select(m.AuditLog).where(
+                    m.AuditLog.entity == "sop_document",
+                    m.AuditLog.entity_id == target_id,
+                    m.AuditLog.action == "sop_reconcile",
+                )
+            ).all()
+            assert len(rec_logs) == counts_before[target_id]
+
+    # 4. Legitimate API edit by Manager after resolution stays clean & blocks Manager from approving
+    edit_res = client.put(
+        f"/api/sops/{ver_id}",
+        json={"purpose": "Post-review technical clarification"},
+        headers=mgr_hdr,
+    )
+    assert edit_res.status_code == 200, edit_res.text
+    assert client.post("/api/admin/reconcile/sops?apply=true", headers=adm_hdr).status_code == 200
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        dv = db.get(m.SOPDocument, ver_id)
+        assert dv.legacy_review_required is False
+        assert dv.last_edited_by_id == mgr_id
+
+    crev = edit_res.json()["content_rev"]
+    assert client.post(
+        f"/api/sops/{ver_id}/action/approve",
+        json={"content_rev": crev, "signature_password": "Manager@123", "signature_meaning": "Self try"},
+        headers=mgr_hdr,
+    ).status_code == 403
+    assert client.post(
+        f"/api/sops/{ver_id}/action/approve",
+        json={"content_rev": crev, "signature_password": "PlantHead@123", "signature_meaning": "Peer approve"},
+        headers=plant_hdr,
+    ).status_code == 200
+
+
+def test_resolution_scoping_no_cross_version_or_cross_org_reuse_and_concurrency(client):
+    """Resolutions do not leak to new versions/revisions/orgs; unattributed post-edits & races behave safely."""
+    adm_hdr = _login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    qual_hdr = _login(client, "quality@cmms.test", "Quality@123")
+    eng_id = _find_user_id(1, "engineer@cmms.test")
+
+    o2 = client.post("/api/organizations", json={"code": "ORG-P7-ISO", "name": "P7 SOP Iso"}, headers=adm_hdr).json()["id"]
+
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        t0 = utcnow() - timedelta(hours=2)
+        sop = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-SCOPE-01",
+            title="Version Scope SOP",
+            version="1.0",
+            status="approved",
+            author_id=eng_id,
+            author_name="Kiran Engineer",
+            content_rev=2,
+            created_at=t0,
+            updated_at=t0,
+        )
+        sop_org2 = m.SOPDocument(
+            organization_id=o2,
+            sop_code="SOP-P7-XORG-01",
+            title="Cross Org Reuse Guard",
+            version="1.0",
+            status="draft",
+            author_id=eng_id,  # even with author_id + contributor, fake resolution in org 1 must NOT apply to org 2
+            author_name="Legacy",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0 + timedelta(minutes=30),
+        )
+        db.add_all([sop, sop_org2])
+        db.flush()
+        # New working revision 1.1 on sop (without author_id) MUST NOT inherit v1.0 resolution
+        new_rev = m.SOPRevision(
+            organization_id=1,
+            sop_id=sop.id,
+            version="1.1",
+            title="New Revision 1.1",
+            status="draft",
+            author_id=None,
+            author_name="Unknown",
+            content_rev=1,
+            created_at=t0,
+            updated_at=t0,
+        )
+        db.add(new_rev)
+        # Seed a resolution for parent SOP v1.0 (revision_id=None) + forged cross-org resolution for sop_org2 in org 1
+        db.add_all([
+            m.AuditLog(
+                organization_id=1,
+                at=t0 + timedelta(minutes=5),
+                user_name="Vikram Quality",
+                action="sop_resolve_legacy_review",
+                entity="sop_document",
+                entity_id=sop.id,
+                after_state=json.dumps({
+                    "sop_id": sop.id,
+                    "revision_id": None,
+                    "version": "1.0",
+                    "author_id": eng_id,
+                    "legacy_review_required": False,
+                    "content_rev": 2,
+                }),
+                detail="Parent v1.0 resolution",
+            ),
+            m.AuditLog(
+                organization_id=1,  # wrong org!
+                at=t0 + timedelta(minutes=40),
+                user_name="Vikram Quality",
+                action="sop_resolve_legacy_review",
+                entity="sop_document",
+                entity_id=sop_org2.id,
+                after_state=json.dumps({
+                    "sop_id": sop_org2.id,
+                    "revision_id": None,
+                    "version": "1.0",
+                    "author_id": eng_id,
+                    "legacy_review_required": False,
+                    "content_rev": 1,
+                }),
+                detail="Cross-org audit must be ignored",
+            ),
+        ])
+        db.commit()
+        new_rev_id, org2_sop_id = new_rev.id, sop_org2.id
+
+    assert client.post("/api/admin/reconcile/sops?apply=true", headers=adm_hdr).status_code == 200
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        assert db.get(m.SOPRevision, new_rev_id).legacy_review_required is True
+        apply_pg_rls_context(db, o2, True)
+        assert db.get(m.SOPDocument, org2_sop_id).legacy_review_required is True
+
+    # Unattributed post-resolution modification (content_rev changed out-of-band without editor audit) IS caught
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        s_tamper = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-TAMPER-01",
+            title="Tamper After Review",
+            version="1.0",
+            status="draft",
+            author_id=None,
+            author_name="Unknown",
+            content_rev=1,
+            legacy_review_required=True,
+        )
+        db.add(s_tamper)
+        db.commit()
+        tamper_id = s_tamper.id
+
+    res_t = client.post(
+        f"/api/sops/{tamper_id}/resolve-legacy-review",
+        json={"resolution": "verified", "verified_author_id": eng_id, "notes": "Reviewed"},
+        headers=qual_hdr,
+    )
+    assert res_t.status_code == 200
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        row = db.get(m.SOPDocument, tamper_id)
+        row.content_rev = row.content_rev + 1
+        row.updated_at = utcnow() + timedelta(minutes=5)
+        db.commit()
+
+    assert client.post("/api/admin/reconcile/sops?apply=true", headers=adm_hdr).status_code == 200
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        assert db.get(m.SOPDocument, tamper_id).legacy_review_required is True
+
+    # Concurrent manual resolution & reconciliation never overwrite each other
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        s_race = m.SOPDocument(
+            organization_id=1,
+            sop_code="SOP-P7-RACE-01",
+            title="Concurrent Race SOP",
+            version="1.0",
+            status="draft",
+            author_id=None,
+            author_name="Legacy",
+            content_rev=1,
+            legacy_review_required=True,
+            legacy_review_notes="Unresolved",
+        )
+        db.add(s_race)
+        db.commit()
+        race_id = s_race.id
+
+    with SessionLocal() as sess_a:
+        apply_pg_rls_context(sess_a, 1, True)
+        seen = sess_a.get(m.SOPDocument, race_id)
+        assert seen.content_rev == 1 and seen.legacy_review_required is True
+        # Meanwhile QA resolves via HTTP request (bumps content_rev=2, clears legacy_review_required=False)
+        r_race = client.post(
+            f"/api/sops/{race_id}/resolve-legacy-review",
+            json={"resolution": "reauthor", "notes": "QA concurrent resolve"},
+            headers=qual_hdr,
+        )
+        assert r_race.status_code == 200
+        # Even if stale reconciler attempts conditional update on seen content_rev=1, it updates 0 rows
+        stale_upd = sess_a.execute(
+            m.SOPDocument.__table__.update()
+            .where(
+                m.SOPDocument.id == race_id,
+                m.SOPDocument.content_rev == 1,
+                m.SOPDocument.legacy_review_required == True,
+            )
+            .values(legacy_review_required=True)
+        )
+        assert (stale_upd.rowcount or 0) == 0
+        sess_a.rollback()
+
+    with SessionLocal() as db:
+        apply_pg_rls_context(db, 1, True)
+        final_race = db.get(m.SOPDocument, race_id)
+        assert final_race.legacy_review_required is False
+        assert final_race.content_rev == 2
