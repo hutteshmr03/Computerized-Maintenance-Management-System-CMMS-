@@ -60,11 +60,12 @@ engine = create_engine(DATABASE_URL, **build_engine_kwargs(DATABASE_URL))
 
 
 def get_migration_url() -> str:
-    """Return normalized migration DB URL (DATABASE_URL_MIGRATE if set, else DATABASE_URL)."""
+    """Return normalized migration DB URL (DATABASE_URL_MIGRATE if non-empty, else DATABASE_URL)."""
     raw = (os.getenv("DATABASE_URL_MIGRATE", "") or "").strip()
     if raw:
         return normalize_database_url(raw)
-    return normalize_database_url(os.getenv("DATABASE_URL", DATABASE_URL))
+    raw_db = (os.getenv("DATABASE_URL", "") or "").strip()
+    return normalize_database_url(raw_db) if raw_db else DATABASE_URL
 
 
 def get_migration_engine():

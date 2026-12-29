@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import tempfile
 from urllib.parse import urlparse
@@ -6,6 +7,14 @@ from urllib.parse import urlparse
 # Ensure `from conftest import ...` and `from tests.conftest import ...` reuse the single loaded module.
 sys.modules.setdefault("conftest", sys.modules[__name__])
 sys.modules.setdefault("tests.conftest", sys.modules[__name__])
+
+_TEST_PG_DB_RE = re.compile(r"^(.*_)?(test|ci)(_.*)?$")
+
+
+def is_safe_test_db_name(db_name: str | None) -> bool:
+    """Accept a non-SQLite database name only when 'test' or 'ci' appears as a whole underscore-delimited word."""
+    clean = (db_name or "").strip().lower()
+    return bool(clean and _TEST_PG_DB_RE.fullmatch(clean))
 
 
 def _validate_non_cmms_db(url: str) -> None:
@@ -20,10 +29,10 @@ def resolve_test_database_url(raw_url: str | None, temp_dir: str) -> str:
     cleaned = (raw_url or "").strip()
     if cleaned.lower().startswith(("postgres://", "postgresql://", "postgresql+")):
         db_name = (urlparse(cleaned).path or "").lstrip("/").strip().lower()
-        if not db_name or ("test" not in db_name and "ci" not in db_name):
+        if not is_safe_test_db_name(db_name):
             raise RuntimeError(
                 f"Refusing to run tests against non-test PostgreSQL database {db_name!r}; "
-                "database name must contain 'test' or 'ci'."
+                "database name must match ^(.*_)?(test|ci)(_.*)?$."
             )
         resolved = cleaned
     else:
@@ -37,7 +46,7 @@ _tmp = tempfile.mkdtemp()
 _resolved_database_url = resolve_test_database_url(os.environ.get("DATABASE_URL"), _tmp)
 _validate_non_cmms_db(_resolved_database_url)
 os.environ["DATABASE_URL"] = _resolved_database_url
-os.environ.pop("DATABASE_URL_MIGRATE", None)
+os.environ["DATABASE_URL_MIGRATE"] = ""
 os.environ["CMMS_UPLOADS"] = f"{_tmp}/uploads"
 os.environ["CMMS_SECRET"] = "test-suite-strong-hmac-secret-minimum-32-chars"
 os.environ["CMMS_RATE_LIMIT_DISABLED"] = "1"
@@ -57,13 +66,13 @@ _conftest_logger = logging.getLogger("cmms.tests.conftest")
 
 
 def cleanup_non_sqlite_test_db(target_engine, base_metadata) -> bool:
-    """Truncate/delete non-SQLite test rows only when database name contains 'test' or 'ci'."""
+    """Truncate/delete non-SQLite test rows only when database name passes is_safe_test_db_name."""
     if target_engine.dialect.name == "sqlite":
         return False
     db_name = (target_engine.url.database or "").strip().lower()
-    if "test" not in db_name and "ci" not in db_name:
+    if not is_safe_test_db_name(db_name):
         _conftest_logger.warning(
-            "Refusing post-test DB cleanup: database %r does not contain 'test' or 'ci'.",
+            "Refusing post-test DB cleanup: database %r does not match ^(.*_)?(test|ci)(_.*)?$.",
             target_engine.url.database,
         )
         return False
