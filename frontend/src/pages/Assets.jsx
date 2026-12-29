@@ -30,8 +30,6 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
     is_movable: false,
     under_warranty: false,
     location_id: siteLocations[0]?.id || '',
-    oee_performance_pct: '',
-    oee_quality_pct: '',
   })
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -70,8 +68,6 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
         purchase_cost: Number(f.purchase_cost) || 0,
         is_movable: f.is_movable,
         under_warranty: f.under_warranty,
-        oee_performance_pct: f.oee_performance_pct !== '' ? Number(f.oee_performance_pct) : null,
-        oee_quality_pct: f.oee_quality_pct !== '' ? Number(f.oee_quality_pct) : null,
       })
       toast(`Saved ${a.name} as ${a.code}`)
       onSaved(a)
@@ -202,32 +198,6 @@ function AddAsset({ locations, assets, onClose, onSaved }) {
               value={f.purchase_cost}
               onChange={(e) => set('purchase_cost', e.target.value)}
               placeholder="e.g. 1250000"
-            />
-          </div>
-          <div style={{ flex: '0 1 130px', minWidth: 0 }}>
-            <label htmlFor="aoperf">OEE Perf %</label>
-            <input
-              id="aoperf"
-              type="number"
-              min="0"
-              max="100"
-              step="0.1"
-              value={f.oee_performance_pct}
-              onChange={(e) => set('oee_performance_pct', e.target.value)}
-              placeholder="94.0"
-            />
-          </div>
-          <div style={{ flex: '0 1 130px', minWidth: 0 }}>
-            <label htmlFor="aoqual">OEE Qual %</label>
-            <input
-              id="aoqual"
-              type="number"
-              min="0"
-              max="100"
-              step="0.1"
-              value={f.oee_quality_pct}
-              onChange={(e) => set('oee_quality_pct', e.target.value)}
-              placeholder="98.5"
             />
           </div>
         </div>
