@@ -504,7 +504,7 @@ def test_p3_issue5_alembic_0032_upgrade_downgrade_and_reconcile(monkeypatch):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0032_transfer_destination_snapshot"]
+    assert script.get_heads() == ["0032_transfer_dest_snapshot"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         db_url = normalize_database_url(str(Path(tmpdir) / "mig0032.db"))
@@ -525,6 +525,8 @@ def test_p3_issue5_alembic_0032_upgrade_downgrade_and_reconcile(monkeypatch):
                 conn.execute(text("INSERT INTO transfers (id, organization_id, asset_id, from_location_id, from_location_name, to_location_id, status, requested_by, reason, created_at) VALUES (21, 1, 1, 1, 'Bay A', 3, 'rejected', 1, 'L2', '2026-03-01 10:00:00')"))
 
             command.stamp(cfg, "0031_transfer_from_location")
+            command.upgrade(cfg, "0032_transfer_dest_snapshot")
+            assert script.get_heads() == ["0032_transfer_dest_snapshot"]
             command.upgrade(cfg, "head")
             cols = {c["name"] for c in sa_inspect(eng).get_columns("transfers")}
             assert "to_location_name" in cols

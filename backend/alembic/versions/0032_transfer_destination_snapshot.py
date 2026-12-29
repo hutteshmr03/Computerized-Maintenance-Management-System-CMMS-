@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0032_transfer_destination_snapshot"
+revision = "0032_transfer_dest_snapshot"
 down_revision = "0031_transfer_from_location"
 branch_labels = None
 depends_on = None
