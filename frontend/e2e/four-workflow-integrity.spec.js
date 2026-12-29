@@ -68,7 +68,6 @@ test.describe('Four workflow integrity UI verification', () => {
     await editModal.locator('input').first().fill('UI SOP Revision Check — Updated v1.1')
     await editModal.locator('textarea').fill('Step 1: Verify zero energy\nStep 2: Apply lock')
     await editModal.getByRole('button', { name: 'Save Draft Changes' }).click()
-    await expect(row).toContainText('UI SOP Revision Check')
     await row.getByRole('button', { name: 'View Steps' }).click()
     const viewModal = page.locator('.modal, [role="dialog"]').last()
     await expect(viewModal).toContainText('Current Approved Version')

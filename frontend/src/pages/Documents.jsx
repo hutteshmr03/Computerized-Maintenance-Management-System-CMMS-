@@ -99,12 +99,58 @@ export default function Documents() {
 
   const [showUploadModal, setShowUploadModal] = useState(false)
   const [showSopModal, setShowSopModal] = useState(false)
-  const [viewSop, setViewSop] = useState(null)
-  const [editSopTarget, setEditSopTarget] = useState(null)
+  const [viewSopId, setViewSopId] = useState(null)
+  const [editSopRef, setEditSopRef] = useState(null)
   const [sopVersions, setSopVersions] = useState([])
-  const [approveSopTarget, setApproveSopTarget] = useState(null)
+  const [approveSopRef, setApproveSopRef] = useState(null)
   const [approvingSop, setApprovingSop] = useState(false)
-  const [rejectSopTarget, setRejectSopTarget] = useState(null)
+  const [rejectSopRef, setRejectSopRef] = useState(null)
+
+  const resolveSopRef = (ref) => {
+    if (!ref) return null
+    const sop = (sops || []).find((s) => s.id === ref.sopId)
+    if (!sop) return null
+    const rev = ref.revisionId && sop.pending_revision?.id === ref.revisionId ? sop.pending_revision : null
+    if (ref.revisionId && !rev) return null
+    const activeTarget = rev || sop
+    return {
+      sop,
+      revision: rev,
+      revisionId: rev?.id || null,
+      targetVersion: activeTarget.version,
+      contentRev: activeTarget.content_rev,
+    }
+  }
+
+  const viewSop = viewSopId != null ? ((sops || []).find((s) => s.id === viewSopId) || null) : null
+  const approveSopTarget = resolveSopRef(approveSopRef)
+  const rejectSopTarget = resolveSopRef(rejectSopRef)
+  const editSopTarget = resolveSopRef(editSopRef)
+
+  useEffect(() => {
+    if (!Array.isArray(sops)) return
+    if (viewSopId != null && !sops.some((s) => s.id === viewSopId)) {
+      setViewSopId(null)
+    }
+    if (approveSopRef) {
+      const sop = sops.find((s) => s.id === approveSopRef.sopId)
+      if (!sop || (approveSopRef.revisionId && sop.pending_revision?.id !== approveSopRef.revisionId)) {
+        setApproveSopRef(null)
+      }
+    }
+    if (rejectSopRef) {
+      const sop = sops.find((s) => s.id === rejectSopRef.sopId)
+      if (!sop || (rejectSopRef.revisionId && sop.pending_revision?.id !== rejectSopRef.revisionId)) {
+        setRejectSopRef(null)
+      }
+    }
+    if (editSopRef) {
+      const sop = sops.find((s) => s.id === editSopRef.sopId)
+      if (!sop || (editSopRef.revisionId && sop.pending_revision?.id !== editSopRef.revisionId)) {
+        setEditSopRef(null)
+      }
+    }
+  }, [sops, viewSopId, approveSopRef, rejectSopRef, editSopRef])
 
   useEffect(() => {
     if (!viewSop?.id) {
@@ -112,7 +158,7 @@ export default function Documents() {
       return
     }
     api.get(`/api/sops/${viewSop.id}/versions`).then(setSopVersions).catch(() => setSopVersions([]))
-  }, [viewSop?.id])
+  }, [viewSop?.id, viewSop?.updated_at, viewSop?.content_rev, viewSop?.pending_revision?.updated_at, viewSop?.pending_revision?.content_rev])
 
   const reloadAll = () => {
     reload()
@@ -124,9 +170,9 @@ export default function Documents() {
       const res = await api.post(`/api/sops/${sopId}/action/${action}`, payload)
       toast(`SOP ${res.sop_code} is now ${res.status} (v${res.version}).`, 'ok')
       reloadAll()
-      setApproveSopTarget(null)
-      if (viewSop && viewSop.id === sopId) {
-        setViewSop(null)
+      setApproveSopRef(null)
+      if (viewSopId === sopId) {
+        setViewSopId(null)
       }
     } catch (e) {
       if (e?.status === 404 || e?.status === 409) {
@@ -134,9 +180,9 @@ export default function Documents() {
           e?.status === 404 ? 'This SOP is no longer on the server. Refreshing list…' : (e.message || 'Failed to update SOP'),
           'bad',
         )
-        setApproveSopTarget(null)
-        setRejectSopTarget(null)
-        setViewSop(null)
+        setApproveSopRef(null)
+        setRejectSopRef(null)
+        setViewSopId(null)
         reloadAll()
         return
       } else {
@@ -147,20 +193,14 @@ export default function Documents() {
   }
 
   const handleSopAction = (sopId, action, revision = null, sourceSop = null) => {
-    const parentSop = sourceSop || (sops || []).find((s) => s.id === sopId) || viewSop
+    const parentSop = (sops || []).find((s) => s.id === sopId) || sourceSop || viewSop
     const targetRev = revision || (parentSop?.pending_revision?.status === 'draft' ? parentSop.pending_revision : null)
     const contentRev = targetRev ? targetRev.content_rev : parentSop?.content_rev
     if (action === 'approve' && user?.require_part11_esig !== false) {
-      setApproveSopTarget(
-        parentSop
-          ? {
-              ...parentSop,
-              _revisionId: targetRev?.id || null,
-              _targetVersion: targetRev?.version || parentSop.version,
-              _contentRev: contentRev,
-            }
-          : { id: sopId, sop_code: `SOP #${sopId}`, _contentRev: contentRev },
-      )
+      setApproveSopRef({
+        sopId,
+        revisionId: targetRev?.id || null,
+      })
       return
     }
     const payload = {}
@@ -445,7 +485,7 @@ export default function Documents() {
                           )}
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSop(s)}>
+                          <button type="button" className="bt" style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }} onClick={() => setViewSopId(s.id)}>
                             View Steps
                           </button>
                           {canUpload && activeDraft && (
@@ -453,7 +493,7 @@ export default function Documents() {
                               type="button"
                               className="bt"
                               style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px' }}
-                              onClick={() => setEditSopTarget({ sop: s, revision: activeRevId ? rev : null })}
+                              onClick={() => setEditSopRef({ sopId: s.id, revisionId: activeRevId || null })}
                             >
                               Edit Draft
                             </button>
@@ -473,7 +513,7 @@ export default function Documents() {
                               type="button"
                               className="bt"
                               style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                              onClick={() => setRejectSopTarget({ ...s, _revisionId: activeRevId, _targetVersion: activeDraft.version, _contentRev: activeDraft.content_rev })}
+                              onClick={() => setRejectSopRef({ sopId: s.id, revisionId: activeRevId || null })}
                             >
                               Reject
                             </button>
@@ -520,7 +560,7 @@ export default function Documents() {
       )}
 
       {viewSop && (
-        <Modal title={`${viewSop.sop_code} (v${viewSop.version}) — ${viewSop.title}`} onClose={() => setViewSop(null)}>
+        <Modal title={`${viewSop.sop_code} (v${viewSop.version}) — ${viewSop.title}`} onClose={() => setViewSopId(null)}>
           <div className="stack" style={{ gap: '12px' }}>
             <div style={{ background: 'var(--subtle)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px' }}>
               <div>
@@ -615,8 +655,8 @@ export default function Documents() {
                   className="bt"
                   onClick={() => {
                     const rev = viewSop.pending_revision?.status === 'draft' ? viewSop.pending_revision : null
-                    setEditSopTarget({ sop: viewSop, revision: rev })
-                    setViewSop(null)
+                    setEditSopRef({ sopId: viewSop.id, revisionId: rev?.id || null })
+                    setViewSopId(null)
                   }}
                 >
                   {viewSop.pending_revision?.status === 'draft'
@@ -644,49 +684,49 @@ export default function Documents() {
                       type="button"
                       className="bt"
                       style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                      onClick={() => setRejectSopTarget({ ...viewSop, _revisionId: revId, _targetVersion: draftObj.version, _contentRev: draftObj.content_rev })}
+                      onClick={() => setRejectSopRef({ sopId: viewSop.id, revisionId: revId || null })}
                     >
                       {revId ? `Reject Revision v${draftObj.version}` : 'Reject SOP'}
                     </button>
                   </>
                 )
               })()}
-              <button type="button" className="bt" onClick={() => setViewSop(null)}>Close</button>
+              <button type="button" className="bt" onClick={() => setViewSopId(null)}>Close</button>
             </div>
           </div>
         </Modal>
       )}
       {approveSopTarget && (
         <Part11SignModal
-          title={`Approve Controlled SOP — ${approveSopTarget.sop_code}`}
-          subtitle={`Sign to approve ${approveSopTarget.sop_code} (v${approveSopTarget._targetVersion || approveSopTarget.version || '1.0'}) for plant use.`}
-          defaultMeaning={`Approved controlled SOP ${approveSopTarget.sop_code}`}
+          title={`Approve Controlled SOP — ${approveSopTarget.sop.sop_code}`}
+          subtitle={`Sign to approve ${approveSopTarget.sop.sop_code} (v${approveSopTarget.targetVersion || approveSopTarget.sop.version || '1.0'}) for plant use.`}
+          defaultMeaning={`Approved controlled SOP ${approveSopTarget.sop.sop_code}`}
           submitLabel="Approve & Sign SOP"
           busy={approvingSop}
           onConfirm={async (sigPayload) => {
             setApprovingSop(true)
             try {
               const payload = { ...sigPayload }
-              if (approveSopTarget._revisionId) payload.revision_id = approveSopTarget._revisionId
-              if (approveSopTarget._contentRev != null) payload.content_rev = approveSopTarget._contentRev
-              await executeSopAction(approveSopTarget.id, 'approve', payload)
+              if (approveSopTarget.revisionId) payload.revision_id = approveSopTarget.revisionId
+              if (approveSopTarget.contentRev != null) payload.content_rev = approveSopTarget.contentRev
+              await executeSopAction(approveSopTarget.sop.id, 'approve', payload)
             } finally {
               setApprovingSop(false)
             }
           }}
-          onClose={() => setApproveSopTarget(null)}
+          onClose={() => setApproveSopRef(null)}
         />
       )}
       {rejectSopTarget && (
         <RejectSopModal
-          sop={rejectSopTarget}
-          onClose={() => setRejectSopTarget(null)}
+          sop={{ ...rejectSopTarget.sop, _targetVersion: rejectSopTarget.targetVersion }}
+          onClose={() => setRejectSopRef(null)}
           onConfirm={async (reason) => {
             const payload = { reason }
-            if (rejectSopTarget._revisionId) payload.revision_id = rejectSopTarget._revisionId
-            if (rejectSopTarget._contentRev != null) payload.content_rev = rejectSopTarget._contentRev
-            await executeSopAction(rejectSopTarget.id, 'reject', payload)
-            setRejectSopTarget(null)
+            if (rejectSopTarget.revisionId) payload.revision_id = rejectSopTarget.revisionId
+            if (rejectSopTarget.contentRev != null) payload.content_rev = rejectSopTarget.contentRev
+            await executeSopAction(rejectSopTarget.sop.id, 'reject', payload)
+            setRejectSopRef(null)
           }}
         />
       )}
@@ -695,10 +735,10 @@ export default function Documents() {
           sop={editSopTarget.sop}
           revision={editSopTarget.revision}
           assets={assets || []}
-          onClose={() => setEditSopTarget(null)}
+          onClose={() => setEditSopRef(null)}
           onSaved={() => {
             const ver = editSopTarget.revision ? editSopTarget.revision.version : editSopTarget.sop.version
-            setEditSopTarget(null)
+            setEditSopRef(null)
             reloadAll()
             toast(`Saved draft SOP v${ver}.`, 'ok')
           }}
