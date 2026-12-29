@@ -9684,21 +9684,30 @@ class UserUpdateIn(BaseModel):
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
     clean_email = body.email.strip().lower()
+    if not clean_email:
+        raise HTTPException(422, "Email address is required.")
     existing = db.scalar(select(m.User).where(func.lower(m.User.email) == clean_email))
     if existing:
         raise HTTPException(409, "User email already registered.")
 
-    clean_username = body.username.strip() if body.username else None
+    clean_username = (body.username or "").strip() or None
     if clean_username:
         existing_u = db.scalar(select(m.User).where(func.lower(m.User.username) == clean_username.lower()))
         if existing_u:
             raise HTTPException(409, "Username already registered.")
 
+    clean_role = (body.role or "").strip()
+    if not clean_role:
+        raise HTTPException(422, "Role is required.")
+
     valid_pw = validate_new_password_strength(body.password)
-    name = (body.full_name or body.name or clean_username or clean_email.split("@")[0]).strip()
-    full_name = (body.full_name or body.name or name).strip()
+    raw_full = (body.full_name or "").strip()
+    raw_name = (body.name or "").strip()
+    name = raw_full or raw_name or clean_username or clean_email.split("@")[0]
+    full_name = raw_full or raw_name or name
     org_id = resolve_create_org(user, body.organization_id)
     site_id = body.site_id if (body.site_id and is_admin_user(user)) else getattr(user, "site_id", None)
+    clean_status = body.status if body.status in ("active", "inactive") else "active"
     now = _db.utcnow()
 
     new_u = m.User(
@@ -9707,21 +9716,22 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         username=clean_username,
         email=clean_email,
         password_hash=hash_password(valid_pw),
-        role=body.role,
+        role=clean_role,
         organization_id=org_id,
         site_id=site_id,
         locations=body.locations or [],
         units=body.units or [],
         departments=body.departments or [],
-        status=body.status or "active",
-        contractor_company=body.contractor_company.strip(),
-        phone=body.phone.strip(),
+        status=clean_status,
+        contractor_company=(body.contractor_company or "").strip(),
+        phone=(body.phone or "").strip(),
         must_reset_password=True,
         password_changed_at=now,
         last_activity_at=now,
     )
     db.add(new_u)
-    audit(db, user, "create_user", "user", None, f"Created {new_u.name} ({new_u.role})", organization_id=org_id)
+    db.flush()
+    audit(db, user, "create_user", "user", new_u.id, f"Created {new_u.name} ({new_u.role})", organization_id=org_id)
     db.commit()
     db.refresh(new_u)
     return {
@@ -9854,6 +9864,7 @@ def admin_toggle_user_status(
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(
     user_id: int,
+    permanent: bool = False,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
@@ -9882,36 +9893,11 @@ def admin_delete_user(
         or db.scalar(select(m.WorkOrderAssignment.id).where(m.WorkOrderAssignment.user_id == uid).limit(1))
     )
 
-    if has_wo_history:
-        target.status = "inactive"
-        audit(
-            db,
-            user,
-            "archive_user",
-            "user",
-            target.id,
-            f"Deactivated user {name} ({email}) with historical work order records.",
-        )
-        db.commit()
-        return {
-            "message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history."
-        }
-
-    actor_names = {n for n in (target.name, getattr(target, "full_name", None), target.email) if n}
-    has_compliance_history = bool(
+    has_esig_history = bool(
         db.scalar(select(m.ElectronicSignature.id).where(m.ElectronicSignature.signer_user_id == uid).limit(1))
-        or (
-            actor_names
-            and db.scalar(
-                select(m.AuditLog.id)
-                .where(
-                    m.AuditLog.organization_id == target.organization_id,
-                    m.AuditLog.user_name.in_(list(actor_names)),
-                )
-                .limit(1)
-            )
-        )
-        or db.scalar(select(m.Transfer.id).where(or_(m.Transfer.requested_by == uid, m.Transfer.decided_by == uid)).limit(1))
+    )
+    has_request_history = bool(
+        db.scalar(select(m.Transfer.id).where(or_(m.Transfer.requested_by == uid, m.Transfer.decided_by == uid)).limit(1))
         or db.scalar(
             select(m.PurchaseRequest.id)
             .where(or_(m.PurchaseRequest.requested_by == uid, m.PurchaseRequest.approved_by == uid))
@@ -9923,36 +9909,94 @@ def admin_delete_user(
             .limit(1)
         )
     )
-
-    if has_compliance_history:
-        target.status = "inactive"
-        audit(
-            db,
-            user,
-            "archive_user",
-            "user",
-            target.id,
-            f"Deactivated user {name} ({email}) to preserve compliance and audit records.",
+    actor_names = {n for n in (target.name, getattr(target, "full_name", None), target.email) if n}
+    has_audit_history = bool(
+        actor_names
+        and db.scalar(
+            select(m.AuditLog.id)
+            .where(
+                m.AuditLog.organization_id == target.organization_id,
+                m.AuditLog.user_name.in_(list(actor_names)),
+            )
+            .limit(1)
         )
-        db.commit()
-        return {
-            "message": f"User '{name}' has compliance or audit records and has been deactivated/archived to preserve audit history."
-        }
+    )
+
+    if permanent:
+        if has_esig_history:
+            raise HTTPException(
+                409,
+                f"Cannot permanently delete '{name}' because this user has signed 21 CFR Part 11 electronic signature records. Keep the account deactivated/archived to preserve compliance.",
+            )
+        if has_wo_history or has_request_history:
+            raise HTTPException(
+                409,
+                f"Cannot permanently delete '{name}' because this user owns historical work orders, transfers, purchase requests, or maintenance requests. Keep the account deactivated/archived to preserve audit integrity.",
+            )
+    else:
+        if has_wo_history:
+            target.status = "inactive"
+            audit(
+                db,
+                user,
+                "archive_user",
+                "user",
+                target.id,
+                f"Deactivated user {name} ({email}) with historical work order records.",
+            )
+            db.commit()
+            return {
+                "archived": True,
+                "message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history.",
+            }
+
+        if has_esig_history or has_request_history or has_audit_history:
+            target.status = "inactive"
+            audit(
+                db,
+                user,
+                "archive_user",
+                "user",
+                target.id,
+                f"Deactivated user {name} ({email}) to preserve compliance and audit records.",
+            )
+            db.commit()
+            return {
+                "archived": True,
+                "message": f"User '{name}' has compliance or audit records and has been deactivated/archived to preserve audit history.",
+            }
 
     try:
-        # Clear non-historical assignments & remove purely derived per-user rows
+        # Clear nullable references & remove derived per-user rows
         db.execute(update(m.Job).where(m.Job.assigned_to == uid).values(assigned_to=None))
         db.execute(update(m.Job).where(m.Job.contractor_id == uid).values(contractor_id=None))
+        db.execute(update(m.Job).where(m.Job.assigned_by_id == uid).values(assigned_by_id=None))
         db.execute(update(m.MaintenancePlan).where(m.MaintenancePlan.assigned_to == uid).values(assigned_to=None))
+        db.execute(update(m.SOPDocument).where(m.SOPDocument.author_id == uid).values(author_id=None))
+        db.execute(update(m.SOPDocument).where(m.SOPDocument.last_edited_by_id == uid).values(last_edited_by_id=None))
+        db.execute(update(m.SOPRevision).where(m.SOPRevision.author_id == uid).values(author_id=None))
+        db.execute(update(m.SOPRevision).where(m.SOPRevision.last_edited_by_id == uid).values(last_edited_by_id=None))
+        db.execute(update(m.ReportSchedule).where(m.ReportSchedule.created_by == uid).values(created_by=None))
+        db.execute(delete(m.SOPContributor).where(m.SOPContributor.user_id == uid))
         db.execute(delete(m.TechnicianProfile).where(m.TechnicianProfile.user_id == uid))
         db.execute(delete(m.Notification).where(m.Notification.user_id == uid))
         db.execute(delete(m.IdempotencyKey).where(m.IdempotencyKey.user_id == uid))
         db.execute(delete(m.PasswordHistory).where(m.PasswordHistory.user_id == uid))
 
-        audit(db, user, "delete_user", "user", target.id, f"Deleted user account {name} ({email})")
+        audit(
+            db,
+            user,
+            "delete_user",
+            "user",
+            target.id,
+            f"Permanently deleted user account {name} ({email})" if permanent else f"Deleted user account {name} ({email})",
+        )
         db.delete(target)
         db.commit()
-        return {"message": f"User '{name}' deleted successfully."}
+        return {
+            "archived": False,
+            "message": f"User '{name}' permanently deleted." if permanent else f"User '{name}' deleted successfully.",
+        }
     except Exception as e:
         db.rollback()
         logger.exception("Failed to delete user_id=%s: %s", user_id, e)

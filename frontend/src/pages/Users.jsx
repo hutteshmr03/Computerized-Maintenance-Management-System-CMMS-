@@ -267,8 +267,10 @@ export default function Users() {
   // Modals
   const [showAddUserModal, setShowAddUserModal] = useState(false)
   const [editingUser, setEditingUser] = useState(null)
+  const [deletingUser, setDeletingUser] = useState(null)
   const [showRoleModal, setShowRoleModal] = useState(false)
   const [editingRole, setEditingRole] = useState(null)
+  const [deletingRole, setDeletingRole] = useState(null)
   const [showSiteModal, setShowSiteModal] = useState(false)
   const [editingSite, setEditingSite] = useState(null)
 
@@ -348,35 +350,16 @@ export default function Users() {
     }
   }
 
-  const handleDeleteUser = async (targetUser) => {
+  const handleDeleteUser = (targetUser) => {
     if (targetUser.id === user?.id) {
       toast('You cannot delete your own account.', 'bad')
       return
     }
-    const name = targetUser.full_name || targetUser.name
-    if (!window.confirm(`Are you sure you want to delete user "${name}" (${targetUser.email})?`)) {
-      return
-    }
-    try {
-      const res = await api.delete(`/api/admin/users/${targetUser.id}`)
-      toast(res.message || `User "${name}" deleted successfully.`, 'ok')
-      loadData()
-    } catch (err) {
-      toast(err.message || 'Failed to delete user', 'bad')
-    }
+    setDeletingUser(targetUser)
   }
 
-  const handleDeleteRole = async (role) => {
-    if (!window.confirm(`Are you sure you want to delete custom role "${role.display_name}"?`)) {
-      return
-    }
-    try {
-      await api.delete(`/api/roles/${role.id}`)
-      toast(`Role "${role.display_name}" deleted.`, 'ok')
-      loadData()
-    } catch (err) {
-      toast(err.message || 'Failed to delete role', 'bad')
-    }
+  const handleDeleteRole = (role) => {
+    setDeletingRole(role)
   }
 
   const handleGdprExport = async (targetUser) => {
@@ -1123,6 +1106,20 @@ export default function Users() {
         />
       )}
 
+      {/* DELETE USER CONFIRMATION MODAL */}
+      {deletingUser && (
+        <DeleteUserModal
+          targetUser={deletingUser}
+          roleLabel={allRolesList.find((r) => r.id === deletingUser.role)?.label || deletingUser.role}
+          onClose={() => setDeletingUser(null)}
+          onDone={(msg) => {
+            setDeletingUser(null)
+            loadData()
+            toast(msg, 'ok')
+          }}
+        />
+      )}
+
       {/* CREATE / EDIT ROLE MODAL */}
       {showRoleModal && (
         <RoleModal
@@ -1137,6 +1134,19 @@ export default function Users() {
             setEditingRole(null)
             loadData()
             toast(editingRole ? 'Role updated successfully.' : 'Custom role created successfully.', 'ok')
+          }}
+        />
+      )}
+
+      {/* DELETE ROLE CONFIRMATION MODAL */}
+      {deletingRole && (
+        <DeleteRoleModal
+          role={deletingRole}
+          onClose={() => setDeletingRole(null)}
+          onDeleted={(msg) => {
+            setDeletingRole(null)
+            loadData()
+            toast(msg, 'ok')
           }}
         />
       )}
@@ -1403,7 +1413,7 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
         </div>
 
         <div className="modal-body">
-        <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
+        <form onSubmit={handleSubmit} autoComplete="off" className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
           {/* Row 1 (two columns side by side): Username * | Full Name * */}
@@ -1978,7 +1988,7 @@ function RoleModal({ role, privilegeGroups, onClose, onSaved }) {
         </div>
 
         <div className="modal-body">
-        <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
+        <form onSubmit={handleSubmit} autoComplete="off" className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
           {/* Role Name * */}
@@ -2256,7 +2266,7 @@ function SiteModal({ site, organizations, onClose, onSaved }) {
         </div>
 
         <div className="modal-body">
-        <form onSubmit={handleSubmit} className="stack" style={{ gap: '12px' }}>
+        <form onSubmit={handleSubmit} autoComplete="off" className="stack" style={{ gap: '12px' }}>
           <ErrorNote error={err} />
 
           {/* Row 1: Code * | Organization * */}
@@ -2405,6 +2415,254 @@ function SiteModal({ site, organizations, onClose, onSaved }) {
             </button>
           </div>
         </form>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ----------------------------------------------------
+   DELETE USER CONFIRMATION MODAL
+---------------------------------------------------- */
+function DeleteUserModal({ targetUser, roleLabel, onClose, onDone }) {
+  const displayName = targetUser.full_name || targetUser.name
+  const isAlreadyInactive = targetUser.status === 'inactive'
+  const [permanent, setPermanent] = useState(isAlreadyInactive)
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    const handleKey = (e) => e.key === 'Escape' && !saving && onClose()
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [onClose, saving])
+
+  const executeDelete = async (forcePermanent) => {
+    setSaving(true)
+    setErr('')
+    try {
+      const qs = forcePermanent ? '?permanent=true' : ''
+      const res = await api.delete(`/api/admin/users/${targetUser.id}${qs}`)
+      onDone(
+        res?.message || (forcePermanent ? `User "${displayName}" permanently deleted.` : `User "${displayName}" deleted successfully.`),
+        Boolean(res?.archived)
+      )
+    } catch (e) {
+      setErr(e.message || 'Failed to delete user')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="scrim" onClick={() => !saving && onClose()}>
+      <div
+        className="modal mb"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-user-modal-title"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: '480px' }}
+      >
+        <div className="modal-header">
+          <h3 id="delete-user-modal-title" style={{ margin: 0, fontSize: '15px', color: 'var(--red)' }}>
+            Delete User Account
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="stack" style={{ gap: '12px' }}>
+            <ErrorNote error={err} />
+
+            <p style={{ margin: 0, fontSize: '13.5px', lineHeight: 1.5, color: 'var(--tx)' }}>
+              Are you sure you want to remove <strong>{displayName}</strong>?
+            </p>
+
+            <div
+              style={{
+                background: 'var(--surface-soft)',
+                border: '1px solid var(--bd)',
+                borderRadius: '8px',
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                fontSize: '12.5px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <strong style={{ color: 'var(--tx)' }}>
+                  {displayName} {targetUser.username ? <span className="muted" style={{ fontWeight: 400 }}>@{targetUser.username}</span> : null}
+                </strong>
+                <span className={`b ${isAlreadyInactive ? 'g1' : 't'}`} style={{ fontSize: '11px' }}>
+                  {roleLabel}
+                </span>
+              </div>
+              <div className="muted" style={{ fontSize: '12px' }}>
+                {targetUser.email} &bull; Status: <strong>{isAlreadyInactive ? 'Inactive' : 'Active'}</strong>
+              </div>
+            </div>
+
+            <div
+              style={{
+                background: 'var(--tint-amber-bg)',
+                border: '1px solid var(--tint-amber-border)',
+                borderRadius: '8px',
+                padding: '9px 11px',
+                fontSize: '12px',
+                lineHeight: 1.45,
+                color: 'var(--tint-amber-dark)',
+              }}
+            >
+              By default, accounts with work orders, e-signatures, or audit logs are <strong>deactivated/archived</strong> to preserve 21 CFR Part 11 traceability.
+            </div>
+
+            <label
+              htmlFor="delete-user-permanent"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '8px',
+                margin: 0,
+                padding: '8px 10px',
+                borderRadius: '8px',
+                border: permanent ? '1px solid var(--tint-red-border-strong)' : '1px solid var(--bd)',
+                background: permanent ? 'var(--tint-red-soft)' : 'transparent',
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                id="delete-user-permanent"
+                type="checkbox"
+                checked={permanent}
+                onChange={(e) => {
+                  setPermanent(e.target.checked)
+                  setErr('')
+                }}
+                style={{ width: 'auto', marginTop: '2px', accentColor: 'var(--red)', cursor: 'pointer' }}
+              />
+              <span style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                <span style={{ fontSize: '12.5px', fontWeight: 600, color: permanent ? 'var(--tint-red-text)' : 'var(--tx)' }}>
+                  Permanently delete account (bypass audit-log archive)
+                </span>
+                <span className="muted" style={{ fontSize: '11.5px', lineHeight: 1.35, fontWeight: 400 }}>
+                  Removes login/profile completely so the email &amp; username can be reused. Blocked only if the user owns work orders, requests, or e-signatures.
+                </span>
+              </span>
+            </label>
+
+            <div className="r" style={{ marginTop: '4px', flexWrap: 'wrap' }}>
+              <button type="button" className="bt" onClick={onClose} disabled={saving}>
+                Cancel
+              </button>
+              {err && permanent && !isAlreadyInactive && (
+                <button
+                  type="button"
+                  className="bt"
+                  disabled={saving}
+                  onClick={() => executeDelete(false)}
+                >
+                  Deactivate Instead
+                </button>
+              )}
+              <button
+                type="button"
+                className="bt danger"
+                disabled={saving}
+                onClick={() => executeDelete(permanent)}
+              >
+                {saving ? 'Deleting…' : permanent ? 'Delete Permanently' : 'Delete / Archive User'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ----------------------------------------------------
+   DELETE ROLE CONFIRMATION MODAL
+---------------------------------------------------- */
+function DeleteRoleModal({ role, onClose, onDeleted }) {
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    const handleKey = (e) => e.key === 'Escape' && !saving && onClose()
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [onClose, saving])
+
+  const handleConfirm = async () => {
+    setSaving(true)
+    setErr('')
+    try {
+      await api.delete(`/api/roles/${role.id}`)
+      onDeleted(`Role "${role.display_name}" deleted.`)
+    } catch (e) {
+      setErr(e.message || 'Failed to delete role')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="scrim" onClick={() => !saving && onClose()}>
+      <div
+        className="modal mb"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-role-modal-title"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: '430px' }}
+      >
+        <div className="modal-header">
+          <h3 id="delete-role-modal-title" style={{ margin: 0, fontSize: '15px', color: 'var(--red)' }}>
+            Delete Custom Role
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            aria-label="Close"
+            title="Close"
+            style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="stack" style={{ gap: '12px' }}>
+            <ErrorNote error={err} />
+
+            <p style={{ margin: 0, fontSize: '13.5px', lineHeight: 1.5, color: 'var(--tx)' }}>
+              Are you sure you want to permanently delete custom role <strong>{role.display_name}</strong> (<code>{role.name}</code>)?
+            </p>
+            <p className="muted" style={{ margin: 0, fontSize: '12px', lineHeight: 1.4 }}>
+              Roles currently assigned to one or more users cannot be deleted until those users are reassigned.
+            </p>
+
+            <div className="r" style={{ marginTop: '4px' }}>
+              <button type="button" className="bt" onClick={onClose} disabled={saving}>
+                Cancel
+              </button>
+              <button type="button" className="bt danger" onClick={handleConfirm} disabled={saving}>
+                {saving ? 'Deleting…' : 'Delete Role'}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

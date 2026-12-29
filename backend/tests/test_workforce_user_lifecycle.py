@@ -325,3 +325,165 @@ def test_demo_seed_profiles_keep_sample_data(client):
     assert kiran["loto_certified"] is True
     assert kiran["hourly_rate"] == 750.0
     assert kiran["shift_id"] is not None
+
+
+def test_create_and_permanent_delete_user_with_audit_logs_and_reuse(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    tag = uuid.uuid4().hex[:6]
+    email = f"perm_{tag}@cmms.test"
+    username = f"perm_{tag}"
+    full_name = f"Perm User {tag}"
+
+    # Create user (also verify whitespace username becomes None cleanly when omitted)
+    res = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "username": f"  {username}  ",
+            "full_name": full_name,
+            "name": full_name,
+            "email": email,
+            "role": "quality_manager",
+            "password": "PermUserPass@123",
+            "locations": ["Plant A"],
+            "status": "active",
+        },
+    )
+    assert res.status_code == 201, res.text
+    uid = res.json()["id"]
+    assert res.json()["username"] == username
+
+    # Simulate user logging in once (writes a login AuditLog under user_name == full_name)
+    with SessionLocal() as db:
+        db.add(
+            m.AuditLog(
+                organization_id=1,
+                user_name=full_name,
+                action="login",
+                entity="user",
+                entity_id=uid,
+                detail=f"User {full_name} (quality_manager) logged in",
+            )
+        )
+        db.commit()
+
+    # Default DELETE archives the user because of AuditLog compliance rule
+    arch_res = client.delete(f"/api/admin/users/{uid}", headers=admin)
+    assert arch_res.status_code == 200, arch_res.text
+    assert arch_res.json().get("archived") is True
+    with SessionLocal() as db:
+        assert db.get(m.User, uid).status == "inactive"
+
+    # While archived, recreating the same email returns 409
+    dup_res = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "username": username,
+            "full_name": full_name,
+            "email": email,
+            "role": "quality_manager",
+            "password": "PermUserPass@123",
+        },
+    )
+    assert dup_res.status_code == 409
+
+    # Explicit permanent=true removes the user completely while preserving AuditLog text rows
+    perm_res = client.delete(f"/api/admin/users/{uid}?permanent=true", headers=admin)
+    assert perm_res.status_code == 200, perm_res.text
+    assert perm_res.json().get("archived") is False
+    assert "permanently deleted" in perm_res.json()["message"].lower()
+
+    with SessionLocal() as db:
+        assert db.get(m.User, uid) is None
+        logs = db.scalars(
+            select(m.AuditLog).where(m.AuditLog.organization_id == 1, m.AuditLog.user_name == full_name)
+        ).all()
+        assert len(logs) == 1
+
+    # Email and username can now be reused to create a fresh account
+    recreate_res = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "username": username,
+            "full_name": full_name,
+            "email": email,
+            "role": "quality_manager",
+            "password": "PermUserPass@123",
+        },
+    )
+    assert recreate_res.status_code == 201, recreate_res.text
+    new_uid = recreate_res.json()["id"]
+    assert client.delete(f"/api/admin/users/{new_uid}?permanent=true", headers=admin).status_code == 200
+
+
+def test_permanent_delete_blocked_for_immutable_esig_or_wo_ownership(client):
+    admin = login(client, "superadmin@cmms.test", "SuperAdmin@123")
+    asset_id = client.get("/api/assets", headers=admin).json()[0]["id"]
+    tag = uuid.uuid4().hex[:6]
+
+    # User who signed an ElectronicSignature cannot be permanently deleted (409)
+    sig_user = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "username": f"sig_blk_{tag}",
+            "full_name": f"Sig Blk {tag}",
+            "email": f"sig_blk_{tag}@cmms.test",
+            "role": "quality_manager",
+            "password": "SigBlkPass@123",
+        },
+    ).json()
+    with SessionLocal() as db:
+        db.add(
+            m.ElectronicSignature(
+                organization_id=1,
+                entity_type="sop_document",
+                entity_id=1,
+                action="sop_approve",
+                meaning="Approved SOP",
+                signer_user_id=sig_user["id"],
+                signer_name=sig_user["full_name"],
+                signer_email=sig_user["email"],
+                signer_role="quality_manager",
+                signature_hash=f"sig-{tag}",
+            )
+        )
+        db.commit()
+
+    r_sig = client.delete(f"/api/admin/users/{sig_user['id']}?permanent=true", headers=admin)
+    assert r_sig.status_code == 409, r_sig.text
+    assert "electronic signature" in r_sig.json()["detail"].lower()
+
+    # User who created a Work Order cannot be permanently deleted (409)
+    wo_user = client.post(
+        "/api/admin/users",
+        headers=admin,
+        json={
+            "username": f"wo_blk_{tag}",
+            "full_name": f"WO Blk {tag}",
+            "email": f"wo_blk_{tag}@cmms.test",
+            "role": "maintenance_engineer",
+            "password": "WoBlkPass@123",
+        },
+    ).json()
+    with SessionLocal() as db:
+        db.add(
+            m.Job(
+                organization_id=1,
+                site_id=1,
+                wo_number=f"WO-BLK-{tag.upper()}",
+                type="repair",
+                din_type="repair",
+                asset_id=asset_id,
+                title=f"Owned WO {tag}",
+                status="created",
+                created_by=wo_user["id"],
+            )
+        )
+        db.commit()
+
+    r_wo = client.delete(f"/api/admin/users/{wo_user['id']}?permanent=true", headers=admin)
+    assert r_wo.status_code == 409, r_wo.text
+    assert "work orders" in r_wo.json()["detail"].lower()
