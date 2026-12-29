@@ -490,7 +490,7 @@ export async function flushOfflineQueue(onProgress) {
   return { processed, failed, remaining: remaining.length, discardedOtherUser }
 }
 
-async function requestWithMeta(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
+async function requestWithMeta(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false, signal = undefined) {
   const headers = { ...extraHeaders }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -506,19 +506,24 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
     }
     if (!isForm) {
       enqueueOfflineAction({ method, url, body })
-      return { data: { _offlineQueued: true, message: 'Saved to offline sync queue.' }, total: null, truncated: false }
+      return { data: { _offlineQueued: true, message: 'Saved to offline sync queue.' }, total: null, invalidTotalHeader: false, truncated: false }
     }
   }
 
   let res
   try {
     const targetUrl = resolveUrl(url)
-    res = await fetch(targetUrl, {
+    const fetchOpts = {
       method,
       headers,
       body: body ? (isForm ? body : JSON.stringify(body)) : undefined,
-    })
-  } catch {
+    }
+    if (signal) fetchOpts.signal = signal
+    res = await fetch(targetUrl, fetchOpts)
+  } catch (fetchErr) {
+    if (signal?.aborted || fetchErr?.name === 'AbortError') {
+      throw fetchErr
+    }
     // Network failure while trying to request
     if (!skipQueue && method !== 'GET' && !isForm) {
       if (isSensitiveRequest(url, body)) {
@@ -528,7 +533,7 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
         throw sensErr
       }
       enqueueOfflineAction({ method, url, body })
-      return { data: { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }, total: null, truncated: false }
+      return { data: { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }, total: null, invalidTotalHeader: false, truncated: false }
     }
     // If GET failed, try returning cached copy
     if (method === 'GET') {
@@ -539,6 +544,7 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
           return {
             data: parsed,
             total: Array.isArray(parsed) ? parsed.length : null,
+            invalidTotalHeader: false,
             truncated: false,
           }
         }
@@ -590,9 +596,18 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
   }
 
   const rawTotal = res.headers?.get?.('X-Total-Count')
-  const parsedTotal = rawTotal != null && rawTotal !== '' && !Number.isNaN(Number(rawTotal)) ? Number(rawTotal) : null
+  let parsedTotal = null
+  let invalidTotalHeader = false
+  if (rawTotal != null && String(rawTotal).trim() !== '') {
+    const trimmedTotal = String(rawTotal).trim()
+    if (/^\d+$/.test(trimmedTotal)) {
+      parsedTotal = Number(trimmedTotal)
+    } else {
+      invalidTotalHeader = true
+    }
+  }
   const truncated = (res.headers?.get?.('X-Result-Truncated') || '').toLowerCase() === 'true'
-  return { data, total: parsedTotal, truncated }
+  return { data, total: parsedTotal, invalidTotalHeader, truncated }
 }
 
 async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
@@ -606,30 +621,142 @@ function appendQueryParams(url, params) {
   return qs ? `${url}${sep}${qs}` : url
 }
 
-async function getPage(url, { limit = 100, offset = 0 } = {}) {
+async function getPage(url, { limit = 100, offset = 0, signal } = {}) {
   const target = appendQueryParams(url, { limit: String(limit), offset: String(offset) })
-  const { data, total, truncated } = await requestWithMeta('GET', target)
-  const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : [])
+  const { data, total, invalidTotalHeader, truncated } = await requestWithMeta(
+    'GET', target, undefined, false, false, {}, false, signal
+  )
+  const isValidShape = Array.isArray(data) || (data && typeof data === 'object' && Array.isArray(data.items))
+  if (!isValidShape || invalidTotalHeader) {
+    throw new Error('Failed to load records: received malformed paginated response.')
+  }
+  const items = Array.isArray(data) ? data : data.items
+  const hasBodyTotal =
+    !Array.isArray(data) &&
+    Object.prototype.hasOwnProperty.call(data, 'total') &&
+    data.total !== undefined
+  if (hasBodyTotal && (!Number.isInteger(data.total) || data.total < 0)) {
+    throw new Error('Failed to load records: invalid pagination total from server.')
+  }
+  const resolvedTotal = total ?? (hasBodyTotal ? data.total : null)
   return {
     data,
     items,
-    total: total ?? items.length,
+    total: resolvedTotal ?? items.length,
+    hasTotal: resolvedTotal !== null,
     truncated,
   }
 }
 
-async function getAll(url, { pageSize = 1000, maxPages = 25 } = {}) {
+function recordIdentityKey(item, idxFallback) {
+  if (item && typeof item === 'object') {
+    if (item.id !== undefined && item.id !== null) return `id:${String(item.id)}`
+    if (item.uuid !== undefined && item.uuid !== null) return `uuid:${String(item.uuid)}`
+    if (item.code !== undefined && item.code !== null && item.name !== undefined) {
+      return `code:${String(item.code)}:${String(item.name)}`
+    }
+  }
+  try {
+    return `raw:${JSON.stringify(item)}`
+  } catch {
+    return `idx:${idxFallback}`
+  }
+}
+
+async function getAll(url, { pageSize = 1000, maxPages = null, signal } = {}) {
+  const effectivePageSize = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : 1000
+  const effectiveMaxPages = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : null
+  const startUserId = getCurrentUserId()
+  const startGen = getSessionGeneration()
+
+  const assertActiveSession = () => {
+    if (signal?.aborted) {
+      const abortErr = typeof DOMException !== 'undefined'
+        ? new DOMException('The operation was aborted.', 'AbortError')
+        : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+      throw abortErr
+    }
+    if (getSessionGeneration() !== startGen || getCurrentUserId() !== startUserId) {
+      const err = new Error('Session changed while loading records. Please try again.')
+      err.sessionChanged = true
+      throw err
+    }
+  }
+
   let offset = 0
   const allItems = []
-  for (let page = 0; page < maxPages; page++) {
-    const { items, total, truncated } = await getPage(url, { limit: pageSize, offset })
-    allItems.push(...items)
-    if (!items.length || (!truncated && allItems.length >= total) || items.length < pageSize) {
-      break
+  const seenKeys = new Set()
+  let expectedTotal = null
+  let prevPageSignature = null
+  let pageCount = 0
+
+  try {
+    while (true) {
+      assertActiveSession()
+      if (effectiveMaxPages !== null && pageCount >= effectiveMaxPages) {
+        throw new Error('Incomplete dataset retrieved: pagination limit reached before all records were loaded.')
+      }
+
+      const { items, total, hasTotal, truncated } = await getPage(url, {
+        limit: effectivePageSize,
+        offset,
+        signal,
+      })
+      assertActiveSession()
+      pageCount += 1
+
+      if (!hasTotal) {
+        throw new Error('Failed to load complete dataset: missing server pagination metadata.')
+      }
+      if (expectedTotal === null) {
+        expectedTotal = total
+      } else if (total !== expectedTotal) {
+        throw new Error(`Pagination failed: inconsistent server total (${expectedTotal} vs ${total}).`)
+      }
+
+      if (items.length === 0) {
+        if (allItems.length < expectedTotal) {
+          throw new Error(`Incomplete dataset retrieved: expected ${expectedTotal} records, got ${allItems.length}.`)
+        }
+        break
+      }
+
+      const pageKeys = items.map((item, idx) => recordIdentityKey(item, offset + idx))
+      const pageSignature = pageKeys.join('|')
+      if (prevPageSignature !== null && pageSignature === prevPageSignature) {
+        throw new Error('Pagination stalled: server returned repeated page data.')
+      }
+
+      let added = 0
+      for (let i = 0; i < items.length; i++) {
+        const key = pageKeys[i]
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key)
+          allItems.push(items[i])
+          added += 1
+        }
+      }
+      if (added === 0) {
+        throw new Error('Pagination stalled: server returned duplicate records without progress.')
+      }
+      if (allItems.length > expectedTotal) {
+        throw new Error(`Pagination failed: received more unique records (${allItems.length}) than total (${expectedTotal}).`)
+      }
+
+      prevPageSignature = pageSignature
+      offset += items.length
+
+      if (!truncated && allItems.length >= expectedTotal) {
+        break
+      }
     }
-    offset += items.length
+    return allItems
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      emitToast(err?.message || 'Failed to load all records.', 'bad')
+    }
+    throw err
   }
-  return allItems
 }
 
 export const api = {

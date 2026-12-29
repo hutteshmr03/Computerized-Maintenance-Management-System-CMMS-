@@ -89,6 +89,69 @@ test('Users page uses styled delete modals (no browser confirm) and supports per
   await expect(page.locator('.toast', { hasText: `Role "${roleName}" deleted.` })).toBeVisible({ timeout: 10000 })
   await expect(page.locator('tr', { hasText: roleSlug })).toHaveCount(0)
 
+  // 4. Verify SOP contributor protection surfaces 409 inside DeleteUserModal + Deactivate Instead works
+  const sopEmail = `e2esop_${tag}@cmms.test`
+  const sopUserName = `E2E SOP Author ${tag}`
+  const sopCreateRes = await request.post('/api/admin/users', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: { username: `e2esop_${tag}`, full_name: sopUserName, name: sopUserName, email: sopEmail, role: 'maintenance_engineer', password: 'E2eUserPass@123' },
+  })
+  expect(sopCreateRes.ok()).toBe(true)
+  const loginSop = await (await request.post('/api/login', { data: { email: sopEmail, password: 'E2eUserPass@123' } })).json()
+  await request.post('/api/auth/reset-password', {
+    headers: { Authorization: `Bearer ${loginSop.token}` },
+    data: { current_password: 'E2eUserPass@123', new_password: 'E2eUserPass@456' },
+  })
+  const loginSop2 = await (await request.post('/api/login', { data: { email: sopEmail, password: 'E2eUserPass@456' } })).json()
+  await request.post('/api/sops', {
+    headers: { Authorization: `Bearer ${loginSop2.token}` },
+    data: { sop_code: `SOP-E2E-${tag}`, title: 'E2E Protected SOP', version: '1.0', procedure_steps: ['S1'] },
+  })
+
+  await page.getByRole('button', { name: /^Users \(/i }).click()
+  await page.reload({ waitUntil: 'networkidle' })
+  const sopRow = page.locator('tr', { hasText: sopEmail })
+  await expect(sopRow).toBeVisible()
+  await sopRow.getByRole('button', { name: `Delete user ${sopUserName}` }).click()
+  const sopDelModal = page.locator('.modal, [role="dialog"]').last()
+  await sopDelModal.locator('#delete-user-permanent').check()
+  await sopDelModal.getByRole('button', { name: 'Delete Permanently', exact: true }).click()
+  await expect(sopDelModal.locator('[role="alert"]')).toContainText(/sop/i)
+  await sopDelModal.getByRole('button', { name: 'Deactivate Instead', exact: true }).click()
+  await expect(sopRow).toContainText('Inactive')
+
   expect(nativeDialogSeen).toBe(false)
+  await ctx.close()
+})
+
+test('Dropdown getAll loads > 25,000 records cleanly without silent truncation', async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const page = await ctx.newPage()
+  await uiLogin(page, ADMIN)
+
+  let maxOffsetSeen = 0
+  await page.route('**/api/assets?**', async (route) => {
+    const u = new URL(route.request().url())
+    const offset = Number(u.searchParams.get('offset') || '0')
+    const limit = Number(u.searchParams.get('limit') || '1000')
+    if (offset > maxOffsetSeen) maxOffsetSeen = offset
+    const total = 26000
+    const end = Math.min(total, offset + limit)
+    const items = []
+    for (let i = offset; i < end; i++) {
+      items.push({ id: i + 1, code: `AST-${String(i + 1).padStart(5, '0')}`, name: `Machine ${i + 1}`, criticality: 'B', location: 'Plant A' })
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: { 'X-Total-Count': String(total), 'X-Result-Truncated': 'false' },
+      body: JSON.stringify(items),
+    })
+  })
+  await page.goto('/jobs/new', { waitUntil: 'networkidle' })
+  const optCount = await page.locator('select').first().locator('option').count()
+  expect(maxOffsetSeen).toBe(25000)
+  expect(optCount).toBe(26001)
+  await expect(page.locator('select').first().locator('option[value="26000"]')).toContainText('AST-26000')
   await ctx.close()
 })
