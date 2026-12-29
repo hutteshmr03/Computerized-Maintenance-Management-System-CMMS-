@@ -152,7 +152,11 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
         },
         excluded: ['WO-OUT-OLD', 'WO-OUT-FUT'],
         roundtripWo: 'WO-AM',
+        expectedLocalInput: '2026-12-28T09:00',
+        shiftedLocalInput: '2026-12-28T10:00',
         expectedSavedIso: '2026-12-28T03:30:00.000Z',
+        expectedShiftedStartIso: '2026-12-28T04:30:00.000Z',
+        expectedOriginalEndIso: '2026-12-28T05:30:00Z',
       },
       {
         label: 'UTC month-end + year-end midnight boundary',
@@ -176,7 +180,11 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
         },
         excluded: [],
         roundtripWo: 'WO-JAN1',
+        expectedLocalInput: '2027-01-01T09:00',
+        shiftedLocalInput: '2027-01-01T10:00',
         expectedSavedIso: '2027-01-01T09:00:00.000Z',
+        expectedShiftedStartIso: '2027-01-01T10:00:00.000Z',
+        expectedOriginalEndIso: '2027-01-01T11:00:00Z',
       },
       {
         label: 'America/New_York DST spring-forward day positioning',
@@ -196,7 +204,11 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
         },
         excluded: [],
         roundtripWo: 'WO-DST',
+        expectedLocalInput: '2026-03-09T08:00',
+        shiftedLocalInput: '2026-03-09T09:00',
         expectedSavedIso: '2026-03-09T12:00:00.000Z',
+        expectedShiftedStartIso: '2026-03-09T13:00:00.000Z',
+        expectedOriginalEndIso: '2026-03-09T14:00:00Z',
       },
     ]
 
@@ -206,13 +218,36 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
       await page.clock.install({ time: new Date(sc.fixedNowIso) })
       await seedBrowserSession(page, auth)
 
-      let lastReschedulePayload = null
+      let mockJobs = sc.jobs.map((j) => ({ ...j }))
+      const reschedulePayloads = []
       await page.route('**/api/jobs/gantt', async (route) => {
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(sc.jobs) })
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockJobs) })
       })
       await page.route('**/api/jobs/*/reschedule', async (route) => {
-        lastReschedulePayload = JSON.parse(route.request().postData() || '{}')
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: 901, status: 'created' }) })
+        const urlParts = route.request().url().split('/')
+        const jobId = Number(urlParts[urlParts.length - 2])
+        const body = JSON.parse(route.request().postData() || '{}')
+        reschedulePayloads.push(body)
+        mockJobs = mockJobs.map((j) => {
+          if (j.id !== jobId) return j
+          const origDurMs = new Date(j.end).getTime() - new Date(j.start).getTime()
+          const nextStart = body.scheduled_start || j.start
+          const nextEnd = body.scheduled_start
+            ? new Date(new Date(nextStart).getTime() + origDurMs).toISOString()
+            : j.end
+          return { ...j, start: nextStart, end: nextEnd }
+        })
+        const updated = mockJobs.find((j) => j.id === jobId)
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: jobId,
+            status: 'created',
+            scheduled_start: updated.start,
+            scheduled_end: updated.end,
+          }),
+        })
       })
 
       await page.goto('/gantt')
@@ -230,13 +265,35 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
         expect(gridCol, `${sc.label} ${woNum}`).toBe(expectedCol)
       }
 
-      // Open reschedule modal for roundtripWo and click Save Schedule without changing time -> preserves exact UTC ISO
+      // 1) Unchanged save omits scheduled_start & estimated_hours and preserves original timestamps
       const rtLink = page.locator('a', { hasText: sc.roundtripWo })
       await rtLink.locator('xpath=../../following-sibling::div[1]/div').click()
-      await expect(page.getByRole('button', { name: 'Save Schedule' })).toBeVisible()
+      const startInput = page.locator('.modal input[type="datetime-local"]')
+      await expect(startInput).toBeVisible()
+      await expect(startInput).toHaveValue(sc.expectedLocalInput)
       await page.getByRole('button', { name: 'Save Schedule' }).click()
-      await expect.poll(() => lastReschedulePayload).not.toBeNull()
-      expect(lastReschedulePayload.scheduled_start, sc.label).toBe(sc.expectedSavedIso)
+      await expect.poll(() => reschedulePayloads.length).toBe(1)
+      expect(reschedulePayloads[0], `${sc.label} unchanged payload omits untouched fields`).toEqual({})
+
+      const rtJobAfterUnchanged = mockJobs.find((j) => j.wo_number === sc.roundtripWo)
+      expect(new Date(rtJobAfterUnchanged.start).toISOString()).toBe(sc.expectedSavedIso)
+      expect(new Date(rtJobAfterUnchanged.end).toISOString()).toBe(new Date(sc.expectedOriginalEndIso).toISOString())
+
+      // 2) Changing ONLY start sends scheduled_start, omits estimated_hours, and preserves original duration
+      await rtLink.locator('xpath=../../following-sibling::div[1]/div').click()
+      await expect(startInput).toBeVisible()
+      await startInput.fill(sc.shiftedLocalInput)
+      await page.getByRole('button', { name: 'Save Schedule' }).click()
+      await expect.poll(() => reschedulePayloads.length).toBe(2)
+      expect(reschedulePayloads[1].scheduled_start, `${sc.label} shifted start`).toBe(sc.expectedShiftedStartIso)
+      expect(reschedulePayloads[1].estimated_hours, `${sc.label} unchanged duration omitted`).toBeUndefined()
+
+      const rtJobAfterShift = mockJobs.find((j) => j.wo_number === sc.roundtripWo)
+      const expectedOrigDurMs = new Date(sc.expectedOriginalEndIso).getTime() - new Date(sc.expectedSavedIso).getTime()
+      expect(
+        new Date(rtJobAfterShift.end).getTime() - new Date(rtJobAfterShift.start).getTime(),
+        `${sc.label} preserved duration`,
+      ).toBe(expectedOrigDurMs)
 
       await ctx.close()
     }
@@ -256,39 +313,127 @@ test.describe('Medium priority UI integrity checks (Issues 9, 10, 12, 13)', () =
     await page.getByRole('button', { name: 'Save Calibration' }).click()
     await expect(page.locator('.modal')).toContainText('Next due date must be later than the last calibrated date.')
 
-    // Issue 10: Transfers table shows immutable from -> to & Unknown fallback
-    await page.route('**/api/transfers', async (route) => {
+    // Issue 10: Paginated Transfers table shows immutable snapshots, Unknown fallback, auth checks, and full pages
+    const allTransfers = [
+      {
+        id: 501,
+        asset: { id: 1, code: 'AST-1', name: 'Forklift Hist', from: 'Bay Alpha' },
+        from_location: 'Bay Alpha',
+        to: 'Bay Beta',
+        status: 'approved',
+        reason: 'Completed historical move',
+        requested_by: 'Engineer',
+        requested_by_id: 4,
+        created_at: '2026-12-01T10:00:00',
+      },
+      {
+        id: 502,
+        asset: { id: 1, code: 'AST-1', name: 'Legacy Row', from: 'Unknown' },
+        from_location: 'Unknown',
+        to: 'Bay Gamma',
+        status: 'rejected',
+        reason: 'Legacy row',
+        requested_by: 'Engineer',
+        requested_by_id: 4,
+        created_at: '2026-11-01T10:00:00',
+      },
+      {
+        id: 503,
+        asset: { id: 1, code: 'AST-1', name: 'Self Requested Move', from: 'Bay Alpha' },
+        from_location: 'Bay Alpha',
+        to: 'Bay Beta',
+        status: 'pending',
+        reason: 'Self approval must be blocked',
+        requested_by: auth.user.name,
+        requested_by_id: auth.user.id,
+        created_at: '2026-12-02T10:00:00',
+      },
+      {
+        id: 504,
+        asset: { id: 1, code: 'AST-1', name: 'Peer Pending Move', from: 'Bay Beta' },
+        from_location: 'Bay Beta',
+        to: 'Bay Delta',
+        status: 'pending',
+        reason: 'Peer approval allowed',
+        requested_by: 'Engineer',
+        requested_by_id: 4,
+        created_at: '2026-12-03T10:00:00',
+      },
+    ]
+    for (let i = 0; i < 100; i++) {
+      allTransfers.push({
+        id: 600 + i,
+        asset: { id: 1, code: `AST-P-${i}`, name: `Filler Pump ${i}`, from: 'Bay Beta' },
+        from_location: 'Bay Beta',
+        to: 'Bay Delta',
+        status: 'approved',
+        reason: 'Filler transfer row',
+        requested_by: 'Engineer',
+        requested_by_id: 4,
+        created_at: '2026-10-01T08:00:00',
+      })
+    }
+    // Page 2 historical record with a destination name snapshot preserved even if location was later renamed
+    allTransfers.push({
+      id: 701,
+      asset: { id: 1, code: 'AST-HIST-2', name: 'Page 2 Historical Lathe', from: 'Historical Depot Old' },
+      from_location: 'Historical Depot Old',
+      to: 'Renamed Snapshot Bay',
+      status: 'approved',
+      reason: 'Historical page 2 snapshot',
+      requested_by: 'Engineer',
+      requested_by_id: 4,
+      created_at: '2026-09-01T08:00:00',
+    })
+
+    const requestedQueries = []
+    await page.route('**/api/locations', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify([
-          {
-            id: 501,
-            asset: { id: 1, code: 'AST-1', name: 'Forklift Hist', from: 'Bay Alpha' },
-            from_location: 'Bay Alpha',
-            to: 'Bay Beta',
-            status: 'approved',
-            reason: 'Completed historical move',
-            requested_by: 'Engineer',
-            requested_by_id: 4,
-            created_at: '2026-12-01T10:00:00',
-          },
-          {
-            id: 502,
-            asset: { id: 1, code: 'AST-1', name: 'Legacy Row', from: 'Unknown' },
-            from_location: 'Unknown',
-            to: 'Bay Gamma',
-            status: 'rejected',
-            reason: 'Legacy row',
-            requested_by: 'Engineer',
-            requested_by_id: 4,
-            created_at: '2026-11-01T10:00:00',
-          },
+          { id: 1, name: 'Current Renamed Facility Bay', site_id: 1, site_name: 'Main Plant' },
         ]),
       })
     })
+    await page.route('**/api/transfers*', async (route) => {
+      const url = new URL(route.request().url())
+      const limit = Math.max(1, Number(url.searchParams.get('limit') || '100'))
+      const offset = Math.max(0, Number(url.searchParams.get('offset') || '0'))
+      requestedQueries.push({ limit, offset })
+      const pageItems = allTransfers.slice(offset, offset + limit)
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-total-count': String(allTransfers.length),
+          'access-control-expose-headers': 'X-Total-Count',
+        },
+        body: JSON.stringify(pageItems),
+      })
+    })
+
     await page.goto('/transfers')
+    await expect.poll(() => requestedQueries.length).toBeGreaterThanOrEqual(1)
+    expect(requestedQueries[0]).toEqual({ limit: 100, offset: 0 })
+
     await expect(page.locator('table')).toContainText('Bay Alpha to Bay Beta')
     await expect(page.locator('table')).toContainText('Unknown to Bay Gamma')
+    await expect(page.getByText(`Showing 1–100 of ${allTransfers.length} transfers`)).toBeVisible()
+
+    // Separation of duties in Transfers UI: self-requested row hides Approve/Reject; peer row shows them
+    const selfRow = page.locator('tbody tr', { hasText: 'Self Requested Move' })
+    await expect(selfRow.getByRole('button', { name: 'Approve' })).toHaveCount(0)
+    await expect(selfRow.getByRole('button', { name: 'Reject' })).toHaveCount(0)
+
+    const peerRow = page.locator('tbody tr', { hasText: 'Peer Pending Move' })
+    await expect(peerRow.getByRole('button', { name: 'Approve' })).toBeVisible()
+    await expect(peerRow.getByRole('button', { name: 'Reject' })).toBeVisible()
+
+    // Page 2 loads historical records and preserves historical destination name snapshot
+    await page.getByRole('button', { name: /Next/i }).click()
+    await expect.poll(() => requestedQueries.some((q) => q.offset === 100)).toBeTruthy()
+    await expect(page.getByText(`Showing 101–${allTransfers.length} of ${allTransfers.length} transfers`)).toBeVisible()
+    await expect(page.locator('table')).toContainText('Historical Depot Old to Renamed Snapshot Bay')
   })
 })
