@@ -247,6 +247,9 @@ PERMISSIONS = {
     "contractor": {"job.view", "job.work", "job.loto_sign"},
 }
 
+SYSTEM_BUILTIN_ROLES = frozenset(PERMISSIONS.keys())
+PRIVILEGED_ROLES = frozenset({"admin", "super_admin"})
+
 MENUS = {
     "admin": ["dashboard", "assets", "transfers", "jobs", "parts", "procurement", "reports", "audit", "calibration", "users", "security"],
     "super_admin": ["dashboard", "assets", "transfers", "jobs", "parts", "procurement", "reports", "audit", "calibration", "users", "security"],

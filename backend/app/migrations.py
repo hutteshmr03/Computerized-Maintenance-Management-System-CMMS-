@@ -90,6 +90,7 @@ def _run_schema_self_heal_with_engine(target_engine):
         ])
 
         add_missing_columns("custom_roles", [
+            ("organization_id", "INTEGER"),
             ("revoked_defaults", json_type),
         ])
         add_missing_columns("sop_documents", [

@@ -870,6 +870,7 @@ class Calibration(Base):
 class CustomRole(Base):
     __tablename__ = "custom_roles"
     id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
     name = Column(String(60), unique=True, nullable=False)
     display_name = Column(String(100), nullable=False)
     privileges = Column(JSON, nullable=False, default=list)

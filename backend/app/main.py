@@ -14,6 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -47,6 +48,8 @@ from .security import (
     PERMISSIONS,
     PRIVILEGE_ALIASES,
     PRIVILEGE_GROUPS,
+    PRIVILEGED_ROLES,
+    SYSTEM_BUILTIN_ROLES,
     PasswordResetRequiredException,
     assert_same_tenant,
     check_password_reuse,
@@ -5583,7 +5586,7 @@ def list_shifts(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code)
+    stmt = tenant_scope(select(m.Shift), m.Shift, user).order_by(m.Shift.code, m.Shift.id)
     shifts = paginate(stmt, db, response, limit, offset, endpoint="/api/shifts")
     profiles = db.scalars(
         tenant_scope(
@@ -9261,7 +9264,7 @@ def list_vendors(
     """SCR-048: Vendor Register."""
     ensure_vendors_seeded(db)
     db.commit()
-    stmt = tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code)
+    stmt = tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code, m.Vendor.id)
     vendors = paginate(stmt, db, response, limit, offset, endpoint="/api/vendors")
     contracts = db.scalars(tenant_scope(select(m.Contract), m.Contract, user)).all()
     return [
@@ -9355,7 +9358,7 @@ def list_contracts(
 ):
     ensure_vendors_seeded(db)
     db.commit()
-    stmt = tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user).order_by(m.Contract.end_date)
+    stmt = tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user).order_by(m.Contract.end_date, m.Contract.id)
     if contract_type and contract_type != "all":
         stmt = stmt.where(m.Contract.contract_type == contract_type)
     contracts = paginate(stmt, db, response, limit, offset, endpoint="/api/contracts")
@@ -9654,11 +9657,11 @@ class UserCreateIn(BaseModel):
     username: str | None = None
     email: str
     password: str
-    role: str
+    role: Any
     locations: list[str] = []
     units: list[str] = []
     departments: list[str] = []
-    status: str = "active"
+    status: Any = "active"
     contractor_company: str = ""
     phone: str = ""
     organization_id: int | None = None
@@ -9670,14 +9673,59 @@ class UserUpdateIn(BaseModel):
     full_name: str | None = None
     username: str | None = None
     email: str | None = None
-    role: str | None = None
+    role: Any = None
     password: str | None = None
     locations: list[str] | None = None
     units: list[str] | None = None
     departments: list[str] | None = None
-    status: str | None = None
+    status: Any = None
     contractor_company: str | None = None
     phone: str | None = None
+
+
+def _validate_exact_user_status(raw_status: object) -> str:
+    if type(raw_status) is not str or raw_status not in ("active", "inactive"):
+        raise HTTPException(422, "Account status must be exact string 'active' or 'inactive'.")
+    return raw_status
+
+
+def _validate_user_role_assignment(
+    db: Session,
+    acting_user: m.User,
+    raw_role: object,
+    target_org_id: int,
+) -> str:
+    if type(raw_role) is not str:
+        raise HTTPException(422, "Role must be a valid non-empty string.")
+    if not raw_role or raw_role != raw_role.strip():
+        raise HTTPException(422, "Role cannot be empty or contain leading/trailing whitespace.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,59}", raw_role):
+        raise HTTPException(422, f"Malformed role '{raw_role}'.")
+
+    clean_role = raw_role
+    is_builtin = clean_role in SYSTEM_BUILTIN_ROLES
+    cr = db.scalar(select(m.CustomRole).where(m.CustomRole.name == clean_role))
+    if not is_builtin and cr is None:
+        raise HTTPException(422, f"Invalid or nonexistent role '{clean_role}'.")
+
+    if not is_builtin and cr is not None and cr.organization_id is not None:
+        if int(cr.organization_id) != int(target_org_id):
+            if not is_admin_user(acting_user):
+                raise HTTPException(
+                    403,
+                    f"Not authorized to assign custom role '{clean_role}' from another organization.",
+                )
+            raise HTTPException(
+                422,
+                f"Custom role '{clean_role}' does not belong to the target organization.",
+            )
+
+    if not is_admin_user(acting_user):
+        cr_privs = set(cr.privileges or []) if cr is not None else set()
+        if clean_role in PRIVILEGED_ROLES or "*" in cr_privs or "user.manage" in cr_privs:
+            raise HTTPException(403, "Only an administrator may assign privileged roles.")
+
+    return clean_role
 
 
 @app.post("/api/users", status_code=201)
@@ -9696,18 +9744,19 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         if existing_u:
             raise HTTPException(409, "Username already registered.")
 
-    clean_role = (body.role or "").strip()
-    if not clean_role:
-        raise HTTPException(422, "Role is required.")
+    org_id = resolve_create_org(user, body.organization_id)
+    clean_role = _validate_user_role_assignment(db, user, body.role, org_id)
+    if "status" in body.model_fields_set:
+        clean_status = _validate_exact_user_status(body.status)
+    else:
+        clean_status = "active"
 
     valid_pw = validate_new_password_strength(body.password)
     raw_full = (body.full_name or "").strip()
     raw_name = (body.name or "").strip()
     name = raw_full or raw_name or clean_username or clean_email.split("@")[0]
     full_name = raw_full or raw_name or name
-    org_id = resolve_create_org(user, body.organization_id)
     site_id = body.site_id if (body.site_id and is_admin_user(user)) else getattr(user, "site_id", None)
-    clean_status = body.status if body.status in ("active", "inactive") else "active"
     now = _db.utcnow()
 
     new_u = m.User(
@@ -9758,6 +9807,20 @@ def admin_update_user(
     user: m.User = Depends(require("user.manage")),
 ):
     target = load_in_tenant(db, m.User, user_id, user)
+    if not is_admin_user(user) and target.role in PRIVILEGED_ROLES:
+        raise HTTPException(403, "Only an administrator may modify a privileged user account.")
+
+    if "role" in body.model_fields_set:
+        clean_role = _validate_user_role_assignment(db, user, body.role, int(target.organization_id or 1))
+    else:
+        clean_role = None
+
+    if "status" in body.model_fields_set:
+        clean_status = _validate_exact_user_status(body.status)
+        if target.id == user.id and clean_status == "inactive":
+            raise HTTPException(400, "You cannot deactivate your own account.")
+    else:
+        clean_status = None
 
     if body.email and body.email.strip():
         clean_email = body.email.strip().lower()
@@ -9780,8 +9843,8 @@ def admin_update_user(
         target.name = new_name
         target.full_name = (body.full_name or target.full_name or new_name).strip()
 
-    if body.role is not None and body.role.strip():
-        target.role = body.role.strip()
+    if clean_role is not None:
+        target.role = clean_role
 
     if body.password is not None and body.password.strip():
         new_pw = validate_new_password_strength(body.password)
@@ -9799,10 +9862,8 @@ def admin_update_user(
     if body.departments is not None:
         target.departments = body.departments
 
-    if body.status is not None and body.status in ("active", "inactive"):
-        if target.id == user.id and body.status == "inactive":
-            raise HTTPException(400, "You cannot deactivate your own account.")
-        target.status = body.status
+    if clean_status is not None:
+        target.status = clean_status
 
     if body.contractor_company is not None:
         target.contractor_company = body.contractor_company.strip()
@@ -9849,10 +9910,11 @@ def admin_toggle_user_status(
     target = load_in_tenant(db, m.User, user_id, user)
     if target.id == user.id:
         raise HTTPException(400, "You cannot change the status of your own account.")
+    if not is_admin_user(user) and target.role in PRIVILEGED_ROLES:
+        raise HTTPException(403, "Only an administrator may change the status of a privileged user account.")
 
-    req_status = body.get("status")
-    if req_status in ("active", "inactive"):
-        target.status = req_status
+    if "status" in body:
+        target.status = _validate_exact_user_status(body["status"])
     else:
         target.status = "inactive" if target.status == "active" else "active"
 
@@ -9868,9 +9930,12 @@ def admin_delete_user(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
-    target = load_in_tenant(db, m.User, user_id, user)
+    raw_target = db.scalar(select(m.User).where(m.User.id == user_id).with_for_update())
+    target = assert_same_tenant(user, raw_target)
     if target.id == user.id:
         raise HTTPException(400, "You cannot delete your own account.")
+    if not is_admin_user(user) and target.role in PRIVILEGED_ROLES:
+        raise HTTPException(403, "Only an administrator may delete a privileged user account.")
 
     clean_email = target.email.lower()
     if clean_email in ("superadmin@cmms.test", "admin@cmms.test") and target.role in ("admin", "super_admin"):
@@ -9910,6 +9975,51 @@ def admin_delete_user(
         )
     )
     actor_names = {n for n in (target.name, getattr(target, "full_name", None), target.email) if n}
+    has_sop_history = bool(
+        db.scalar(
+            select(m.SOPDocument.id)
+            .where(or_(m.SOPDocument.author_id == uid, m.SOPDocument.last_edited_by_id == uid))
+            .limit(1)
+        )
+        or db.scalar(
+            select(m.SOPRevision.id)
+            .where(or_(m.SOPRevision.author_id == uid, m.SOPRevision.last_edited_by_id == uid))
+            .limit(1)
+        )
+        or db.scalar(select(m.SOPContributor.id).where(m.SOPContributor.user_id == uid).limit(1))
+        or (
+            actor_names
+            and (
+                db.scalar(
+                    select(m.SOPDocument.id)
+                    .where(
+                        m.SOPDocument.organization_id == target.organization_id,
+                        or_(
+                            m.SOPDocument.approved_by.in_(list(actor_names)),
+                            m.SOPDocument.rejected_by.in_(list(actor_names)),
+                        ),
+                    )
+                    .limit(1)
+                )
+                or db.scalar(
+                    select(m.SOPRevision.id)
+                    .where(
+                        m.SOPRevision.organization_id == target.organization_id,
+                        m.SOPRevision.rejected_by.in_(list(actor_names)),
+                    )
+                    .limit(1)
+                )
+                or db.scalar(
+                    select(m.SOPVersion.id)
+                    .where(
+                        m.SOPVersion.organization_id == target.organization_id,
+                        m.SOPVersion.approved_by.in_(list(actor_names)),
+                    )
+                    .limit(1)
+                )
+            )
+        )
+    )
     has_audit_history = bool(
         actor_names
         and db.scalar(
@@ -9927,6 +10037,11 @@ def admin_delete_user(
             raise HTTPException(
                 409,
                 f"Cannot permanently delete '{name}' because this user has signed 21 CFR Part 11 electronic signature records. Keep the account deactivated/archived to preserve compliance.",
+            )
+        if has_sop_history:
+            raise HTTPException(
+                409,
+                f"Cannot permanently delete '{name}' because this user has SOP authoring, review, approval, or contributor history. Keep the account deactivated/archived to preserve controlled document records.",
             )
         if has_wo_history or has_request_history:
             raise HTTPException(
@@ -9950,7 +10065,7 @@ def admin_delete_user(
                 "message": f"User '{name}' has historical work order records and has been deactivated/archived to preserve audit history.",
             }
 
-        if has_esig_history or has_request_history or has_audit_history:
+        if has_esig_history or has_sop_history or has_request_history or has_audit_history:
             target.status = "inactive"
             audit(
                 db,
@@ -9967,17 +10082,12 @@ def admin_delete_user(
             }
 
     try:
-        # Clear nullable references & remove derived per-user rows
+        # Clear only non-protected nullable references & derived per-user rows
         db.execute(update(m.Job).where(m.Job.assigned_to == uid).values(assigned_to=None))
         db.execute(update(m.Job).where(m.Job.contractor_id == uid).values(contractor_id=None))
         db.execute(update(m.Job).where(m.Job.assigned_by_id == uid).values(assigned_by_id=None))
         db.execute(update(m.MaintenancePlan).where(m.MaintenancePlan.assigned_to == uid).values(assigned_to=None))
-        db.execute(update(m.SOPDocument).where(m.SOPDocument.author_id == uid).values(author_id=None))
-        db.execute(update(m.SOPDocument).where(m.SOPDocument.last_edited_by_id == uid).values(last_edited_by_id=None))
-        db.execute(update(m.SOPRevision).where(m.SOPRevision.author_id == uid).values(author_id=None))
-        db.execute(update(m.SOPRevision).where(m.SOPRevision.last_edited_by_id == uid).values(last_edited_by_id=None))
         db.execute(update(m.ReportSchedule).where(m.ReportSchedule.created_by == uid).values(created_by=None))
-        db.execute(delete(m.SOPContributor).where(m.SOPContributor.user_id == uid))
         db.execute(delete(m.TechnicianProfile).where(m.TechnicianProfile.user_id == uid))
         db.execute(delete(m.Notification).where(m.Notification.user_id == uid))
         db.execute(delete(m.IdempotencyKey).where(m.IdempotencyKey.user_id == uid))
@@ -9997,6 +10107,13 @@ def admin_delete_user(
             "archived": False,
             "message": f"User '{name}' permanently deleted." if permanent else f"User '{name}' deleted successfully.",
         }
+    except IntegrityError as e:
+        db.rollback()
+        logger.warning("Delete user blocked by concurrent FK reference for user_id=%s: %s", user_id, e)
+        raise HTTPException(
+            409,
+            f"Cannot permanently delete '{name}' because active or historical records reference this user. Deactivate/archive the account instead.",
+        )
     except Exception as e:
         db.rollback()
         logger.exception("Failed to delete user_id=%s: %s", user_id, e)
@@ -10055,13 +10172,18 @@ def list_custom_roles(db: Session = Depends(get_db), user: m.User = Depends(curr
     if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
     ensure_builtin_roles(db)
-    roles = db.scalars(select(m.CustomRole)).all()
+    stmt = select(m.CustomRole)
+    if not is_admin_user(user):
+        org_id = require_tenant_org_id(user)
+        stmt = stmt.where(or_(m.CustomRole.organization_id.is_(None), m.CustomRole.organization_id == org_id))
+    roles = db.scalars(stmt).all()
     canonical = [r["name"] for r in DEFAULT_BUILTIN_ROLES]
     order_map = {name: i for i, name in enumerate(canonical)}
     sorted_roles = sorted(roles, key=lambda r: (0 if r.name in order_map else 1, order_map.get(r.name, 999), r.name))
     return [
         {
             "id": r.id,
+            "organization_id": r.organization_id,
             "name": r.name,
             "display_name": r.display_name,
             "privileges": r.privileges or [],
@@ -10077,6 +10199,7 @@ class RoleCreateIn(BaseModel):
     name: str
     display_name: str
     privileges: list[str] = []
+    organization_id: int | None = None
 
 
 @app.post("/api/roles", status_code=201)
@@ -10084,29 +10207,39 @@ def create_custom_role(body: RoleCreateIn, db: Session = Depends(get_db), user: 
     if not _can_manage_roles(user, db):
         raise HTTPException(403, "Admin access required.")
 
-    clean_name = body.name.strip().lower().replace(" ", "_")
+    clean_name = (body.name or "").strip().lower().replace(" ", "_")
     if not clean_name:
         raise HTTPException(400, "Role name cannot be empty.")
-    if clean_name in m.VALID_ROLES or clean_name == "super_admin":
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,59}", clean_name):
+        raise HTTPException(422, f"Malformed role name '{clean_name}'.")
+    if clean_name in SYSTEM_BUILTIN_ROLES:
         raise HTTPException(400, "Cannot use a built-in role name. Edit the built-in role instead.")
+
+    privs = list(body.privileges or [])
+    if not is_admin_user(user) and ("*" in privs or "user.manage" in privs):
+        raise HTTPException(403, "Only an administrator may grant administrative privileges to a custom role.")
 
     existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == clean_name))
     if existing:
         raise HTTPException(409, "A role with this name already exists.")
 
+    org_id = resolve_create_org(user, body.organization_id)
     new_role = m.CustomRole(
+        organization_id=org_id,
         name=clean_name,
         display_name=body.display_name.strip() or clean_name,
-        privileges=body.privileges or [],
+        privileges=privs,
         created_by=user.name or user.email,
         created_at=utcnow(),
     )
     db.add(new_role)
-    audit(db, user, "create_role", "custom_role", None, f"Created custom role {new_role.name}")
+    db.flush()
+    audit(db, user, "create_role", "custom_role", new_role.id, f"Created custom role {new_role.name}", organization_id=org_id)
     db.commit()
     db.refresh(new_role)
     return {
         "id": new_role.id,
+        "organization_id": new_role.organization_id,
         "name": new_role.name,
         "display_name": new_role.display_name,
         "privileges": new_role.privileges,
@@ -10136,6 +10269,15 @@ def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(g
     if not role:
         raise HTTPException(404, "Role not found.")
 
+    is_builtin = role.name in m.VALID_ROLES or role.name in ("admin", "super_admin")
+    if not is_admin_user(user):
+        if is_builtin:
+            raise HTTPException(403, "Only an administrator may modify built-in system roles.")
+        if role.organization_id is not None and int(role.organization_id) != require_tenant_org_id(user):
+            raise HTTPException(404, "Role not found.")
+        if "*" in (body.privileges or []) or "user.manage" in (body.privileges or []):
+            raise HTTPException(403, "Only an administrator may grant administrative privileges.")
+
     if body.display_name:
         role.display_name = body.display_name.strip()
     role.privileges = body.privileges
@@ -10146,9 +10288,9 @@ def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(g
     audit(db, user, "update_role", "custom_role", role.id, f"Updated privileges for {role.name}")
     db.commit()
     db.refresh(role)
-    is_builtin = role.name in m.VALID_ROLES or role.name in ("admin", "super_admin")
     return {
         "id": role.id,
+        "organization_id": role.organization_id,
         "name": role.name,
         "display_name": role.display_name,
         "privileges": role.privileges,
@@ -10170,6 +10312,10 @@ def delete_custom_role(role_id: str, db: Session = Depends(get_db), user: m.User
 
     if not role:
         raise HTTPException(404, "Role not found.")
+
+    if not is_admin_user(user) and role.organization_id is not None:
+        if int(role.organization_id) != require_tenant_org_id(user):
+            raise HTTPException(404, "Role not found.")
 
     if role.name in m.VALID_ROLES or role.name in ("admin", "super_admin"):
         raise HTTPException(400, "Cannot delete built-in system roles.")
