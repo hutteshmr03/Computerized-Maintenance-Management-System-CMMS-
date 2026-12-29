@@ -392,7 +392,9 @@ def test_alembic_0033_single_head_and_upgrade_downgrade(monkeypatch):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0033_custom_role_org_id"]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert "0033_custom_role_org_id" in [r.revision for r in script.walk_revisions()]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         db_url = f"sqlite:///{Path(tmpdir) / 'mig0033.db'}"

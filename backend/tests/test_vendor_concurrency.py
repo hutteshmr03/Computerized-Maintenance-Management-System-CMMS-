@@ -98,7 +98,7 @@ def test_concurrent_independent_sessions_vendor_seeding(client):
 
 
 def test_concurrent_http_vendors_and_contracts_no_500(client):
-    headers = _login(client)
+    org1_mgr_hdr = _login(client, "manager@cmms.test", "Manager@123")
     _clear_org_vendors(1)
     workers = 12
     barrier = threading.Barrier(workers)
@@ -108,7 +108,7 @@ def test_concurrent_http_vendors_and_contracts_no_500(client):
     def hit(idx: int):
         path = "/api/vendors" if idx % 2 == 0 else "/api/contracts"
         barrier.wait(timeout=10)
-        res = client.get(path, headers=headers)
+        res = client.get(path, headers=org1_mgr_hdr)
         with lock:
             results.append((path, res.status_code))
 
@@ -120,13 +120,14 @@ def test_concurrent_http_vendors_and_contracts_no_500(client):
 
     assert len(results) == workers
     assert all(code == 200 for _, code in results), f"Non-200 responses: {results}"
-    vendors_res = client.get("/api/vendors", headers=headers)
+    vendors_res = client.get("/api/vendors", headers=org1_mgr_hdr)
     assert vendors_res.status_code == 200
     assert len(vendors_res.json()) == len(DEFAULT_VENDORS_SEED)
 
 
 def test_manual_vendors_preserved_and_not_overwritten(client):
-    headers = _login(client)
+    admin_hdr = _login(client)
+    org1_mgr_hdr = _login(client, "manager@cmms.test", "Manager@123")
     _clear_org_vendors(1)
     try:
         # Case A: manual vendor exists alone on empty org -> no demo vendors overwritten or forced
@@ -138,11 +139,11 @@ def test_manual_vendors_preserved_and_not_overwritten(client):
                 "service_category": "Automation",
                 "sla_rating": 4.9,
             },
-            headers=headers,
+            headers=admin_hdr,
         )
         assert res.status_code == 201, res.text
 
-        listed = client.get("/api/vendors", headers=headers)
+        listed = client.get("/api/vendors", headers=org1_mgr_hdr)
         assert listed.status_code == 200
         rows = listed.json()
         assert [r["code"] for r in rows] == ["VND-CUSTOM-901"]
@@ -163,7 +164,7 @@ def test_manual_vendors_preserved_and_not_overwritten(client):
             )
             db.commit()
 
-        after = client.get("/api/vendors", headers=headers)
+        after = client.get("/api/vendors", headers=org1_mgr_hdr)
         assert after.status_code == 200
         assert [r["name"] for r in after.json() if r["code"] == "VND-001"] == [
             "Edited Manual VND-001"
@@ -177,19 +178,20 @@ def test_manual_vendors_preserved_and_not_overwritten(client):
 
 
 def test_vendor_seeding_respects_production_mode_and_org_isolation(client, monkeypatch):
-    headers = _login(client)
+    admin_hdr = _login(client)
+    org1_mgr_hdr = _login(client, "manager@cmms.test", "Manager@123")
     _clear_org_vendors(1)
     try:
         # Production mode with demo seeding disabled must NOT create demo vendors.
         monkeypatch.setenv("CMMS_ENV", "production")
         monkeypatch.delenv("CMMS_SEED_DEMO", raising=False)
-        res = client.get("/api/vendors", headers=headers)
+        res = client.get("/api/vendors", headers=org1_mgr_hdr)
         assert res.status_code == 200
         assert res.json() == []
 
         # Re-enable dev/test seeding -> Org 1 gets default vendors.
         monkeypatch.setenv("CMMS_ENV", "test")
-        res2 = client.get("/api/vendors", headers=headers)
+        res2 = client.get("/api/vendors", headers=org1_mgr_hdr)
         assert res2.status_code == 200
         assert len(res2.json()) == len(DEFAULT_VENDORS_SEED)
 
@@ -197,7 +199,7 @@ def test_vendor_seeding_respects_production_mode_and_org_isolation(client, monke
         org_res = client.post(
             "/api/organizations",
             json={"code": "ORG-VND-ISO", "name": "Vendor Isolation Plant"},
-            headers=headers,
+            headers=admin_hdr,
         )
         assert org_res.status_code in (200, 201), org_res.text
         org2_id = org_res.json()["id"]
