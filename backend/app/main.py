@@ -24,6 +24,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -814,6 +816,13 @@ async def pm_scheduler_task():
         await asyncio.sleep(interval)
 
 
+def _should_seed_demo_data() -> bool:
+    """Return True when demo data seeding is permitted by environment flags."""
+    env_mode = (os.getenv("CMMS_ENV", CMMS_ENV) or "development").strip().lower()
+    seed_demo_flag = (os.getenv("CMMS_SEED_DEMO", "") or "").strip() == "1"
+    return seed_demo_flag or (env_mode != "production")
+
+
 @asynccontextmanager
 async def lifespan(_app):
     # 1. Run migrations before any queries or admin initialization (uses DATABASE_URL_MIGRATE if set)
@@ -844,7 +853,7 @@ async def lifespan(_app):
             "SECURITY WARNING: CMMS_SEED_DEMO=1 is enabled in production! "
             "Demo @cmms.test accounts with published passwords are active."
         )
-    should_seed_demo = seed_demo_flag or (env_mode != "production")
+    should_seed_demo = _should_seed_demo_data()
 
     with SessionLocal() as db:
         db.info["rls_bound"] = True
@@ -9220,37 +9229,89 @@ def list_electronic_signatures(
 
 
 # ---------------------------------------------------------------- VENDOR REGISTER, AMC, WARRANTY & COSTING (SCR-048 to SCR-052)
-def ensure_vendors_seeded(db: Session):
-    """Guarantee default industrial service vendors exist and backfill contract numbers."""
-    created = False
-    if not db.scalar(select(m.Vendor.id)):
-        vendors_seed = [
-            ("VND-001", "Siemens Energy Service GmbH", "Electrical & PLC", "Markus Weber", "+49 711 5500-101", "service@siemens-partner.test", 4.8),
-            ("VND-002", "Atlas Copco Airpower", "AMC Service", "Rohan Deshmukh", "+91 20 6700-220", "amc@atlascopco-partner.test", 4.7),
-            ("VND-003", "SKF Reliability Services", "Calibration", "Dr. Elena Klein", "+49 9721 560-44", "reliability@skf-partner.test", 4.9),
-            ("VND-004", "Schuler Press Service", "OEM", "Thomas Becker", "+49 7161 660-12", "press@schuler-partner.test", 4.6),
-        ]
-        for code, name, cat, contact, phone, email, rating in vendors_seed:
-            db.add(m.Vendor(
-                code=code,
-                name=name,
-                service_category=cat,
-                contact_person=contact,
-                phone=phone,
-                email=email,
-                sla_rating=rating,
-                active=True,
-            ))
-        created = True
+DEFAULT_VENDORS_SEED = (
+    ("VND-001", "Siemens Energy Service GmbH", "Electrical & PLC", "Markus Weber", "+49 711 5500-101", "service@siemens-partner.test", 4.8),
+    ("VND-002", "Atlas Copco Airpower", "AMC Service", "Rohan Deshmukh", "+91 20 6700-220", "amc@atlascopco-partner.test", 4.7),
+    ("VND-003", "SKF Reliability Services", "Calibration", "Dr. Elena Klein", "+49 9721 560-44", "reliability@skf-partner.test", 4.9),
+    ("VND-004", "Schuler Press Service", "OEM", "Thomas Becker", "+49 7161 660-12", "press@schuler-partner.test", 4.6),
+)
 
-    for idx, c in enumerate(db.scalars(select(m.Contract).order_by(m.Contract.id)).all(), start=1):
-        if not getattr(c, "contract_number", ""):
+
+def ensure_vendors_seeded(db: Session, *, organization_id: int | None = None) -> bool:
+    """Concurrency-safe, idempotent vendor seeding and contract-number backfill.
+
+    Returns True when rows were inserted or modified so callers decide when to commit.
+    """
+    changed = False
+    target_org_id = int(organization_id) if organization_id is not None else 1
+
+    # Demo default vendors belong to org 1 and are omitted in production unless CMMS_SEED_DEMO=1.
+    if _should_seed_demo_data() and target_org_id == 1:
+        has_org_vendors = db.scalar(
+            select(m.Vendor.id).where(m.Vendor.organization_id == 1).limit(1)
+        )
+        if not has_org_vendors:
+            vendor_rows = [
+                {
+                    "organization_id": 1,
+                    "code": code,
+                    "name": name,
+                    "service_category": cat,
+                    "contact_person": contact,
+                    "phone": phone,
+                    "email": email,
+                    "sla_rating": rating,
+                    "active": True,
+                }
+                for code, name, cat, contact, phone, email, rating in DEFAULT_VENDORS_SEED
+            ]
+            dialect_name = db.bind.dialect.name if db.bind is not None else engine.dialect.name
+            if dialect_name == "postgresql":
+                res = db.execute(
+                    pg_insert(m.Vendor)
+                    .values(vendor_rows)
+                    .on_conflict_do_nothing(index_elements=["code"])
+                )
+                if getattr(res, "rowcount", 0):
+                    changed = True
+            elif dialect_name == "sqlite":
+                res = db.execute(
+                    sqlite_insert(m.Vendor)
+                    .values(vendor_rows)
+                    .on_conflict_do_nothing(index_elements=["code"])
+                )
+                if getattr(res, "rowcount", 0):
+                    changed = True
+            else:
+                with db.begin_nested():
+                    existing_codes = set(
+                        db.scalars(
+                            select(m.Vendor.code).where(
+                                m.Vendor.code.in_([r["code"] for r in vendor_rows])
+                            )
+                        ).all()
+                    )
+                    for row in vendor_rows:
+                        if row["code"] not in existing_codes:
+                            db.add(m.Vendor(**row))
+                            changed = True
+
+    contract_stmt = select(m.Contract).where(
+        or_(m.Contract.contract_number.is_(None), m.Contract.contract_number == "")
+    )
+    if organization_id is not None:
+        contract_stmt = contract_stmt.where(m.Contract.organization_id == target_org_id)
+    missing_contracts = db.scalars(contract_stmt.order_by(m.Contract.id)).all()
+    if missing_contracts:
+        year = date.today().year
+        for c in missing_contracts:
             prefix = "WRT" if c.contract_type == "warranty" else "AMC"
-            c.contract_number = f"{prefix}-{date.today().year}-{idx:04d}"
-            created = True
+            c.contract_number = f"{prefix}-{year}-{c.id:04d}"
+            changed = True
 
-    if created:
+    if changed:
         db.flush()
+    return changed
 
 
 @app.get("/api/vendors")
@@ -9262,8 +9323,8 @@ def list_vendors(
     user: m.User = Depends(current_user),
 ):
     """SCR-048: Vendor Register."""
-    ensure_vendors_seeded(db)
-    db.commit()
+    if ensure_vendors_seeded(db, organization_id=resolve_create_org(user)):
+        db.commit()
     stmt = tenant_scope(select(m.Vendor), m.Vendor, user).order_by(m.Vendor.code, m.Vendor.id)
     vendors = paginate(stmt, db, response, limit, offset, endpoint="/api/vendors")
     contracts = db.scalars(tenant_scope(select(m.Contract), m.Contract, user)).all()
@@ -9356,8 +9417,8 @@ def list_contracts(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("contract.view")),
 ):
-    ensure_vendors_seeded(db)
-    db.commit()
+    if ensure_vendors_seeded(db, organization_id=resolve_create_org(user)):
+        db.commit()
     stmt = tenant_scope(select(m.Contract).options(joinedload(m.Contract.asset)), m.Contract, user).order_by(m.Contract.end_date, m.Contract.id)
     if contract_type and contract_type != "all":
         stmt = stmt.where(m.Contract.contract_type == contract_type)

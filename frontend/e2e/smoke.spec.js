@@ -93,7 +93,6 @@ test.beforeAll(async ({ request }) => {
     const headers = { Authorization: `Bearer ${token}` }
     await request.get('/api/sops', { headers })
     await request.get('/api/iot/dashboard', { headers })
-    await request.get('/api/vendors', { headers })
   }
 })
 
