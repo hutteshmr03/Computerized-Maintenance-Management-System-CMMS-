@@ -4,10 +4,13 @@ import { useAuth } from '../auth.jsx'
 import {
   ErrorNote,
   Loading,
+  PaginationBar,
   PasswordInput,
   fmtDate,
   useToast,
 } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 export const BUILTIN_ROLES = [
   { id: 'admin', label: 'Admin', desc: 'Full enterprise access & user management', count: 'Full Access (*)' },
@@ -273,17 +276,24 @@ export default function Users() {
   const [filterRole, setFilterRole] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [exportingId, setExportingId] = useState(null)
+  const [usersPage, setUsersPage] = useState(0)
+  const [totalUsers, setTotalUsers] = useState(0)
 
   const loadData = async () => {
     setLoading(true)
     setError('')
     try {
-      const [uRes, sRes, oRes] = await Promise.all([
-        api.get('/api/admin/users'),
+      const uParams = new URLSearchParams()
+      if (searchTerm.trim()) uParams.set('q', searchTerm.trim())
+      if (filterRole) uParams.set('role', filterRole)
+      const uQs = uParams.toString()
+      const [uPage, sRes, oRes] = await Promise.all([
+        api.getPage(uQs ? `/api/admin/users?${uQs}` : '/api/admin/users', { limit: PAGE_SIZE, offset: usersPage * PAGE_SIZE }),
         api.get('/api/sites').catch(() => []),
         api.get('/api/organizations').catch(() => []),
       ])
-      setUsers(uRes || [])
+      setUsers(uPage?.items || [])
+      setTotalUsers(uPage?.total ?? (uPage?.items?.length || 0))
       setSites(sRes || [])
       setOrganizations(oRes || [])
 
@@ -310,7 +320,7 @@ export default function Users() {
 
   useEffect(() => {
     loadData()
-  }, [isAdmin])
+  }, [isAdmin, usersPage, searchTerm, filterRole])
 
   const handleUnlock = async (userId) => {
     try {
@@ -503,7 +513,7 @@ export default function Users() {
             cursor: 'pointer',
           }}
         >
-          Users ({users.length})
+          Users ({totalUsers})
         </button>
         {isAdmin && (
           <button
@@ -556,12 +566,12 @@ export default function Users() {
                 type="search"
                 placeholder="Search by username, name, email, or company..."
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => { setSearchTerm(e.target.value); setUsersPage(0) }}
                 style={{ minWidth: '280px', maxWidth: '380px', flex: '1 1 320px' }}
               />
               <select
                 value={filterRole}
-                onChange={(e) => setFilterRole(e.target.value)}
+                onChange={(e) => { setFilterRole(e.target.value); setUsersPage(0) }}
                 style={{ maxWidth: '210px', width: 'auto' }}
               >
                 <option value="">All Roles</option>
@@ -574,7 +584,7 @@ export default function Users() {
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <div className="small muted" style={{ whiteSpace: 'nowrap', fontSize: '12px' }}>
-                Showing {filteredUsers.length} of {users.length} users
+                Showing {filteredUsers.length} of {totalUsers} users
               </div>
             </div>
           </div>
@@ -876,6 +886,7 @@ export default function Users() {
               </tbody>
             </table>
           </div>
+          <PaginationBar page={usersPage} pageSize={PAGE_SIZE} total={totalUsers} onPageChange={setUsersPage} itemLabel="users" />
         </div>
       )}
 
@@ -998,6 +1009,7 @@ export default function Users() {
               </tbody>
             </table>
           </div>
+          <PaginationBar page={usersPage} pageSize={PAGE_SIZE} total={totalUsers} onPageChange={setUsersPage} itemLabel="users" />
         </div>
       )}
 
@@ -1078,6 +1090,7 @@ export default function Users() {
               </tbody>
             </table>
           </div>
+          <PaginationBar page={usersPage} pageSize={PAGE_SIZE} total={totalUsers} onPageChange={setUsersPage} itemLabel="users" />
         </div>
       )}
 

@@ -8,12 +8,15 @@ import {
   ErrorNote,
   Loading,
   Modal,
+  PaginationBar,
   StatusBadge,
   fmtDate,
   fmtDateTime,
   useLoad,
   useToast,
 } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const TRIGGER_META = {
   calendar: { label: 'Calendar', icon: '📅', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)', border: 'var(--tint-blue-border)' },
@@ -55,13 +58,28 @@ export default function Plans() {
   const canManage = can('plan.manage')
   const canLogReading = can('reading.log') || canManage
 
-  const { data: plans, loading, error, reload } = useLoad(() => api.get('/api/plans'))
-  const { data: assets, reload: reloadAssets } = useLoad(() => api.get('/api/assets'))
-
   const [tab, setTab] = useState('list') // list | calendar | history
   const [filterTrigger, setFilterTrigger] = useState('')
   const [filterStatus, setFilterStatus] = useState('all') // all | active | overdue | paused
   const [searchTerm, setSearchTerm] = useState('')
+  const [page, setPage] = useState(0)
+
+  const planQuery = useMemo(() => {
+    const p = new URLSearchParams()
+    if (filterTrigger) p.set('trigger_type', filterTrigger)
+    if (filterStatus && filterStatus !== 'all') p.set('status', filterStatus)
+    if (searchTerm.trim()) p.set('q', searchTerm.trim())
+    const qs = p.toString()
+    return qs ? `/api/plans?${qs}` : '/api/plans'
+  }, [filterTrigger, filterStatus, searchTerm])
+
+  const { data: plansPage, loading, error, reload } = useLoad(
+    () => api.getPage(planQuery, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+    [planQuery, page],
+  )
+  const plans = plansPage?.items
+  const totalPlans = plansPage?.total ?? (plans?.length || 0)
+  const { data: assets, reload: reloadAssets } = useLoad(() => api.getAll('/api/assets'))
 
   const [showPlanModal, setShowPlanModal] = useState(false)
   const [editingPlan, setEditingPlan] = useState(null)
@@ -293,7 +311,7 @@ export default function Plans() {
             <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
               <select
                 value={filterTrigger}
-                onChange={(e) => setFilterTrigger(e.target.value)}
+                onChange={(e) => { setFilterTrigger(e.target.value); setPage(0) }}
                 style={{ width: 'auto', maxWidth: '190px' }}
               >
                 <option value="">All Trigger Types</option>
@@ -306,7 +324,7 @@ export default function Plans() {
                 type="search"
                 placeholder="Search code, title, machine..."
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => { setSearchTerm(e.target.value); setPage(0) }}
                 style={{ minWidth: '220px', maxWidth: '280px' }}
               />
             </div>
@@ -476,6 +494,7 @@ export default function Plans() {
               </div>
             )
           )}
+          <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalPlans} onPageChange={setPage} itemLabel="plans" />
         </>
       )}
 
@@ -814,7 +833,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
-  const { data: users } = useLoad(() => api.get('/api/users'))
+  const { data: users } = useLoad(() => api.getAll('/api/users'))
 
   const handlePresetChange = (preset) => {
     setFrequencyPreset(preset)

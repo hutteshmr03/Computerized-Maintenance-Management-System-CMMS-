@@ -506,6 +506,8 @@ def _build_kpis_csv(kpis: dict) -> str:
     rows = [
         headers,
         ["PM Compliance %", _fmt_kpi(kpis["pm_compliance_pct"], "%"), "DIN 31051"],
+        ["Planned Maintenance Share %", _fmt_kpi(kpis.get("planned_pct"), "%"), "EN 13306"],
+        ["Reactive Repairs %", _fmt_kpi(kpis.get("reactive_pct"), "%"), "EN 13306"],
         ["Backlog Hours", _fmt_kpi(kpis["backlog_hours"], " h"), "EN 13306"],
         ["Wrench Time %", _fmt_kpi(kpis["wrench_time_pct"], "%"), "EN 13306"],
         ["MTBF", _fmt_kpi(kpis["mtbf_hours"], " h"), "ISO 14224 / EN 13306"],
@@ -558,6 +560,7 @@ def _build_scheduled_report_payload(db: Session, org_id: int, report_type: str, 
             f"Hello,\n\n"
             f"Report: {title} ({kpis['year']})\n\n"
             f"- PM Compliance: {_fmt_kpi(kpis['pm_compliance_pct'], '%')} ({kpis['pm_on_time']}/{kpis['pm_total']} on time)\n"
+            f"- Planned Maintenance Share: {_fmt_kpi(kpis.get('planned_pct'), '%')}\n"
             f"- Backlog Hours: {_fmt_kpi(kpis['backlog_hours'], ' h')} ({kpis['open_orders_count']} open work orders)\n"
             f"- Wrench Time: {_fmt_kpi(kpis['wrench_time_pct'], '%')}\n"
             f"- MTBF: {_fmt_kpi(kpis['mtbf_hours'], ' h')}\n"
@@ -2695,12 +2698,23 @@ def me(user: m.User = Depends(current_user), db: Session = Depends(get_db)):
 @app.get("/api/users")
 def list_users(
     response: Response,
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
+    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name, m.User.id)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.User.name).like(like),
+                func.lower(m.User.full_name).like(like),
+                func.lower(m.User.email).like(like),
+            )
+        )
     if user.role == "contractor":
         allowed_uids = _contractor_allowed_assignee_ids(db, user)
         stmt = stmt.where(m.User.id.in_(allowed_uids))
@@ -3137,7 +3151,7 @@ def list_assets(
         select(m.Asset).options(joinedload(m.Asset.location), joinedload(m.Asset.cost_centre)),
         m.Asset,
         user,
-    ).order_by(m.Asset.code)
+    ).order_by(m.Asset.code, m.Asset.id)
     if tier:
         stmt = stmt.where(m.Asset.tier == tier)
     if requires_calibration is True:
@@ -3877,6 +3891,8 @@ def list_maintenance_plans(
     trigger_type: str = "",
     asset_id: int | None = None,
     active_only: bool = False,
+    status: str = "",
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
@@ -3887,15 +3903,36 @@ def list_maintenance_plans(
         .options(joinedload(m.MaintenancePlan.asset).joinedload(m.Asset.location)),
         m.MaintenancePlan,
         user,
-    ).order_by(m.MaintenancePlan.code)
+    ).outerjoin(m.MaintenancePlan.asset).order_by(m.MaintenancePlan.code, m.MaintenancePlan.id)
     if trigger_type and trigger_type != "all":
         stmt = stmt.where(m.MaintenancePlan.trigger_type == trigger_type)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenancePlan.asset_id == asset_id)
-    if active_only:
+    if active_only or status == "active":
         stmt = stmt.where(m.MaintenancePlan.active == True)  # noqa: E712
-    plans = paginate(stmt, db, response, limit, offset, endpoint="/api/plans")
+    elif status == "paused":
+        stmt = stmt.where(m.MaintenancePlan.active == False)  # noqa: E712
+    elif status == "overdue":
+        today_d = date.today()
+        stmt = stmt.where(
+            m.MaintenancePlan.active == True,  # noqa: E712
+            m.MaintenancePlan.trigger_type == "calendar",
+            m.MaintenancePlan.next_due_date.is_not(None),
+            m.MaintenancePlan.next_due_date < today_d,
+        )
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.MaintenancePlan.code).like(like),
+                func.lower(m.MaintenancePlan.title).like(like),
+                func.lower(m.Asset.name).like(like),
+                func.lower(m.Asset.code).like(like),
+            )
+        )
+    plans = paginate(stmt, db, response, limit, offset, endpoint="/api/plans", unique_results=True)
     return [plan_dict(db, p) for p in plans]
 
 
@@ -4419,8 +4456,11 @@ def list_jobs(
     response: Response,
     status: str = "",
     din_type: str = "",
+    job_type: str = "",
     priority: str = "",
     asset_id: int | None = None,
+    assigned_to: int | None = None,
+    warranty: bool = False,
     q: str = "",
     limit: int | None = None,
     offset: int | None = None,
@@ -4436,17 +4476,25 @@ def list_jobs(
             selectinload(m.Job.loto_steps),
         ),
         user,
-    ).order_by(m.Job.created_at.desc())
+    ).order_by(m.Job.created_at.desc(), m.Job.id.desc())
 
-    if status:
+    if status == "open":
+        stmt = stmt.where(m.Job.status.in_(OPEN_STATES))
+    elif status:
         stmt = stmt.where(m.Job.status == status)
     if din_type:
         stmt = stmt.where(m.Job.din_type == din_type)
+    if job_type:
+        stmt = stmt.where(m.Job.type == job_type)
     if priority:
         stmt = stmt.where(m.Job.priority == priority)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
+    if assigned_to is not None:
+        stmt = stmt.where(m.Job.assigned_to == assigned_to)
+    if warranty:
+        stmt = stmt.where(m.Job.type == "repair", m.Job.asset.has(m.Asset.under_warranty == True))  # noqa: E712
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(or_(func.lower(m.Job.title).like(like), func.lower(m.Job.wo_number).like(like)))
@@ -6683,12 +6731,7 @@ def transfer_inventory_stock(
     }
 
 
-@app.get("/api/spare_parts")
-@app.get("/api/parts")
-def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(current_user)):
-    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
-    db.commit()
-    parts = db.scalars(tenant_scope(select(m.SparePart), m.SparePart, user).order_by(m.SparePart.name)).all()
+def _serialize_spare_parts(db: Session, user: m.User, parts: list[m.SparePart]) -> list[dict]:
     all_stocks = db.scalars(tenant_scope(select(m.InventoryStock).options(joinedload(m.InventoryStock.warehouse)), m.InventoryStock, user)).all()
     by_part: dict[int, list[m.InventoryStock]] = {}
     for s in all_stocks:
@@ -6729,6 +6772,40 @@ def list_spare_parts(db: Session = Depends(get_db), user: m.User = Depends(curre
             ],
         })
     return out
+
+
+def _all_spare_parts_serialized(db: Session, user: m.User) -> list[dict]:
+    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
+    db.commit()
+    parts = db.scalars(tenant_scope(select(m.SparePart), m.SparePart, user).order_by(m.SparePart.name, m.SparePart.id)).all()
+    return _serialize_spare_parts(db, user, parts)
+
+
+@app.get("/api/spare_parts")
+@app.get("/api/parts")
+def list_spare_parts(
+    response: Response,
+    q: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    ensure_inventory_warehouses(db, organization_id=getattr(user, "organization_id", None) or 1)
+    db.commit()
+    stmt = tenant_scope(select(m.SparePart), m.SparePart, user).order_by(m.SparePart.name, m.SparePart.id)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.SparePart.name).like(like),
+                func.lower(m.SparePart.sku).like(like),
+                func.lower(m.SparePart.vendor).like(like),
+            )
+        )
+    parts = paginate(stmt, db, response, limit, offset, endpoint="/api/parts")
+    return _serialize_spare_parts(db, user, parts)
 
 
 @app.post("/api/parts", status_code=201)
@@ -6867,13 +6944,32 @@ def add_asset_bom_item(asset_id: int, body: dict, db: Session = Depends(get_db),
 @app.get("/api/procurement/requests")
 def list_purchase_requests(
     response: Response,
+    status: str = "",
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("procurement.view")),
 ):
-    stmt = tenant_scope(select(m.PurchaseRequest), m.PurchaseRequest, user).order_by(m.PurchaseRequest.created_at.desc())
-    reqs = paginate(stmt, db, response, limit, offset, endpoint="/api/procurement/requests")
+    stmt = (
+        tenant_scope(select(m.PurchaseRequest).options(joinedload(m.PurchaseRequest.part)), m.PurchaseRequest, user)
+        .outerjoin(m.PurchaseRequest.part)
+        .order_by(m.PurchaseRequest.created_at.desc(), m.PurchaseRequest.id.desc())
+    )
+    if status and status != "all":
+        stmt = stmt.where(m.PurchaseRequest.status == status)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.PurchaseRequest.pr_number).like(like),
+                func.lower(m.PurchaseRequest.vendor).like(like),
+                func.lower(m.SparePart.name).like(like),
+                func.lower(m.SparePart.sku).like(like),
+            )
+        )
+    reqs = paginate(stmt, db, response, limit, offset, endpoint="/api/procurement/requests", unique_results=True)
     return [
         {
             "id": r.id,
@@ -8167,23 +8263,56 @@ def _record_sop_contributor(
 
 @app.get("/api/sops")
 def list_sops(
+    response: Response,
     status: str = "",
     category: str = "",
     asset_id: int | None = None,
+    q: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("doc.view")),
 ):
     """SCR-054: List Standard Operating Procedures (SOPs)."""
     ensure_sops_seeded(db)
     db.commit()
-    stmt = tenant_scope(select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)), m.SOPDocument, user).order_by(m.SOPDocument.sop_code)
+    stmt = tenant_scope(select(m.SOPDocument).options(joinedload(m.SOPDocument.asset)), m.SOPDocument, user).order_by(m.SOPDocument.sop_code, m.SOPDocument.id)
     if category and category != "all":
         stmt = stmt.where(m.SOPDocument.category == category)
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.SOPDocument.asset_id == asset_id)
+    if status and status != "all":
+        if status in ("draft", "rejected"):
+            rev_match_sids = tenant_scope(
+                select(m.SOPRevision.sop_id).where(m.SOPRevision.status == status),
+                m.SOPRevision,
+                user,
+            )
+            stmt = stmt.where(or_(m.SOPDocument.status == status, m.SOPDocument.id.in_(rev_match_sids)))
+        else:
+            stmt = stmt.where(m.SOPDocument.status == status)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        rev_q_sids = tenant_scope(
+            select(m.SOPRevision.sop_id).where(
+                m.SOPRevision.status.in_(("draft", "rejected")),
+                func.lower(m.SOPRevision.title).like(like),
+            ),
+            m.SOPRevision,
+            user,
+        )
+        stmt = stmt.where(
+            or_(
+                func.lower(m.SOPDocument.sop_code).like(like),
+                func.lower(m.SOPDocument.title).like(like),
+                func.lower(m.SOPDocument.category).like(like),
+                m.SOPDocument.id.in_(rev_q_sids),
+            )
+        )
 
-    sops = db.scalars(stmt).all()
+    sops = paginate(stmt, db, response, limit, offset, endpoint="/api/sops")
     sop_ids = [s.id for s in sops]
     rev_by_sop: dict[int, m.SOPRevision] = {}
     sop_contrib_map: dict[int, list[int]] = {}
@@ -9474,12 +9603,28 @@ def contractor_assigned_jobs(db: Session = Depends(get_db), user: m.User = Depen
 @app.get("/api/admin/users")
 def admin_list_users(
     response: Response,
+    q: str = "",
+    role: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
-    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name)
+    stmt = tenant_scope(select(m.User), m.User, user).order_by(m.User.name, m.User.id)
+    if role:
+        stmt = stmt.where(m.User.role == role)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.User.name).like(like),
+                func.lower(m.User.full_name).like(like),
+                func.lower(m.User.username).like(like),
+                func.lower(m.User.email).like(like),
+                func.lower(m.User.contractor_company).like(like),
+            )
+        )
     users = paginate(stmt, db, response, limit, offset, endpoint="/api/admin/users")
     return [
         {
@@ -10202,6 +10347,19 @@ def _merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[d
     return merged
 
 
+def _is_planned_maintenance_job(job: m.Job) -> bool:
+    """True only for genuine planned/preventive servicing or inspection work orders (never repairs)."""
+    j_type = (getattr(job, "type", None) or "").strip().lower()
+    j_din = (getattr(job, "din_type", None) or "").strip().lower()
+    if j_type == "repair" or j_din == "repair":
+        return False
+    return (
+        j_type == "scheduled"
+        or j_din in ("servicing", "inspection")
+        or getattr(job, "plan_id", None) is not None
+    )
+
+
 def _compute_en13306_kpis(
     db: Session,
     user: m.User | None,
@@ -10518,6 +10676,32 @@ def _compute_en13306_kpis(
     )
 
     maintenance_hours = round(sum(max(0.0, float(j.labour_hours or 0.0)) for j in completed_jobs), 1)
+    eligible_labour_jobs = db.scalars(
+        _scope(
+            select(m.Job).where(
+                m.Job.status.notin_(("cancelled", "rejected")),
+                event_ts >= y_start,
+                event_ts < y_end,
+            ),
+            m.Job,
+        )
+    ).all()
+    total_eligible_labour = sum(max(0.0, float(j.labour_hours or 0.0)) for j in eligible_labour_jobs)
+    planned_labour = sum(
+        max(0.0, float(j.labour_hours or 0.0))
+        for j in eligible_labour_jobs
+        if _is_planned_maintenance_job(j)
+    )
+    planned_share_pct: float | None = (
+        round((planned_labour / total_eligible_labour) * 100.0, 1)
+        if total_eligible_labour > 0.0
+        else None
+    )
+    reactive_share_pct: float | None = (
+        round(100.0 - planned_share_pct, 1)
+        if planned_share_pct is not None
+        else None
+    )
     total_cost = sum(
         _job_parts_cost(j) + (float(j.labour_hours or 0.0) * float(j.labour_rate or 0.0)) + (j.contractor_invoice_amount or 0.0)
         for j in completed_jobs
@@ -10537,6 +10721,7 @@ def _compute_en13306_kpis(
         "total_cost": round(total_cost, 2),
         "failure_count": failure_count,
         "maintenance_hours": maintenance_hours,
+        "planned_labour_hours": round(planned_labour, 1),
         "operating_hours": round(operating_time, 1) if operating_time is not None else None,
         "operating_hours_basis": operating_hours_basis,
         "mtbf_basis": operating_hours_basis if mtbf is not None else None,
@@ -10544,7 +10729,8 @@ def _compute_en13306_kpis(
         "downtime_hours": round(total_merged_downtime, 1),
         "availability": availability,
         "availability_basis": "scheduled_calendar" if availability is not None else None,
-        "planned_pct": pm_compliance,
+        "planned_pct": planned_share_pct,
+        "reactive_pct": reactive_share_pct,
         "pm_compliance": pm_compliance,
     }
 
@@ -11147,7 +11333,7 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
         for j in db.scalars(_job_scope(select(m.Job).where(m.Job.status == "in_progress"), user).order_by(m.Job.start_time.desc()))
     ]
 
-    parts_all = list_spare_parts(db, user)
+    parts_all = _all_spare_parts_serialized(db, user)
     low_stock = [p for p in parts_all if p["low"]]
 
     # Technician view specific
@@ -11235,6 +11421,8 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
 @app.get("/api/transfers")
 def list_transfers(
     response: Response,
+    status: str = "",
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
@@ -11247,8 +11435,21 @@ def list_transfers(
             joinedload(m.Transfer.from_location),
             joinedload(m.Transfer.to_location),
         )
-        .order_by(m.Transfer.created_at.desc())
+        .outerjoin(m.Transfer.asset)
+        .order_by(m.Transfer.created_at.desc(), m.Transfer.id.desc())
     )
+    if status and status != "all":
+        stmt = stmt.where(m.Transfer.status == status)
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.Asset.name).like(like),
+                func.lower(m.Asset.code).like(like),
+                func.lower(m.Transfer.reason).like(like),
+            )
+        )
     unresolved_cnt = int(
         db.scalar(
             tenant_scope(
@@ -11414,7 +11615,7 @@ def list_audit(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("audit.view")),
 ):
-    stmt = tenant_scope(select(m.AuditLog), m.AuditLog, user).order_by(m.AuditLog.at.desc())
+    stmt = tenant_scope(select(m.AuditLog), m.AuditLog, user).order_by(m.AuditLog.at.desc(), m.AuditLog.id.desc())
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(
@@ -11561,7 +11762,7 @@ def list_calibrations(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("calibration.view")),
 ):
-    stmt = tenant_scope(select(m.Calibration), m.Calibration, user).order_by(m.Calibration.next_due_date.asc())
+    stmt = tenant_scope(select(m.Calibration), m.Calibration, user).order_by(m.Calibration.next_due_date.asc(), m.Calibration.id.asc())
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Calibration.asset_id == asset_id)
@@ -11833,6 +12034,7 @@ def list_maintenance_requests(
     response: Response,
     status: str = "",
     asset_id: int | None = None,
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
@@ -11842,7 +12044,7 @@ def list_maintenance_requests(
         select(m.MaintenanceRequest).options(joinedload(m.MaintenanceRequest.asset).joinedload(m.Asset.location)),
         m.MaintenanceRequest,
         user,
-    ).order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
+    ).outerjoin(m.MaintenanceRequest.asset).order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
     if user.role == "contractor":
         own_job_ids = _contractor_own_job_ids(db, user)
         if own_job_ids:
@@ -11856,7 +12058,18 @@ def list_maintenance_requests(
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.MaintenanceRequest.asset_id == asset_id)
-    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/requests")
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(m.MaintenanceRequest.req_number).like(like),
+                func.lower(m.MaintenanceRequest.title).like(like),
+                func.lower(m.Asset.name).like(like),
+                func.lower(m.Asset.code).like(like),
+            )
+        )
+    rows = paginate(stmt, db, response, limit, offset, endpoint="/api/requests", unique_results=True)
     return [request_dict(db, r) for r in rows]
 
 
@@ -12163,17 +12376,22 @@ def list_breakdown_register(
     status: str = "",
     asset_id: int | None = None,
     downtime_type: str = "",
+    q: str = "",
     limit: int | None = None,
     offset: int | None = None,
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = _job_scope(
-        select(m.Job)
-        .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
-        .where(or_(m.Job.din_type == "repair", m.Job.type == "repair")),
-        user,
-    ).order_by(m.Job.created_at.desc())
+    stmt = (
+        _job_scope(
+            select(m.Job)
+            .options(joinedload(m.Job.asset).joinedload(m.Asset.location), selectinload(m.Job.parts))
+            .where(or_(m.Job.din_type == "repair", m.Job.type == "repair")),
+            user,
+        )
+        .outerjoin(m.Job.asset)
+        .order_by(m.Job.created_at.desc(), m.Job.id.desc())
+    )
     if asset_id:
         load_in_tenant(db, m.Asset, asset_id, user)
         stmt = stmt.where(m.Job.asset_id == asset_id)
@@ -12201,6 +12419,19 @@ def list_breakdown_register(
         )
     elif status == "closed":
         filtered_stmt = filtered_stmt.where(m.Job.status.in_(("completed", "closed")))
+    ql = q.strip().lower()
+    if ql:
+        like = f"%{ql}%"
+        filtered_stmt = filtered_stmt.where(
+            or_(
+                func.lower(m.Job.wo_number).like(like),
+                func.lower(m.Job.title).like(like),
+                func.lower(m.Job.failure_mode).like(like),
+                func.lower(m.Job.breakdown_reason).like(like),
+                func.lower(m.Asset.name).like(like),
+                func.lower(m.Asset.code).like(like),
+            )
+        )
 
     paged_jobs = paginate(filtered_stmt, db, response, limit, offset, unique_results=True, endpoint="/api/breakdowns")
     filtered = [breakdown_summary_dict(db, j) for j in paged_jobs]

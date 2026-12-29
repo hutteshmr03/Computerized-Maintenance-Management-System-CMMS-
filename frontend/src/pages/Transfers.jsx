@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, Pill, fmtDateTime, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, PaginationBar, Pill, fmtDateTime, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const TONE = { pending: 'amber', approved: 'green', rejected: 'red' }
 const LABEL = { pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' }
@@ -12,8 +14,14 @@ export default function Transfers() {
   const toast = useToast()
   const canRequest = can('asset.transfer')
   const canDetails = can('asset.details')
-  const { data, error, loading, reload } = useLoad(() => api.get('/api/transfers'), [])
-  const assets = useLoad(() => (canRequest ? api.get('/api/assets') : Promise.resolve([])), [canRequest])
+  const [page, setPage] = useState(0)
+  const { data: pageData, error, loading, reload } = useLoad(
+    () => api.getPage('/api/transfers', { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+    [page],
+  )
+  const data = pageData?.items
+  const totalTransfers = pageData?.total ?? (data?.length || 0)
+  const assets = useLoad(() => (canRequest ? api.getAll('/api/assets') : Promise.resolve([])), [canRequest])
   const locs = useLoad(() => (canRequest ? api.get('/api/locations') : Promise.resolve([])), [canRequest])
 
   const [showRequestModal, setShowRequestModal] = useState(false)
@@ -92,7 +100,7 @@ export default function Transfers() {
         )}
       </div>
       <ErrorNote error={error || err} />
-      {loading && !data && <Loading />}
+      {loading && !pageData && <Loading />}
       {data && data.length === 0 && (
         <Empty title="No transfers yet">
           {canRequest
@@ -134,6 +142,7 @@ export default function Transfers() {
           </table>
         </div>
       )}
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalTransfers} onPageChange={setPage} itemLabel="transfers" />
       {showRequestModal && (
         <Modal title="Request Asset Transfer" onClose={() => setShowRequestModal(false)}>
           <form onSubmit={submitTransferRequest} className="stack">

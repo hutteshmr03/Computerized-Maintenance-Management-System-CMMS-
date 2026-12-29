@@ -6,25 +6,34 @@ import {
   ErrorNote,
   Loading,
   Modal,
+  PaginationBar,
   money,
   fmtDate,
   useLoad,
   useToast,
 } from '../ui.jsx'
 
+const PAGE_SIZE = 100
+
 export default function Procurement() {
   const { can } = useAuth()
   const toast = useToast()
-  const { data: requests, loading, error, reload } = useLoad(() => api.get('/api/procurement/requests'))
+  const [filterStatus, setFilterStatus] = useState('')
+  const [page, setPage] = useState(0)
+  const { data: pageData, loading, error, reload } = useLoad(
+    () => api.getPage(`/api/procurement/requests?status=${encodeURIComponent(filterStatus)}`, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+    [filterStatus, page],
+  )
+  const requests = pageData?.items
+  const totalRequests = pageData?.total ?? (requests?.length || 0)
   const canViewParts = can('part.view') || can('part.manage')
   const canCreatePr = can('procurement.manage')
   const { data: parts } = useLoad(
-    () => (canViewParts || canCreatePr ? api.get('/api/parts') : Promise.resolve([])),
+    () => (canViewParts || canCreatePr ? api.getAll('/api/parts') : Promise.resolve([])),
     [canViewParts, canCreatePr]
   )
   const [showAddModal, setShowAddModal] = useState(false)
   const [preselectedPartId, setPreselectedPartId] = useState('')
-  const [filterStatus, setFilterStatus] = useState('')
   const [rejectingPr, setRejectingPr] = useState(null)
 
   const lowStockParts = (parts || []).filter((p) => p.low)
@@ -109,7 +118,7 @@ export default function Procurement() {
 
       {/* Filter Toolbar */}
       <div className="card tb" style={{ alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
-        <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} style={{ width: '200px' }}>
+        <select value={filterStatus} onChange={(e) => { setFilterStatus(e.target.value); setPage(0) }} style={{ width: '200px' }}>
           <option value="">All PR Statuses</option>
           <option value="requested">Requested (Pending Approval)</option>
           <option value="approved">Approved</option>
@@ -118,7 +127,7 @@ export default function Procurement() {
           <option value="rejected">Rejected</option>
         </select>
         <div className="small muted right" style={{ marginLeft: 'auto' }}>
-          Showing {filteredRequests.length} purchase requests
+          Showing {filteredRequests.length} of {totalRequests} purchase requests
         </div>
       </div>
 
@@ -258,6 +267,8 @@ export default function Procurement() {
           </tbody>
         </table>
       </div>
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalRequests} onPageChange={setPage} itemLabel="purchase requests" />
 
       {showAddModal && (
         <CreatePRModal

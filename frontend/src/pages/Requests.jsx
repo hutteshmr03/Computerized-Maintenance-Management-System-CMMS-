@@ -7,9 +7,12 @@ import {
   Empty,
   ErrorNote,
   Loading,
+  PaginationBar,
   fmtDateTime,
   useToast,
 } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const CATEGORIES = [
   { id: 'breakdown', label: 'Breakdown / Failure', icon: '🛑' },
@@ -75,6 +78,9 @@ export default function Requests({
 
   const [statusFilter, setStatusFilter] = useState('submitted')
   const [searchTerm, setSearchTerm] = useState('')
+  const [page, setPage] = useState(0)
+  const [totalRequests, setTotalRequests] = useState(0)
+  const [statusCounts, setStatusCounts] = useState({ pending: 0, stopped: 0, converted: 0, total: 0 })
 
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [selectedRequest, setSelectedRequest] = useState(null)
@@ -86,18 +92,33 @@ export default function Requests({
     setLoading(true)
     setError('')
     try {
-      const [reqRes, assetRes, userRes] = await Promise.all([
-        api.get('/api/requests'),
-        api.get('/api/assets').catch(() => []),
-        api.get('/api/users').catch(() => []),
+      const reqParams = new URLSearchParams()
+      if (statusFilter && statusFilter !== 'all') reqParams.set('status', statusFilter)
+      if (searchTerm.trim()) reqParams.set('q', searchTerm.trim())
+      const [reqPage, allReqPage, submPage, convPage, assetRes, userRes] = await Promise.all([
+        api.getPage(`/api/requests?${reqParams.toString()}`, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+        api.getPage('/api/requests', { limit: 1, offset: 0 }).catch(() => ({ total: 0 })),
+        api.getPage('/api/requests?status=submitted', { limit: 1000, offset: 0 }).catch(() => ({ total: 0, items: [] })),
+        api.getPage('/api/requests?status=converted', { limit: 1, offset: 0 }).catch(() => ({ total: 0 })),
+        api.getAll('/api/assets').catch(() => []),
+        api.getAll('/api/users').catch(() => []),
       ])
-      const reqList = reqRes || []
+      const reqList = reqPage?.items || []
+      const pendingTot = submPage?.total ?? reqList.filter((r) => r.status === 'submitted').length
+      const totalTot = allReqPage?.total ?? reqPage?.total ?? reqList.length
       setRequests(reqList)
+      setTotalRequests(reqPage?.total ?? reqList.length)
+      setStatusCounts({
+        pending: pendingTot,
+        stopped: (submPage?.items || []).filter((r) => r.machine_stopped).length,
+        converted: convPage?.total ?? 0,
+        total: totalTot,
+      })
       setAssets((assetRes || []).filter((a) => !a.tier || a.tier === 'asset' || a.tier === 'component' || a.tier === 'system'))
       setUsers(userRes || [])
       onCountsChange?.({
-        pending: reqList.filter((r) => r.status === 'submitted').length,
-        total: reqList.length,
+        pending: pendingTot,
+        total: totalTot,
       })
     } catch (err) {
       setError(err.message || 'Failed to load maintenance requests')
@@ -108,7 +129,7 @@ export default function Requests({
 
   useEffect(() => {
     loadData()
-  }, [refreshTrigger])
+  }, [refreshTrigger, statusFilter, searchTerm, page])
 
   useEffect(() => {
     if (!embedded && (actionParam === 'new' || preselectedAssetId)) {
@@ -116,9 +137,10 @@ export default function Requests({
     }
   }, [embedded, actionParam, preselectedAssetId])
 
-  const pendingCount = requests.filter((r) => r.status === 'submitted').length
-  const stoppedCount = requests.filter((r) => r.status === 'submitted' && r.machine_stopped).length
-  const convertedCount = requests.filter((r) => r.status === 'converted').length
+  const pendingCount = statusCounts.pending
+  const stoppedCount = statusCounts.stopped
+  const convertedCount = statusCounts.converted
+  const totalAllCount = statusCounts.total
 
   const filteredRequests = requests.filter((r) => {
     const matchesStatus = statusFilter === 'all' || r.status === statusFilter
@@ -193,7 +215,7 @@ export default function Requests({
         </div>
         <div className="kp" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
           <span>Total Requests</span>
-          <b>{requests.length}</b>
+          <b>{totalAllCount}</b>
           <div className="small muted">All logged operator reports</div>
         </div>
       </div>
@@ -205,14 +227,14 @@ export default function Requests({
             ['submitted', `Pending Review (${pendingCount})`],
             ['converted', `Converted to WO (${convertedCount})`],
             ['rejected', 'Rejected'],
-            ['all', `All (${requests.length})`],
+            ['all', `All (${totalAllCount})`],
           ].map(([k, label]) => (
             <button
               key={k}
               type="button"
               className="chip"
               aria-pressed={statusFilter === k}
-              onClick={() => setStatusFilter(k)}
+              onClick={() => { setStatusFilter(k); setPage(0) }}
             >
               {label}
             </button>
@@ -223,7 +245,7 @@ export default function Requests({
           type="search"
           placeholder="Search REQ #, machine, or reporter..."
           value={searchTerm}
-          onChange={(e) => setSearchTerm(e.target.value)}
+          onChange={(e) => { setSearchTerm(e.target.value); setPage(0) }}
           style={{ width: '280px', maxWidth: '100%' }}
         />
       </div>
@@ -367,6 +389,8 @@ export default function Requests({
           </div>
         )
       )}
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalRequests} onPageChange={setPage} itemLabel="requests" />
 
       {/* SCR-014: CREATE MAINTENANCE REQUEST MODAL */}
       {showCreateModal && (

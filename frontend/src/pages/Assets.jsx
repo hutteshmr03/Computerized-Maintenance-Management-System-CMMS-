@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, Pill, fmtDate, money, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, PaginationBar, Pill, fmtDate, money, primarySiteLocations, siteLabelForLocation, useLoad, useToast } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 function computeNextAstCode(assets) {
   let maxNum = 0
@@ -279,15 +281,18 @@ export default function Assets() {
   const canViewAssets = can('asset.view') || canViewDetails
   const [q, setQ] = useState('')
   const [utilityType, setUtilityType] = useState('')
+  const [page, setPage] = useState(0)
   const [adding, setAdding] = useState(false)
   const navigate = useNavigate()
-  const { data, error, loading, reload } = useLoad(
+  const { data: pageData, error, loading, reload } = useLoad(
     () =>
       canViewAssets
-        ? api.get(`/api/assets?q=${encodeURIComponent(q)}&utility_type=${encodeURIComponent(canViewDetails ? utilityType : '')}`)
-        : Promise.resolve([]),
-    [q, utilityType, canViewAssets, canViewDetails]
+        ? api.getPage(`/api/assets?q=${encodeURIComponent(q)}&utility_type=${encodeURIComponent(canViewDetails ? utilityType : '')}`, { limit: PAGE_SIZE, offset: page * PAGE_SIZE })
+        : Promise.resolve({ items: [], total: 0 }),
+    [q, utilityType, page, canViewAssets, canViewDetails]
   )
+  const data = pageData?.items
+  const totalAssets = pageData?.total ?? (data?.length || 0)
   const locs = useLoad(() => api.get('/api/locations?assigned_only=true'), [])
   const allLocs = useLoad(() => api.get('/api/locations'), [], 'static:locs')
   if (!canViewAssets) {
@@ -336,7 +341,7 @@ export default function Assets() {
             id="q"
             type="search"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => { setQ(e.target.value); setPage(0) }}
             placeholder={canViewDetails ? 'e.g. press, AST-0003, or supplier name' : 'e.g. press or AST-0003'}
             style={{ width: '100%', height: '38px', boxSizing: 'border-box' }}
           />
@@ -389,7 +394,7 @@ export default function Assets() {
       </div>
 
       <ErrorNote error={error} />
-      {loading && !data && <Loading />}
+      {loading && !pageData && <Loading />}
       {data && data.length === 0 && <Empty title="No assets match your search">Try a different filter or search term.</Empty>}
       {data && data.length > 0 && (
         <div className="card table-wrap" style={{ padding: 0 }}>
@@ -490,6 +495,7 @@ export default function Assets() {
           </table>
         </div>
       )}
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalAssets} onPageChange={setPage} itemLabel="assets" />
       {adding && locs.data && <AddAsset locations={locs.data} assets={data || []} onClose={() => setAdding(false)} onSaved={(a) => { setAdding(false); reload(); if (canViewDetails) navigate(`/assets/${a.id}`) }} />}
     </div>
   )

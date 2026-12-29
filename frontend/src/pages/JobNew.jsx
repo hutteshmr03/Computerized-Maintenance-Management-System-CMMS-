@@ -20,8 +20,8 @@ export default function JobNew() {
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const toast = useToast()
-  const assets = useLoad(() => api.get('/api/assets'), [])
-  const users = useLoad(() => api.get('/api/users'), [])
+  const assets = useLoad(() => api.getAll('/api/assets'), [])
+  const users = useLoad(() => api.getAll('/api/users'), [])
   const [step, setStep] = useState(0)
   const [error, setError] = useState('')
 

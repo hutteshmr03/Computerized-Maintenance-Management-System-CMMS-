@@ -40,10 +40,10 @@ export default function JobDetail() {
   const { user, can } = useAuth()
   const toast = useToast()
   const { data: job, error, loading, reload, setData } = useLoad(() => api.get(`/api/jobs/${id}`), [id], `job:${id}`)
-  const parts = useLoad(() => api.get('/api/parts'), [], 'static:parts')
+  const parts = useLoad(() => api.getAll('/api/parts'), [], 'static:parts')
   const failureCodes = useLoad(() => api.get('/api/failure-codes'), [], 'static:failureCodes')
   const bomItems = useLoad(() => (job?.asset?.id ? api.get(`/api/assets/${job.asset.id}/bom`) : Promise.resolve([])), [job?.asset?.id], `asset_bom:${job?.asset?.id}`)
-  const usersList = useLoad(() => api.get('/api/users'), [], 'static:users')
+  const usersList = useLoad(() => api.getAll('/api/users'), [], 'static:users')
   const techProfiles = useLoad(() => api.get(`/api/technicians?job_id=${id}`).catch(() => []), [id], `techs:${id}`)
 
   const [err, setErr] = useState('')
@@ -53,6 +53,7 @@ export default function JobDetail() {
   const [cancellationReason, setCancellationReason] = useState('')
   const [signingLoto, setSigningLoto] = useState(false)
   const [showCloseModal, setShowCloseModal] = useState(false)
+  const [returningPartId, setReturningPartId] = useState(null)
   const [showLotoSignModal, setShowLotoSignModal] = useState(false)
   const [closeSigPassword, setCloseSigPassword] = useState('')
   const [closeSigMeaning, setCloseSigMeaning] = useState('Verified work order completion and closure')
@@ -184,7 +185,15 @@ export default function JobDetail() {
 
   const removePart = (jp) => run(() => api.del(`/api/jobs/${job.id}/parts/${jp.id}`), 'Reservation released & part removed.')
 
-  const returnPart = (jp) => run(() => api.post(`/api/jobs/${job.id}/parts/${jp.id}/return`, {}), 'Unused part returned to warehouse.')
+  const returnPart = async (jp) => {
+    if (returningPartId === jp.id) return
+    setReturningPartId(jp.id)
+    try {
+      await run(() => api.post(`/api/jobs/${job.id}/parts/${jp.id}/return`, {}), 'Unused part returned to warehouse.')
+    } finally {
+      setReturningPartId(null)
+    }
+  }
 
   const uploadPhoto = async (e) => {
     const file = e.target.files[0]
@@ -198,6 +207,7 @@ export default function JobDetail() {
   }
 
   const working = (job.status === 'in_progress' || job.status === 'review') && can('job.work')
+  const isClosedStatus = job.status === 'completed' || job.status === 'closed'
   const chosen = parts.data?.find((p) => String(p.id) === String(pick.part_id))
   const canPhoto = can('job.work') && ['created', 'approved', 'in_progress', 'review'].includes(job.status)
 
@@ -710,15 +720,17 @@ export default function JobDetail() {
                         <td style={{ textAlign: 'right' }}>{p.qty}</td>
                         <td style={{ textAlign: 'right' }}>{money(p.qty * p.unit_cost)}</td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          {working && p.status !== 'returned' && (
+                          {((working && p.status !== 'returned') || (isClosedStatus && can('job.work') && p.status === 'issued')) && (
                             <button
                               type="button"
                               className="small"
+                              disabled={returningPartId === p.id}
                               onClick={() => returnPart(p)}
                               style={{ padding: '2px 6px', marginRight: '4px' }}
-                              title="Return unused material to store"
+                              title={isClosedStatus ? 'Return issued part to store' : 'Return unused material to store'}
+                              aria-label={`Return ${p.name}`}
                             >
-                              ↩
+                              {returningPartId === p.id ? '…' : '↩'}
                             </button>
                           )}
                           {working && (

@@ -490,7 +490,7 @@ export async function flushOfflineQueue(onProgress) {
   return { processed, failed, remaining: remaining.length, discardedOtherUser }
 }
 
-async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
+async function requestWithMeta(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
   const headers = { ...extraHeaders }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -506,7 +506,7 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
     }
     if (!isForm) {
       enqueueOfflineAction({ method, url, body })
-      return { _offlineQueued: true, message: 'Saved to offline sync queue.' }
+      return { data: { _offlineQueued: true, message: 'Saved to offline sync queue.' }, total: null, truncated: false }
     }
   }
 
@@ -528,13 +528,20 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
         throw sensErr
       }
       enqueueOfflineAction({ method, url, body })
-      return { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }
+      return { data: { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }, total: null, truncated: false }
     }
     // If GET failed, try returning cached copy
     if (method === 'GET') {
       try {
         const cached = localStorage.getItem(CACHE_PREFIX + url)
-        if (cached) return JSON.parse(cached)
+        if (cached) {
+          const parsed = JSON.parse(cached)
+          return {
+            data: parsed,
+            total: Array.isArray(parsed) ? parsed.length : null,
+            truncated: false,
+          }
+        }
       } catch { /* ignore */ }
     }
     throw new Error('Cannot reach the server. Check your connection and try again.')
@@ -582,11 +589,53 @@ async function request(method, url, body, isForm = false, skipQueue = false, ext
     } catch { /* quota exceeded */ }
   }
 
+  const rawTotal = res.headers?.get?.('X-Total-Count')
+  const parsedTotal = rawTotal != null && rawTotal !== '' && !Number.isNaN(Number(rawTotal)) ? Number(rawTotal) : null
+  const truncated = (res.headers?.get?.('X-Result-Truncated') || '').toLowerCase() === 'true'
+  return { data, total: parsedTotal, truncated }
+}
+
+async function request(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false) {
+  const { data } = await requestWithMeta(method, url, body, isForm, skipQueue, extraHeaders, skipAuthRedirect)
   return data
+}
+
+function appendQueryParams(url, params) {
+  const sep = url.includes('?') ? '&' : '?'
+  const qs = new URLSearchParams(params).toString()
+  return qs ? `${url}${sep}${qs}` : url
+}
+
+async function getPage(url, { limit = 100, offset = 0 } = {}) {
+  const target = appendQueryParams(url, { limit: String(limit), offset: String(offset) })
+  const { data, total, truncated } = await requestWithMeta('GET', target)
+  const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : [])
+  return {
+    data,
+    items,
+    total: total ?? items.length,
+    truncated,
+  }
+}
+
+async function getAll(url, { pageSize = 1000, maxPages = 25 } = {}) {
+  let offset = 0
+  const allItems = []
+  for (let page = 0; page < maxPages; page++) {
+    const { items, total, truncated } = await getPage(url, { limit: pageSize, offset })
+    allItems.push(...items)
+    if (!items.length || (!truncated && allItems.length >= total) || items.length < pageSize) {
+      break
+    }
+    offset += items.length
+  }
+  return allItems
 }
 
 export const api = {
   get: (u) => request('GET', u),
+  getPage,
+  getAll,
   post: (u, b = {}) => request('POST', u, b),
   put: (u, b) => request('PUT', u, b),
   patch: (u, b) => request('PATCH', u, b),

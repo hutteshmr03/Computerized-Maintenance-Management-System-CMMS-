@@ -29,15 +29,15 @@ export default function Contracts() {
   const canManageBudget = ['admin', 'super_admin', 'plant_head', 'maintenance_manager'].includes(user?.role)
 
   const { data: contracts, loading, error, reload } = useLoad(
-    () => (canContractView ? api.get('/api/contracts') : Promise.resolve([])),
+    () => (canContractView ? api.getAll('/api/contracts') : Promise.resolve([])),
     []
   )
-  const { data: vendors, reload: reloadVendors } = useLoad(() => api.get('/api/vendors'), [])
+  const { data: vendors, reload: reloadVendors } = useLoad(() => api.getAll('/api/vendors'), [])
   const { data: costing, reload: reloadCosting } = useLoad(
     () => (canCostingView ? api.get('/api/costing/summary') : Promise.resolve(null)),
     []
   )
-  const { data: assets } = useLoad(() => api.get('/api/assets'), [])
+  const { data: assets } = useLoad(() => api.getAll('/api/assets'), [])
 
   const [tab, setTab] = useState('amc') // amc | warranty | vendors | costing
   const [filterType, setFilterType] = useState('')

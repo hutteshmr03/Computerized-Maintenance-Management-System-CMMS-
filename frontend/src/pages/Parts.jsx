@@ -70,7 +70,7 @@ export default function Parts() {
   const manage = can('part.manage')
   const canProcure = can('procurement.manage') || manage
 
-  const { data: parts, error, loading, reload } = useLoad(() => api.get('/api/parts'), [])
+  const { data: parts, error, loading, reload } = useLoad(() => api.getAll('/api/parts'), [])
   const { data: warehouses, reload: reloadWarehouses } = useLoad(() => api.get('/api/warehouses'), [])
 
   const [tab, setTab] = useState('parts') // parts | stock | transactions | warehouses

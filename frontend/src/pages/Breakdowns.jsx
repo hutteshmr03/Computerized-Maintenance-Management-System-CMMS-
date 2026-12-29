@@ -8,10 +8,13 @@ import {
   Empty,
   ErrorNote,
   Loading,
+  PaginationBar,
   StatusBadge,
   fmtDateTime,
   useToast,
 } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const DOWNTIME_TYPES = {
   unplanned: { label: 'Unplanned Breakdown', bg: 'var(--tint-red-bg)', color: 'var(--tint-red-text)', border: 'var(--tint-red-border)' },
@@ -63,6 +66,8 @@ export default function Breakdowns({ initialTab = 'requests' }) {
   const [statusFilter, setStatusFilter] = useState('all')
   const [typeFilter, setTypeFilter] = useState('all')
   const [searchTerm, setSearchTerm] = useState('')
+  const [page, setPage] = useState(0)
+  const [totalBreakdowns, setTotalBreakdowns] = useState(0)
 
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [selectedBreakdown, setSelectedBreakdown] = useState(null)
@@ -87,18 +92,27 @@ export default function Breakdowns({ initialTab = 'requests' }) {
     setLoading(true)
     setError('')
     try {
-      const [bdRes, fcRes, reqRes, assetRes] = await Promise.all([
-        api.get(`/api/breakdowns?status=${statusFilter}&downtime_type=${typeFilter}`),
+      const bdParams = new URLSearchParams()
+      if (statusFilter) bdParams.set('status', statusFilter)
+      if (typeFilter) bdParams.set('downtime_type', typeFilter)
+      if (searchTerm.trim()) bdParams.set('q', searchTerm.trim())
+      const [bdPage, fcRes, reqPage, assetRes] = await Promise.all([
+        api.getPage(`/api/breakdowns?${bdParams.toString()}`, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
         api.get('/api/failure-codes').catch(() => []),
-        api.get('/api/requests').catch(() => []),
-        api.get('/api/assets').catch(() => []),
+        api.getPage('/api/requests?status=submitted', { limit: 1, offset: 0 }).catch(() => ({ total: 0, items: [] })),
+        api.getAll('/api/assets').catch(() => []),
       ])
+      const bdRes = bdPage?.data
       setData(bdRes || { summary: {}, items: [] })
+      setTotalBreakdowns(bdPage?.total ?? (bdRes?.items?.length || 0))
       setFailureCodes(fcRes || [])
-      const reqList = reqRes || []
+      const totalReqs = bdRes?.summary?.requests_total
+      const reqAllPage = totalReqs == null
+        ? await api.getPage('/api/requests', { limit: 1, offset: 0 }).catch(() => ({ total: 0 }))
+        : { total: totalReqs }
       setReqCounts({
-        pending: reqList.filter((r) => r.status === 'submitted').length,
-        total: reqList.length,
+        pending: reqPage?.total ?? 0,
+        total: reqAllPage?.total ?? 0,
       })
       setAssets(
         (assetRes || []).filter(
@@ -114,7 +128,7 @@ export default function Breakdowns({ initialTab = 'requests' }) {
 
   useEffect(() => {
     loadData()
-  }, [statusFilter, typeFilter])
+  }, [statusFilter, typeFilter, searchTerm, page])
 
   const handleTabChange = (nextTab) => {
     setActiveTab(nextTab)
@@ -259,7 +273,7 @@ export default function Breakdowns({ initialTab = 'requests' }) {
               type="button"
               className="chip"
               aria-pressed={statusFilter === k}
-              onClick={() => setStatusFilter(k)}
+              onClick={() => { setStatusFilter(k); setPage(0) }}
             >
               {label}
             </button>
@@ -269,7 +283,7 @@ export default function Breakdowns({ initialTab = 'requests' }) {
         <div className="bd-toolbar-right">
           <select
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
+            onChange={(e) => { setTypeFilter(e.target.value); setPage(0) }}
             className="bd-type-select"
           >
             <option value="all">All Downtime Types</option>
@@ -417,6 +431,8 @@ export default function Breakdowns({ initialTab = 'requests' }) {
           </div>
         )
       )}
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalBreakdowns} onPageChange={setPage} itemLabel="breakdowns" />
 
       {/* SCR-027 & SCR-028: BREAKDOWN DETAILS & ROOT CAUSE ANALYSIS MODAL */}
       {selectedBreakdown && (

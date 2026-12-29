@@ -594,3 +594,270 @@ def test_p3_issue6_gantt_reschedule_preserves_unchanged_end_and_span(client):
     )
     assert r_est.status_code == 200
     assert r_est.json()["scheduled_end"] == "2027-04-01T16:00:00Z"
+
+
+
+# =====================================================================
+# PHASE 4 — ISSUE 7: POST-CLOSURE RETURN API INTEGRITY & ISOLATION
+# =====================================================================
+def test_p4_issue7_post_closure_return_cost_credit_and_isolation(client):
+    env = _new_org_env(client)
+    part = client.post(
+        "/api/parts",
+        headers=env["adm"],
+        json={"sku": f"P4R-{uuid.uuid4().hex[:4]}", "name": "Seal Kit", "stock": 10, "unit_cost": 150.0, "warehouse_id": env["wh_id"]},
+    ).json()
+    with SessionLocal() as db:
+        ast = _seed_asset(db, env, "Return Seal Pump")
+        from app.security import hash_password
+        u_aud = m.User(organization_id=env["org_id"], site_id=env["site_id"], name="P4 Auditor", email=f"p4_aud_{uuid.uuid4().hex[:5]}@cmms.test", password_hash=hash_password("Pass@12345"), role="auditor")
+        u_c1 = m.User(organization_id=env["org_id"], site_id=env["site_id"], name="P4 Contractor 1", email=f"p4_c1_{uuid.uuid4().hex[:5]}@cmms.test", password_hash=hash_password("Pass@12345"), role="contractor")
+        u_c2 = m.User(organization_id=env["org_id"], site_id=env["site_id"], name="P4 Contractor 2", email=f"p4_c2_{uuid.uuid4().hex[:5]}@cmms.test", password_hash=hash_password("Pass@12345"), role="contractor")
+        db.add_all([u_aud, u_c1, u_c2])
+        db.commit()
+        ast_id, aud_email, c1_id, c2_email = ast.id, u_aud.email, u_c1.id, u_c2.email
+
+    aud_hdr = login(client, aud_email, "Pass@12345")
+    c2_hdr = login(client, c2_email, "Pass@12345")
+
+    wo = client.post("/api/jobs", headers=env["tech"], json={"asset_id": ast_id, "type": "repair", "title": "Post Closure Return WO", "cost_centre_id": env["cc_id"], "contractor_id": c1_id}).json()
+    jid = wo["id"]
+    client.post(f"/api/jobs/{jid}/action/send", headers=env["tech"], json={})
+    client.post(f"/api/jobs/{jid}/action/approve", headers=env["eng"], json={})
+    client.post(f"/api/jobs/{jid}/action/start", headers=env["tech"], json={})
+
+    jp_res = client.post(f"/api/jobs/{jid}/parts", headers=env["tech"], json={"part_id": part["id"], "qty": 2, "warehouse_id": env["wh_id"]})
+    assert jp_res.status_code == 201
+    jp_id = jp_res.json()["parts"][0]["id"]
+    for step in jp_res.json().get("checklists", []):
+        if step.get("is_mandatory") and not step.get("is_completed"):
+            client.post(f"/api/jobs/{jid}/checklists/{step['id']}/toggle", headers=env["tech"], json={"completed": True})
+    assert client.put(f"/api/jobs/{jid}/work", headers=env["tech"], json={"breakdown_reason": "Wear", "action_taken": "Replaced"}).status_code == 200
+
+    close_res = client.post(f"/api/jobs/{jid}/action/close", headers=env["mgr"], json={"signature_password": "Pass@12345", "signature_meaning": "Closed"})
+    assert close_res.status_code == 200
+    assert close_res.json()["parts_cost"] == 300.0
+    assert close_res.json()["parts"][0]["status"] == "issued"
+
+    # Another contractor gets 404; auditor without job.work cannot return (403)
+    assert client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=c2_hdr, json={}).status_code == 404
+    assert client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=aud_hdr, json={}).status_code == 403
+
+    # Authorized technician returns issued part AFTER closure -> 200, stock restored, budget credited once
+    ret1 = client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=env["tech"], json={})
+    assert ret1.status_code == 200
+    assert ret1.json()["parts"][0]["status"] == "returned"
+    assert ret1.json()["parts_cost"] == 0.0
+
+    # Duplicate return blocked 409, no double credit
+    assert client.post(f"/api/jobs/{jid}/parts/{jp_id}/return", headers=env["tech"], json={}).status_code == 409
+
+    with SessionLocal() as db:
+        cc = db.get(m.CostCentre, env["cc_id"])
+        p_row = db.get(m.SparePart, part["id"])
+        assert cc.budget_spent == 0.0
+        assert p_row.stock == 10
+
+
+# =====================================================================
+# PHASE 4 — ISSUE 8: ASSET EDIT WITHOUT LOCATION_ID SUCCEEDS & BLOCKS MOVES
+# =====================================================================
+def test_p4_issue8_asset_edit_omits_location_and_rejects_changes(client):
+    env = _new_org_env(client)
+    ast = client.post("/api/assets", headers=env["sa"], json={"name": "Movable Lathe", "is_movable": True, "location_id": env["loc_a"], "requires_calibration": False}).json()
+
+    # Updating specs without location_id succeeds cleanly and preserves location_id
+    r_ok = client.put(f"/api/assets/{ast['id']}", headers=env["sa"], json={"name": "Movable Lathe v2", "criticality": "A", "requires_calibration": True, "oee_performance_pct": 96.0})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["name"] == "Movable Lathe v2"
+    assert r_ok.json()["location_id"] == env["loc_a"]
+
+    # Attempting location move via PUT still rejected 409
+    r_bad = client.put(f"/api/assets/{ast['id']}", headers=env["sa"], json={"location_id": env["loc_b"]})
+    assert r_bad.status_code == 409
+
+
+# =====================================================================
+# PHASE 4 — ISSUE 9: PAGINATION >1,000 RECORDS & SERVER-SIDE FILTERS
+# =====================================================================
+def test_p4_issue9_pagination_beyond_1000_jobs_assets_parts_and_filters(client):
+    env = _new_org_env(client)
+    with SessionLocal() as db:
+        base_ast = _seed_asset(db, env, "Pagination Base Asset")
+        assets_bulk = [
+            m.Asset(
+                organization_id=env["org_id"],
+                site_id=env["site_id"],
+                location_id=env["loc_a"],
+                code=f"PG-{i:04d}",
+                name=f"Paginated Machine {i:04d}" if i != 1042 else "NeedleAsset 1042",
+                tier="asset",
+                criticality="B",
+                status="operational",
+                requires_calibration=False,
+            )
+            for i in range(1050)
+        ]
+        parts_bulk = [
+            m.SparePart(
+                organization_id=env["org_id"],
+                sku=f"PGP-{i:04d}",
+                name=f"Paginated Bearing {i:04d}" if i != 1037 else "SpecialPin 1037",
+                unit="pcs",
+                stock=5,
+                min_level=1,
+                max_level=20,
+                unit_cost=10.0,
+            )
+            for i in range(1045)
+        ]
+        db.add_all(assets_bulk + parts_bulk)
+        db.flush()
+
+        base_time = datetime(2026, 1, 1, 0, 0)
+        jobs_bulk = [
+            m.Job(
+                organization_id=env["org_id"],
+                site_id=env["site_id"],
+                wo_number=f"WO-PG-{i:04d}",
+                type="repair",
+                din_type="repair",
+                asset_id=base_ast.id,
+                title=f"Bulk WO {i:04d}" if i != 1035 else "NeedleJob 1035",
+                status="created" if i != 1035 else "in_progress",
+                assigned_to=env["tech2_id"] if i == 1035 else env["tech_id"],
+                created_by=env["tech_id"],
+                created_at=base_time + timedelta(minutes=i),
+            )
+            for i in range(1050)
+        ]
+        db.add_all(jobs_bulk)
+        db.commit()
+
+    # 1. /api/jobs defaults to 1000 with X-Total-Count=1050 and X-Result-Truncated=true
+    j_def = client.get("/api/jobs", headers=env["mgr"])
+    assert j_def.status_code == 200
+    assert int(j_def.headers["X-Total-Count"]) == 1050
+    assert j_def.headers.get("X-Result-Truncated") == "true"
+    assert len(j_def.json()) == 1000
+
+    # Offset pages cleanly reach 1001-1050 with zero overlap
+    j_p10 = client.get("/api/jobs?limit=100&offset=900", headers=env["mgr"]).json()
+    j_p11 = client.get("/api/jobs?limit=100&offset=1000", headers=env["mgr"]).json()
+    assert len(j_p11) == 50
+    assert not ({x["id"] for x in j_p10} & {x["id"] for x in j_p11})
+
+    # Server-side filter finds NeedleJob even though it sits in oldest bucket beyond default 1000!
+    j_mine = client.get(f"/api/jobs?status=open&assigned_to={env['tech2_id']}", headers=env["mgr"])
+    assert int(j_mine.headers["X-Total-Count"]) == 1
+    assert j_mine.json()[0]["title"] == "NeedleJob 1035"
+
+    # 2. /api/assets & /api/parts pagination beyond 1000 + server search
+    a_def = client.get("/api/assets", headers=env["mgr"])
+    assert int(a_def.headers["X-Total-Count"]) >= 1051
+    assert a_def.headers.get("X-Result-Truncated") == "true"
+    a_search = client.get("/api/assets?q=NeedleAsset", headers=env["mgr"]).json()
+    assert any(a["name"] == "NeedleAsset 1042" for a in a_search)
+
+    p_def = client.get("/api/parts", headers=env["mgr"])
+    assert int(p_def.headers["X-Total-Count"]) == 1045
+    assert p_def.headers.get("X-Result-Truncated") == "true"
+    p_tail = client.get("/api/parts?limit=100&offset=1000", headers=env["mgr"]).json()
+    assert len(p_tail) == 45
+    p_search = client.get("/api/parts?q=SpecialPin", headers=env["mgr"]).json()
+    assert len(p_search) == 1 and p_search[0]["name"] == "SpecialPin 1037"
+
+
+# =====================================================================
+# PHASE 4 — ISSUE 10: PLANNED MAINTENANCE SHARE VS PM COMPLIANCE
+# =====================================================================
+def test_p4_issue10_planned_maintenance_share_calculation_and_csv(client):
+    env = _new_org_env(client)
+    with SessionLocal() as db:
+        a = _seed_asset(db, env, "PlannedShare Mill", install_date=date(2025, 1, 1))
+        plan = m.MaintenancePlan(
+            organization_id=env["org_id"],
+            site_id=env["site_id"],
+            asset_id=a.id,
+            code=f"PM-SH-{uuid.uuid4().hex[:4]}",
+            title="Monthly PM",
+            din_type="servicing",
+            trigger_type="calendar",
+            interval_days=30,
+            next_due_date=date(2026, 5, 1),
+            estimated_hours=3.0,
+        )
+        db.add(plan)
+        db.flush()
+
+        # Empty -> planned_pct is None (NOT fake 0 or 100 or pm_compliance)
+        k_empty = app_main._compute_en13306_kpis(db, None, year=2026, organization_id=env["org_id"], as_of=datetime(2026, 6, 1))
+        assert k_empty["planned_pct"] is None
+        assert k_empty["reactive_pct"] is None
+
+        # Planned scheduled WO completed LATE (6.0h labour -> 100% planned share, 0% PM compliance!)
+        j_pm = m.Job(
+            organization_id=env["org_id"],
+            site_id=env["site_id"],
+            wo_number=f"WO-PM1-{uuid.uuid4().hex[:4]}",
+            type="scheduled",
+            din_type="servicing",
+            plan_id=plan.id,
+            asset_id=a.id,
+            title="Late Monthly PM",
+            status="completed",
+            due_date=date(2026, 2, 1),
+            created_by=env["tech_id"],
+            start_time=datetime(2026, 2, 5, 8, 0),
+            end_time=datetime(2026, 2, 5, 14, 0),
+            labour_hours=6.0,
+            created_at=datetime(2026, 2, 5, 8, 0),
+        )
+        # Corrective repair WO that ALSO has due_date & scheduled_start -> MUST count as reactive (4.0h), NOT planned!
+        j_rep = m.Job(
+            organization_id=env["org_id"],
+            site_id=env["site_id"],
+            wo_number=f"WO-RP1-{uuid.uuid4().hex[:4]}",
+            type="repair",
+            din_type="repair",
+            asset_id=a.id,
+            title="Scheduled Repair With Due Date",
+            status="completed",
+            due_date=date(2026, 3, 10),
+            scheduled_start=datetime(2026, 3, 10, 9, 0),
+            created_by=env["tech_id"],
+            breakdown_start_at=datetime(2026, 3, 10, 8, 0),
+            breakdown_end_at=datetime(2026, 3, 10, 12, 0),
+            labour_hours=4.0,
+            created_at=datetime(2026, 3, 10, 8, 0),
+        )
+        # Cancelled planned WO (10.0h) -> MUST be excluded from denominator!
+        j_cancel = m.Job(
+            organization_id=env["org_id"],
+            site_id=env["site_id"],
+            wo_number=f"WO-CN1-{uuid.uuid4().hex[:4]}",
+            type="scheduled",
+            din_type="servicing",
+            asset_id=a.id,
+            title="Cancelled PM",
+            status="cancelled",
+            created_by=env["tech_id"],
+            labour_hours=10.0,
+            created_at=datetime(2026, 4, 1, 8, 0),
+        )
+        db.add_all([j_pm, j_rep, j_cancel])
+        db.commit()
+
+    res = client.get("/api/reports/kpis?year=2026", headers=env["mgr"]).json()
+    # Planned labour = 6.0 / (6.0 + 4.0) = 60.0%; PM Compliance was 0.0% because late -> completely independent!
+    assert res["planned_pct"] == 60.0
+    assert res["reactive_pct"] == 40.0
+    assert res["pm_compliance_pct"] == 0.0
+
+    csv_text = app_main._build_kpis_csv(res)
+    assert "Planned Maintenance Share %,60.0%" in csv_text or '"Planned Maintenance Share %","60.0%"' in csv_text
+    assert '"PM Compliance %","0.0%"' in csv_text
+
+    title, body_txt, sched_csv = app_main._build_scheduled_report_payload(SessionLocal(), env["org_id"], "kpis", datetime(2026, 6, 1))
+    assert "Planned Maintenance Share: 60.0%" in body_txt
+    assert "Planned Maintenance Share %" in sched_csv

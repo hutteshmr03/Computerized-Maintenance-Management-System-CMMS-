@@ -21,8 +21,8 @@ export default function Workforce() {
   const canViewAllWorkforce = canManage || canDispatch
 
   const { data: techs, error, loading, reload } = useLoad(() => api.get('/api/technicians'), [])
-  const { data: shifts, reload: reloadShifts } = useLoad(() => api.get('/api/shifts'), [])
-  const { data: jobs, reload: reloadJobs } = useLoad(() => api.get('/api/jobs'), [])
+  const { data: shifts, reload: reloadShifts } = useLoad(() => api.getAll('/api/shifts'), [])
+  const { data: jobs, reload: reloadJobs } = useLoad(() => api.getAll('/api/jobs'), [])
 
   const [tab, setTab] = useState('technicians') // technicians | shifts | dispatch
   const [skillFilter, setSkillFilter] = useState('')

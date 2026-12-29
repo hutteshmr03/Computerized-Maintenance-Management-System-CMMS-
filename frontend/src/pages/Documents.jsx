@@ -8,11 +8,14 @@ import {
   ErrorNote,
   Loading,
   Modal,
+  PaginationBar,
   fmtDate,
   fmtDateTime,
   useLoad,
   useToast,
 } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const DOC_TYPES = {
   manual: { label: 'Manual', bg: 'var(--tint-blue-bg)', color: 'var(--tint-blue-text)' },
@@ -56,14 +59,43 @@ export default function Documents() {
     return false
   }
 
-  const { data: docsData, error, loading, reload } = useLoad(() => api.get('/api/documents'), [])
-  const { data: sops, reload: reloadSops } = useLoad(() => api.get('/api/sops'), [])
-  const { data: assets } = useLoad(() => api.get('/api/assets'), [])
-
   const [tab, setTab] = useState('docs') // docs | sops
   const [docTypeFilter, setDocTypeFilter] = useState('all')
   const [sopStatusFilter, setSopStatusFilter] = useState('all')
   const [searchTerm, setSearchTerm] = useState('')
+  const [docsPageNum, setDocsPageNum] = useState(0)
+  const [sopsPageNum, setSopsPageNum] = useState(0)
+
+  const docsQuery = (() => {
+    const p = new URLSearchParams()
+    if (docTypeFilter && docTypeFilter !== 'all') p.set('doc_type', docTypeFilter)
+    if (searchTerm.trim()) p.set('q', searchTerm.trim())
+    const qs = p.toString()
+    return qs ? `/api/documents?${qs}` : '/api/documents'
+  })()
+
+  const sopsQuery = (() => {
+    const p = new URLSearchParams()
+    if (sopStatusFilter && sopStatusFilter !== 'all') p.set('status', sopStatusFilter)
+    if (searchTerm.trim()) p.set('q', searchTerm.trim())
+    const qs = p.toString()
+    return qs ? `/api/sops?${qs}` : '/api/sops'
+  })()
+
+  const { data: docsPageData, error, loading, reload } = useLoad(
+    () => api.getPage(docsQuery, { limit: PAGE_SIZE, offset: docsPageNum * PAGE_SIZE }),
+    [docsQuery, docsPageNum],
+  )
+  const docsData = docsPageData?.data
+  const totalDocs = docsPageData?.total ?? (docsData?.items?.length || 0)
+
+  const { data: sopsPageData, reload: reloadSops } = useLoad(
+    () => api.getPage(sopsQuery, { limit: PAGE_SIZE, offset: sopsPageNum * PAGE_SIZE }),
+    [sopsQuery, sopsPageNum],
+  )
+  const sops = sopsPageData?.items
+  const totalSops = sopsPageData?.total ?? (sops?.length || 0)
+  const { data: assets } = useLoad(() => api.getAll('/api/assets'), [])
 
   const [showUploadModal, setShowUploadModal] = useState(false)
   const [showSopModal, setShowSopModal] = useState(false)
@@ -236,7 +268,7 @@ export default function Documents() {
       {tab === 'docs' && (
         <>
           <div className="tb" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <select value={docTypeFilter} onChange={(e) => setDocTypeFilter(e.target.value)} style={{ width: 'auto', minWidth: '185px' }}>
+            <select value={docTypeFilter} onChange={(e) => { setDocTypeFilter(e.target.value); setDocsPageNum(0) }} style={{ width: 'auto', minWidth: '185px' }}>
               <option value="all">All Document Types</option>
               <option value="manual">Manuals</option>
               <option value="ce_certificate">CE Certificates</option>
@@ -248,7 +280,7 @@ export default function Documents() {
               type="search"
               placeholder="Search document title, machine..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => { setSearchTerm(e.target.value); setDocsPageNum(0); setSopsPageNum(0) }}
               style={{ minWidth: '240px', maxWidth: '320px' }}
             />
           </div>
@@ -307,6 +339,7 @@ export default function Documents() {
               </table>
             </div>
           )}
+          <PaginationBar page={docsPageNum} pageSize={PAGE_SIZE} total={totalDocs} onPageChange={setDocsPageNum} itemLabel="documents" />
         </>
       )}
 
@@ -322,7 +355,7 @@ export default function Documents() {
                 ['rejected', 'Rejected'],
                 ['archived', 'Archived'],
               ].map(([k, label]) => (
-                <button key={k} type="button" className="chip" aria-pressed={sopStatusFilter === k} onClick={() => setSopStatusFilter(k)}>
+                <button key={k} type="button" className="chip" aria-pressed={sopStatusFilter === k} onClick={() => { setSopStatusFilter(k); setSopsPageNum(0) }}>
                   {label}
                 </button>
               ))}
@@ -331,7 +364,7 @@ export default function Documents() {
               type="search"
               placeholder="Search SOP code, title, category..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => { setSearchTerm(e.target.value); setSopsPageNum(0); setDocsPageNum(0) }}
               style={{ minWidth: '240px', maxWidth: '320px' }}
             />
           </div>
@@ -458,6 +491,7 @@ export default function Documents() {
               </table>
             </div>
           )}
+          <PaginationBar page={sopsPageNum} pageSize={PAGE_SIZE} total={totalSops} onPageChange={setSopsPageNum} itemLabel="SOPs" />
         </>
       )}
 

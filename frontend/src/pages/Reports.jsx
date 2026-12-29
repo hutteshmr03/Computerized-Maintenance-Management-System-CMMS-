@@ -65,7 +65,7 @@ export default function Reports() {
   const { can } = useAuth()
   const toast = useToast()
   const [tab, setTab] = useState('kpis')
-  const assets = useLoad(() => api.get('/api/assets'), [])
+  const assets = useLoad(() => api.getAll('/api/assets'), [])
   const [assetId, setAssetId] = useState('')
   const [bdAssetId, setBdAssetId] = useState('')
   const [dateFrom, setDateFrom] = useState('')

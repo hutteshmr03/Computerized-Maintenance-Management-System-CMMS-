@@ -2,7 +2,9 @@ import { useState, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, Loading, Modal, useLoad, useToast, fmtDate } from '../ui.jsx'
+import { Empty, ErrorNote, Loading, Modal, PaginationBar, useLoad, useToast, fmtDate } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 function LogCalibrationModal({ assets, onClose, onSaved }) {
   const toast = useToast()
@@ -184,9 +186,23 @@ export default function Calibration() {
   const [modalOpen, setModalOpen] = useState(false)
   const [selectedAsset, setSelectedAsset] = useState('')
   const [filterDueSoon, setFilterDueSoon] = useState(false)
+  const [page, setPage] = useState(0)
 
-  const { data: calibrations, error, loading, reload } = useLoad(() => api.get('/api/calibrations'), [])
-  const { data: assets } = useLoad(() => api.get('/api/assets?requires_calibration=true'), [])
+  const calQuery = (() => {
+    const p = new URLSearchParams()
+    if (selectedAsset) p.set('asset_id', String(selectedAsset))
+    if (filterDueSoon) p.set('due_soon', 'true')
+    const qs = p.toString()
+    return qs ? `/api/calibrations?${qs}` : '/api/calibrations'
+  })()
+
+  const { data: calPage, error, loading, reload } = useLoad(
+    () => api.getPage(calQuery, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+    [calQuery, page],
+  )
+  const calibrations = calPage?.items
+  const totalCalibrations = calPage?.total ?? (calibrations?.length || 0)
+  const { data: assets } = useLoad(() => api.getAll('/api/assets?requires_calibration=true'), [])
 
   const canManage = can('asset.create') || can('asset.edit') || can('calibration.manage') || ['super_admin', 'maintenance_manager', 'plant_head'].includes(user?.role)
 
@@ -230,7 +246,7 @@ export default function Calibration() {
           <select
             id="filter-asset"
             value={selectedAsset}
-            onChange={(e) => setSelectedAsset(e.target.value)}
+            onChange={(e) => { setSelectedAsset(e.target.value); setPage(0) }}
             className="cal-asset-select"
           >
             <option value="">All Assets ({assets?.length || 0})</option>
@@ -246,7 +262,7 @@ export default function Calibration() {
           <input
             type="checkbox"
             checked={filterDueSoon}
-            onChange={(e) => setFilterDueSoon(e.target.checked)}
+            onChange={(e) => { setFilterDueSoon(e.target.checked); setPage(0) }}
           />
           <span>
             Show only due within 30 days
@@ -359,6 +375,8 @@ export default function Calibration() {
           </table>
         </div>
       )}
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={totalCalibrations} onPageChange={setPage} itemLabel="calibrations" />
 
       {modalOpen && (
         <LogCalibrationModal

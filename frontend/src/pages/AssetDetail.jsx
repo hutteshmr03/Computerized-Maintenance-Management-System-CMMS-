@@ -32,7 +32,7 @@ export default function AssetDetail() {
     `asset:${id}`
   )
   const locs = useLoad(() => (canViewDetails ? api.get('/api/locations') : Promise.resolve([])), [canViewDetails], 'static:locs')
-  const parts = useLoad(() => (canViewDetails ? api.get('/api/parts') : Promise.resolve([])), [canViewDetails], 'static:parts')
+  const parts = useLoad(() => (canViewDetails ? api.getAll('/api/parts') : Promise.resolve([])), [canViewDetails], 'static:parts')
   const [tab, setTab] = useState('jobs')
   const [target, setTarget] = useState('')
   const [err, setErr] = useState('')
@@ -416,6 +416,7 @@ export default function AssetDetail() {
         <EditAssetModal
           asset={a}
           locations={locs.data || []}
+          canTransfer={can('asset.transfer')}
           onClose={() => setEditingAsset(false)}
           onSaved={() => {
             setEditingAsset(false)
@@ -428,11 +429,10 @@ export default function AssetDetail() {
   )
 }
 
-function EditAssetModal({ asset, locations, onClose, onSaved }) {
+function EditAssetModal({ asset, locations, canTransfer, onClose, onSaved }) {
   const siteLocations = primarySiteLocations(locations)
   const [f, setF] = useState({
     name: asset.name || '',
-    location_id: asset.location_id ? String(asset.location_id) : '',
     criticality: asset.criticality || 'B',
     requires_calibration: asset.requires_calibration !== false,
     under_warranty: Boolean(asset.under_warranty),
@@ -449,7 +449,6 @@ function EditAssetModal({ asset, locations, onClose, onSaved }) {
     try {
       await api.put(`/api/assets/${asset.id}`, {
         name: f.name.trim(),
-        location_id: f.location_id ? Number(f.location_id) : undefined,
         criticality: f.criticality,
         requires_calibration: f.requires_calibration,
         under_warranty: f.under_warranty,
@@ -475,11 +474,27 @@ function EditAssetModal({ asset, locations, onClose, onSaved }) {
         <div className="grid2" style={{ gap: '12px' }}>
           <div>
             <label>Location *</label>
-            <select value={f.location_id} onChange={(e) => setF({ ...f, location_id: e.target.value })}>
+            <select
+              value={asset.location_id ? String(asset.location_id) : ''}
+              disabled
+              title="Location changes require an approved Asset Transfer"
+            >
               {siteLocations.map((l) => (
                 <option key={l.id} value={l.id}>{l.displayName}</option>
               ))}
+              {!siteLocations.some((l) => String(l.id) === String(asset.location_id)) && (
+                <option value={asset.location_id ? String(asset.location_id) : ''}>
+                  {siteLabelForLocation(asset.location, locations) || 'Current Location'}
+                </option>
+              )}
             </select>
+            <div className="small muted" style={{ marginTop: '4px' }}>
+              {canTransfer ? (
+                <>Location changes require an approved <Link to="/transfers" onClick={onClose}>Asset Transfer</Link>.</>
+              ) : (
+                'Location changes require an approved Asset Transfer.'
+              )}
+            </div>
           </div>
           <div>
             <label>Criticality</label>

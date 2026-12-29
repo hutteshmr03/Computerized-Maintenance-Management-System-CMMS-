@@ -1,7 +1,10 @@
+import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import { useAuth } from '../auth.jsx'
-import { Empty, ErrorNote, JobRow, Loading, useLoad } from '../ui.jsx'
+import { Empty, ErrorNote, JobRow, Loading, PaginationBar, useLoad } from '../ui.jsx'
+
+const PAGE_SIZE = 100
 
 const FILTERS = [
   ['open', 'Open'],
@@ -17,22 +20,35 @@ export default function Jobs() {
   const { user, can } = useAuth()
   const [params, setParams] = useSearchParams()
   const filter = params.get('filter') || 'open'
-  const { data, error, loading } = useLoad(() => api.get('/api/jobs'), [])
-  const reqs = useLoad(() => api.get('/api/requests?status=submitted').catch(() => []), [])
-  const pendingReqCount = (reqs.data || []).length
+  const [page, setPage] = useState(0)
 
-  const OPEN = ['created', 'planned', 'sent_for_approval', 'approved', 'in_progress', 'review']
-  const test = {
-    open: (j) => OPEN.includes(j.status),
-    approval: (j) => j.status === 'sent_for_approval',
-    mine: (j) => j.assigned_to === user.id && OPEN.includes(j.status),
-    repair: (j) => j.type === 'repair',
-    scheduled: (j) => j.type === 'scheduled',
-    completed: (j) => j.status === 'completed',
-    warranty: (j) => j.type === 'repair' && j.warranty,
-    all: () => true,
-  }[filter] || (() => true)
-  const rows = (data || []).filter(test)
+  useEffect(() => {
+    setPage(0)
+  }, [filter])
+
+  const queryPath = (() => {
+    const p = new URLSearchParams()
+    if (filter === 'open') p.set('status', 'open')
+    else if (filter === 'approval') p.set('status', 'sent_for_approval')
+    else if (filter === 'mine') {
+      p.set('status', 'open')
+      if (user?.id) p.set('assigned_to', String(user.id))
+    } else if (filter === 'repair') p.set('job_type', 'repair')
+    else if (filter === 'scheduled') p.set('job_type', 'scheduled')
+    else if (filter === 'completed') p.set('status', 'completed')
+    else if (filter === 'warranty') p.set('warranty', 'true')
+    const qs = p.toString()
+    return qs ? `/api/jobs?${qs}` : '/api/jobs'
+  })()
+
+  const { data: pageData, error, loading } = useLoad(
+    () => api.getPage(queryPath, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
+    [queryPath, page],
+  )
+  const reqs = useLoad(() => api.getPage('/api/requests?status=submitted', { limit: 1, offset: 0 }).catch(() => ({ total: 0, items: [] })), [])
+  const pendingReqCount = reqs.data?.total ?? 0
+  const rows = pageData?.items || []
+  const total = pageData?.total ?? rows.length
 
   return (
     <div>
@@ -61,9 +77,10 @@ export default function Jobs() {
         {filter === 'warranty' && <button className="chip" aria-pressed>Repairs under warranty</button>}
       </div>
       <ErrorNote error={error} />
-      {loading && !data && <Loading />}
-      {data && rows.length === 0 && <Empty title="No jobs here">Try another filter, or create a new job.</Empty>}
+      {loading && !pageData && <Loading />}
+      {pageData && rows.length === 0 && <Empty title="No jobs here">Try another filter, or create a new job.</Empty>}
       <div className="tickets">{rows.map((j) => <JobRow key={j.id} job={j} />)}</div>
+      <PaginationBar page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} itemLabel="jobs" />
     </div>
   )
 }

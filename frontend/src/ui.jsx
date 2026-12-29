@@ -327,7 +327,7 @@ if (typeof window !== 'undefined') {
 }
 
 export function useLoad(fn, deps = [], cacheKey = '') {
-  const key = cacheKey || (deps.length > 0 ? deps.map(String).join(':') : '')
+  const key = cacheKey || ''
   const [data, setData] = useState(() => (key && memoryCache.has(key) ? memoryCache.get(key) : null))
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(() => !(key && memoryCache.has(key)))
@@ -521,4 +521,45 @@ export function siteLabelForLocation(locationName, locations = []) {
   const clean = String(locationName).trim().toLowerCase()
   const match = (locations || []).find((l) => String(l.name || '').trim().toLowerCase() === clean)
   return match?.site_name || locationName
+}
+
+export function PaginationBar({ page = 0, pageSize = 100, total = 0, onPageChange, itemLabel = 'items' }) {
+  if (total <= pageSize && page === 0) return null
+  const start = total === 0 ? 0 : page * pageSize + 1
+  const end = Math.min(total, (page + 1) * pageSize)
+  const hasPrev = page > 0
+  const hasNext = (page + 1) * pageSize < total
+  return (
+    <div
+      className="row"
+      style={{
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginTop: '12px',
+        padding: '8px 12px',
+      }}
+    >
+      <span className="small muted">
+        Showing {start}–{end} of {total} {itemLabel}
+      </span>
+      <div className="row" style={{ gap: '8px' }}>
+        <button
+          type="button"
+          className="bt"
+          disabled={!hasPrev}
+          onClick={() => onPageChange(Math.max(0, page - 1))}
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          className="bt"
+          disabled={!hasNext}
+          onClick={() => onPageChange(page + 1)}
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  )
 }

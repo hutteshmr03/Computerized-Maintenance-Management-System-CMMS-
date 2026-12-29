@@ -405,7 +405,7 @@ function AddNodeModal({ onClose, onAdded }) {
   const [expectedLifeYears, setExpectedLifeYears] = useState('')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
-  const { data: allAssets } = useLoad(() => api.get('/api/assets'))
+  const { data: allAssets } = useLoad(() => api.getAll('/api/assets'))
 
   const handleSubmit = async (e) => {
     e.preventDefault()
