@@ -71,6 +71,7 @@ from .security import (
     require_tenant_org_id,
     resolve_create_org,
     resolve_create_site,
+    resolve_custom_role_for_user,
     signed_file_url,
     tenant_scope,
     validate_new_password_strength,
@@ -1844,7 +1845,9 @@ def get_user_permissions(u: m.User, db: Session | None = None) -> list[str]:
     if u.role == "super_admin":
         return ["*"]
     if db is not None:
-        cr = db.scalar(select(m.CustomRole).where(m.CustomRole.name == u.role))
+        cr, blocked = resolve_custom_role_for_user(db, u)
+        if blocked:
+            return []
         if cr is not None:
             perms = set(cr.privileges or [])
             for p in list(perms):
@@ -9330,18 +9333,10 @@ def admin_reconcile_sops(
         raise HTTPException(403, "Admin role required to reconcile historical SOPs.")
     from .reconcile import reconcile_historical_sops
 
-    scoped_org: int | None
-    if user.role == "super_admin":
-        scoped_org = organization_id
-    else:
-        scoped_org = require_tenant_org_id(user)
-        if organization_id is not None and int(organization_id) != int(scoped_org):
-            raise HTTPException(403, "Cross-organization reconciliation is restricted to Super Admin.")
-
     report = reconcile_historical_sops(
         db,
         apply=bool(apply),
-        organization_id=scoped_org,
+        organization_id=organization_id,
         actor=user,
     )
     if apply:
@@ -9941,8 +9936,18 @@ def _validate_user_role_assignment(
     if not is_builtin and cr is None:
         raise HTTPException(422, f"Invalid or nonexistent role '{clean_role}'.")
 
-    if not is_builtin and cr is not None and cr.organization_id is not None:
-        if int(cr.organization_id) != int(target_org_id):
+    if not is_builtin and cr is not None:
+        if cr.organization_id is None and not bool(getattr(cr, "is_global", False)):
+            raise HTTPException(
+                409,
+                f"Custom role '{clean_role}' lacks organization ownership and requires ownership resolution before assignment.",
+            )
+        if bool(getattr(cr, "review_required", False)):
+            raise HTTPException(
+                409,
+                f"Custom role '{clean_role}' requires admin ownership review before assigning users.",
+            )
+        if cr.organization_id is not None and int(cr.organization_id) != int(target_org_id):
             if not is_admin_user(acting_user):
                 raise HTTPException(
                     403,
@@ -10378,15 +10383,22 @@ def ensure_builtin_roles(db: Session):
         existing = db.scalar(select(m.CustomRole).where(m.CustomRole.name == r["name"]))
         if not existing:
             cr = m.CustomRole(
+                organization_id=None,
                 name=r["name"],
                 display_name=r["display_name"],
                 privileges=r["privileges"],
                 revoked_defaults=[],
+                is_global=True,
+                review_required=False,
+                review_notes="",
                 created_by="System Built-in",
                 created_at=utcnow(),
             )
             db.add(cr)
         else:
+            if not bool(getattr(existing, "is_global", False)) or existing.organization_id is not None:
+                existing.is_global = True
+                existing.organization_id = None
             cur = list(existing.privileges or [])
             revoked = set(getattr(existing, "revoked_defaults", None) or [])
             if "*" not in cur:
@@ -10408,7 +10420,13 @@ def list_custom_roles(db: Session = Depends(get_db), user: m.User = Depends(curr
     stmt = select(m.CustomRole)
     if not is_admin_user(user):
         org_id = require_tenant_org_id(user)
-        stmt = stmt.where(or_(m.CustomRole.organization_id.is_(None), m.CustomRole.organization_id == org_id))
+        stmt = stmt.where(
+            or_(
+                m.CustomRole.is_global == True,
+                m.CustomRole.name.in_(SYSTEM_BUILTIN_ROLES),
+                m.CustomRole.organization_id == org_id,
+            )
+        )
     roles = db.scalars(stmt).all()
     canonical = [r["name"] for r in DEFAULT_BUILTIN_ROLES]
     order_map = {name: i for i, name in enumerate(canonical)}
@@ -10421,6 +10439,9 @@ def list_custom_roles(db: Session = Depends(get_db), user: m.User = Depends(curr
             "display_name": r.display_name,
             "privileges": r.privileges or [],
             "is_builtin": r.name in m.VALID_ROLES or r.name in ("admin", "super_admin"),
+            "is_global": bool(getattr(r, "is_global", False) or r.name in SYSTEM_BUILTIN_ROLES),
+            "review_required": bool(getattr(r, "review_required", False)),
+            "review_notes": getattr(r, "review_notes", "") or "",
             "created_by": r.created_by,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
@@ -10462,6 +10483,9 @@ def create_custom_role(body: RoleCreateIn, db: Session = Depends(get_db), user: 
         name=clean_name,
         display_name=body.display_name.strip() or clean_name,
         privileges=privs,
+        is_global=False,
+        review_required=False,
+        review_notes="",
         created_by=user.name or user.email,
         created_at=utcnow(),
     )
@@ -10477,6 +10501,9 @@ def create_custom_role(body: RoleCreateIn, db: Session = Depends(get_db), user: 
         "display_name": new_role.display_name,
         "privileges": new_role.privileges,
         "is_builtin": False,
+        "is_global": False,
+        "review_required": False,
+        "review_notes": "",
         "created_by": new_role.created_by,
         "created_at": new_role.created_at.isoformat() if new_role.created_at else None,
     }
@@ -10503,10 +10530,11 @@ def update_custom_role(role_id: str, body: RoleUpdateIn, db: Session = Depends(g
         raise HTTPException(404, "Role not found.")
 
     is_builtin = role.name in m.VALID_ROLES or role.name in ("admin", "super_admin")
+    is_global_role = is_builtin or bool(getattr(role, "is_global", False))
     if not is_admin_user(user):
-        if is_builtin:
+        if is_builtin or is_global_role:
             raise HTTPException(403, "Only an administrator may modify built-in system roles.")
-        if role.organization_id is not None and int(role.organization_id) != require_tenant_org_id(user):
+        if role.organization_id is None or int(role.organization_id) != require_tenant_org_id(user):
             raise HTTPException(404, "Role not found.")
         if "*" in (body.privileges or []) or "user.manage" in (body.privileges or []):
             raise HTTPException(403, "Only an administrator may grant administrative privileges.")
@@ -10546,8 +10574,8 @@ def delete_custom_role(role_id: str, db: Session = Depends(get_db), user: m.User
     if not role:
         raise HTTPException(404, "Role not found.")
 
-    if not is_admin_user(user) and role.organization_id is not None:
-        if int(role.organization_id) != require_tenant_org_id(user):
+    if not is_admin_user(user) and not (role.name in SYSTEM_BUILTIN_ROLES or bool(getattr(role, "is_global", False))):
+        if role.organization_id is None or int(role.organization_id) != require_tenant_org_id(user):
             raise HTTPException(404, "Role not found.")
 
     if role.name in m.VALID_ROLES or role.name in ("admin", "super_admin"):
@@ -10558,10 +10586,152 @@ def delete_custom_role(role_id: str, db: Session = Depends(get_db), user: m.User
         raise HTTPException(400, f"Cannot delete role '{role.display_name}' because {user_count} user(s) are assigned to it.")
 
     role_name = role.name
+    role_org = role.organization_id or require_tenant_org_id(user)
     db.delete(role)
-    audit(db, user, "delete_role", "custom_role", role.id, f"Deleted custom role {role_name}")
+    audit(db, user, "delete_role", "custom_role", role.id, f"Deleted custom role {role_name}", organization_id=role_org)
     db.commit()
     return {"ok": True, "message": f"Role '{role_name}' deleted."}
+
+
+@app.post("/api/admin/roles/{role_id}/resolve-ownership")
+def resolve_custom_role_ownership(
+    role_id: str,
+    body: dict | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Assign unambiguous organization ownership or split a multi-tenant legacy custom role per org."""
+    if not is_admin_user(user):
+        raise HTTPException(403, "Admin role required to resolve role ownership.")
+    role = db.get(m.CustomRole, int(role_id)) if role_id.isdigit() else db.scalar(select(m.CustomRole).where(m.CustomRole.name == role_id))
+    if not role:
+        raise HTTPException(404, "Role not found.")
+    if role.name in SYSTEM_BUILTIN_ROLES or bool(getattr(role, "is_global", False)):
+        raise HTTPException(409, "Built-in global roles do not require organization ownership resolution.")
+
+    payload = body or {}
+    action = (payload.get("action") or "assign").strip().lower()
+    if action not in ("assign", "split"):
+        raise HTTPException(422, "Action must be 'assign' or 'split'.")
+
+    assigned_users = db.scalars(select(m.User).where(m.User.role == role.name)).all()
+    assigned_orgs = sorted({int(u.organization_id) for u in assigned_users if u.organization_id is not None})
+
+    if action == "assign":
+        target_org = payload.get("organization_id")
+        if type(target_org) is not int or target_org <= 0:
+            raise HTTPException(422, "Valid positive integer organization_id is required.")
+        org = db.get(m.Organization, target_org)
+        if not org:
+            raise HTTPException(404, "Target organization not found.")
+        other_orgs = [oid for oid in assigned_orgs if oid != target_org]
+        if other_orgs:
+            raise HTTPException(
+                409,
+                f"Role is assigned to users in multiple organizations ({assigned_orgs}); use split resolution instead.",
+            )
+        before_state = {
+            "organization_id": role.organization_id,
+            "review_required": bool(getattr(role, "review_required", False)),
+        }
+        role.organization_id = target_org
+        role.is_global = False
+        role.review_required = False
+        role.review_notes = ""
+        audit(
+            db,
+            user,
+            "role_resolve_ownership",
+            "custom_role",
+            role.id,
+            f"Assigned custom role '{role.name}' to organization {target_org}",
+            before_state=before_state,
+            after_state={"organization_id": target_org, "review_required": False},
+            organization_id=target_org,
+        )
+        db.commit()
+        return {
+            "id": role.id,
+            "name": role.name,
+            "organization_id": role.organization_id,
+            "review_required": False,
+        }
+
+    # Split multi-tenant legacy role into separate per-organization custom roles
+    if len(assigned_orgs) < 2:
+        raise HTTPException(409, "Split resolution is only applicable when users span multiple organizations.")
+
+    created_roles: list[dict] = []
+    old_name = role.name
+    old_privs = list(role.privileges or [])
+    for oid in assigned_orgs:
+        base_slug = f"{old_name[:48]}_org{oid}"
+        candidate = base_slug
+        suffix = 1
+        while db.scalar(select(m.CustomRole.id).where(m.CustomRole.name == candidate)) is not None:
+            candidate = f"{base_slug[:55]}_{suffix}"
+            suffix += 1
+        scoped = m.CustomRole(
+            organization_id=oid,
+            name=candidate,
+            display_name=f"{role.display_name} (Org {oid})"[:100],
+            privileges=old_privs,
+            revoked_defaults=[],
+            is_global=False,
+            review_required=False,
+            review_notes="",
+            created_by=user.name or user.email,
+            created_at=utcnow(),
+        )
+        db.add(scoped)
+        db.flush()
+        reassigned = 0
+        for u in assigned_users:
+            if int(u.organization_id or 0) == oid:
+                u.role = candidate
+                reassigned += 1
+        audit(
+            db,
+            user,
+            "role_resolve_ownership",
+            "custom_role",
+            scoped.id,
+            f"Split legacy role '{old_name}' into org-scoped '{candidate}' ({reassigned} user(s))",
+            organization_id=oid,
+        )
+        created_roles.append({
+            "id": scoped.id,
+            "name": candidate,
+            "organization_id": oid,
+            "reassigned_users": reassigned,
+        })
+
+    db.delete(role)
+    db.commit()
+    return {"action": "split", "retired_role": old_name, "created_roles": created_roles}
+
+
+@app.post("/api/admin/reconcile/roles")
+def admin_reconcile_roles(
+    apply: bool = False,
+    organization_id: int | None = None,
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Run safe legacy custom-role ownership reconciliation (dry-run by default)."""
+    if not is_admin_user(user):
+        raise HTTPException(403, "Admin role required to reconcile custom roles.")
+    from .reconcile import reconcile_legacy_custom_roles
+
+    report = reconcile_legacy_custom_roles(
+        db,
+        apply=bool(apply),
+        organization_id=organization_id,
+        actor=user,
+    )
+    if apply:
+        db.commit()
+    return report
 
 
 @app.get("/api/roles/privileges")

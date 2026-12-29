@@ -879,6 +879,9 @@ class CustomRole(Base):
     display_name = Column(String(100), nullable=False)
     privileges = Column(JSON, nullable=False, default=list)
     revoked_defaults = Column(JSON, nullable=True, default=list)
+    is_global = Column(Boolean, nullable=False, default=False)
+    review_required = Column(Boolean, nullable=False, default=False)
+    review_notes = Column(String(300), nullable=False, default="")
     created_by = Column(String(120), nullable=True)
     created_at = Column(DateTime, default=utcnow)
 

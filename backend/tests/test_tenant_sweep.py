@@ -46,6 +46,9 @@ GLOBAL_ALLOWLIST_ROUTES = {
     ("PUT", "/api/security-settings"),
     ("GET", "/api/plans/scheduler-status"),
     ("POST", "/api/organizations"),
+    ("POST", "/api/admin/reconcile/sops"),
+    ("POST", "/api/admin/reconcile/roles"),
+    ("POST", "/api/admin/roles/{role_id}/resolve-ownership"),
     ("GET", "/uploads/{filename}"),  # signature-protected
 }
 
@@ -136,6 +139,7 @@ TENANT_SCOPED_ROUTES = {
     ("PUT", "/api/sops/{sop_id}"),
     ("PUT", "/api/sops/{sop_id}/revisions/{revision_id}"),
     ("POST", "/api/sops/{sop_id}/action/{action}"),
+    ("POST", "/api/sops/{sop_id}/resolve-legacy-review"),
     ("GET", "/api/signatures"),
     ("GET", "/api/vendors"),
     ("POST", "/api/vendors"),

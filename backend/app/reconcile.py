@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from . import models as m
 from .db import SessionLocal, utcnow
+from .security import SYSTEM_BUILTIN_ROLES
 
 _SOP_AUTHOR_ACTIONS = frozenset({"create_sop", "sop_revise"})
 _SOP_EDITOR_ACTIONS = frozenset({"sop_edit", "sop_update", "edit_sop", "sop_draft_edit"})
@@ -536,6 +537,196 @@ def reconcile_historical_sops(
     }
 
 
+def reconcile_legacy_custom_roles(
+    db: Session,
+    *,
+    apply: bool = False,
+    organization_id: int | None = None,
+    actor: m.User | None = None,
+) -> dict[str, Any]:
+    """Inspect legacy CustomRole rows lacking organization_id.
+
+    Dry-run by default (apply=False).
+    - Built-in roles are preserved globally (is_global=True, organization_id=None).
+    - Custom roles with 1 unanimous organization across assigned users (and no
+      conflicting audit orgs) can be assigned that organization_id when apply=True.
+    - Unused (0 assigned users), shared (>1 org), or conflicting roles are flagged
+      review_required=True and NEVER guessed or auto-assigned.
+    """
+    roles = db.scalars(select(m.CustomRole).order_by(m.CustomRole.id)).all()
+
+    report_items: list[dict[str, Any]] = []
+    builtin_global = 0
+    already_scoped = 0
+    recovered_single_org = 0
+    flagged_unused = 0
+    flagged_shared = 0
+    flagged_conflict = 0
+
+    for role in roles:
+        is_builtin = role.name in SYSTEM_BUILTIN_ROLES or bool(getattr(role, "is_global", False))
+        if is_builtin:
+            builtin_global += 1
+            if apply and (not bool(getattr(role, "is_global", False)) or role.organization_id is not None):
+                role.is_global = True
+                role.organization_id = None
+                role.review_required = False
+                role.review_notes = ""
+            continue
+
+        if role.organization_id is not None:
+            if organization_id is not None and int(role.organization_id) != int(organization_id):
+                continue
+            already_scoped += 1
+            report_items.append({
+                "role_id": role.id,
+                "name": role.name,
+                "display_name": role.display_name,
+                "classification": "already_scoped",
+                "organization_id": int(role.organization_id),
+                "proposed_organization_id": int(role.organization_id),
+                "assigned_org_ids": [],
+                "audit_org_ids": [],
+                "review_required": bool(getattr(role, "review_required", False)),
+                "notes": "",
+            })
+            continue
+
+        assigned_users = db.execute(
+            select(m.User.id, m.User.organization_id).where(m.User.role == role.name)
+        ).all()
+        assigned_org_ids = sorted(
+            {int(uid_org) for _, uid_org in assigned_users if uid_org is not None}
+        )
+        audit_org_ids = sorted(
+            {
+                int(oid)
+                for oid in db.scalars(
+                    select(m.AuditLog.organization_id).where(
+                        m.AuditLog.entity == "custom_role",
+                        m.AuditLog.entity_id == role.id,
+                        m.AuditLog.action.in_(("create_role", "update_role")),
+                    )
+                ).all()
+                if oid is not None
+            }
+        )
+
+        # If caller scoped to one organization, skip roles provably belonging exclusively elsewhere.
+        if organization_id is not None:
+            rel_orgs = set(assigned_org_ids) | set(audit_org_ids)
+            if rel_orgs and int(organization_id) not in rel_orgs:
+                continue
+
+        classification = "unresolved"
+        proposed_org: int | None = None
+        note = ""
+        needs_review = True
+
+        if len(assigned_org_ids) == 1:
+            only_org = assigned_org_ids[0]
+            if audit_org_ids and set(audit_org_ids) != {only_org}:
+                classification = "conflicting_evidence"
+                flagged_conflict += 1
+                note = (
+                    f"Assigned users belong to org {only_org} while audit history references org(s) {audit_org_ids}; "
+                    "requires admin review."
+                )
+            else:
+                classification = "recoverable_single_org"
+                proposed_org = only_org
+                needs_review = False
+                recovered_single_org += 1
+                note = f"Unanimous single-org evidence (org {only_org} across {len(assigned_users)} user(s))."
+        elif len(assigned_org_ids) > 1:
+            classification = "shared_multi_org"
+            flagged_shared += 1
+            note = (
+                f"Shared across multiple organizations {assigned_org_ids}; "
+                "requires admin split or ownership resolution."
+            )
+        else:
+            classification = "unused_requires_review"
+            flagged_unused += 1
+            hint_org = audit_org_ids[0] if len(audit_org_ids) == 1 else None
+            proposed_org = hint_org
+            note = (
+                f"Unused legacy role (0 assigned users"
+                + (f"; creator audit org hint={hint_org}" if hint_org is not None else "")
+                + "); requires admin confirmation before assignment."
+            )
+
+        note = note[:300]
+        if apply:
+            before_state = {
+                "organization_id": role.organization_id,
+                "review_required": bool(getattr(role, "review_required", False)),
+            }
+            changed = False
+            if classification == "recoverable_single_org" and proposed_org is not None:
+                role.organization_id = proposed_org
+                role.review_required = False
+                role.review_notes = ""
+                changed = True
+                audit_org = proposed_org
+            else:
+                if not bool(getattr(role, "review_required", False)) or (getattr(role, "review_notes", "") or "") != note:
+                    role.review_required = True
+                    role.review_notes = note
+                    changed = True
+                audit_org = assigned_org_ids[0] if len(assigned_org_ids) == 1 else (audit_org_ids[0] if len(audit_org_ids) == 1 else 1)
+
+            if changed:
+                db.add(
+                    m.AuditLog(
+                        organization_id=audit_org,
+                        user_name=actor.name if actor else "system_reconcile",
+                        action="role_reconcile",
+                        entity="custom_role",
+                        entity_id=role.id,
+                        before_state=json.dumps(before_state),
+                        after_state=json.dumps({
+                            "organization_id": role.organization_id,
+                            "review_required": bool(role.review_required),
+                            "classification": classification,
+                        }),
+                        detail=f"Reconciled custom role '{role.name}': {classification} ({note})",
+                    )
+                )
+
+        report_items.append({
+            "role_id": role.id,
+            "name": role.name,
+            "display_name": role.display_name,
+            "classification": classification,
+            "organization_id": role.organization_id,
+            "proposed_organization_id": proposed_org,
+            "assigned_user_count": len(assigned_users),
+            "assigned_org_ids": assigned_org_ids,
+            "audit_org_ids": audit_org_ids,
+            "review_required": bool(getattr(role, "review_required", False) if apply else needs_review),
+            "notes": note,
+        })
+
+    if apply:
+        db.flush()
+
+    return {
+        "mode": "apply" if apply else "dry_run",
+        "organization_id": organization_id,
+        "summary": {
+            "total_roles": len(roles),
+            "builtin_global": builtin_global,
+            "already_scoped": already_scoped,
+            "recoverable_single_org": recovered_single_org,
+            "flagged_unused": flagged_unused,
+            "flagged_shared_multi_org": flagged_shared,
+            "flagged_conflicting": flagged_conflict,
+        },
+        "items": report_items,
+    }
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CMMS historical data reconciliation (dry-run by default)")
     parser.add_argument("--target", choices=("sops", "roles", "all"), default="sops")
@@ -550,6 +741,10 @@ def _main(argv: list[str] | None = None) -> int:
     with SessionLocal() as db:
         if args.target in ("sops", "all"):
             output["sops"] = reconcile_historical_sops(
+                db, apply=apply_changes, organization_id=args.org_id
+            )
+        if args.target in ("roles", "all"):
+            output["roles"] = reconcile_legacy_custom_roles(
                 db, apply=apply_changes, organization_id=args.org_id
             )
         if apply_changes:

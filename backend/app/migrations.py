@@ -92,6 +92,9 @@ def _run_schema_self_heal_with_engine(target_engine):
         add_missing_columns("custom_roles", [
             ("organization_id", "INTEGER"),
             ("revoked_defaults", json_type),
+            ("is_global", bool_false_def),
+            ("review_required", bool_false_def),
+            ("review_notes", "VARCHAR(300) DEFAULT ''"),
         ])
         add_missing_columns("sop_documents", [
             ("author_id", "INTEGER"),
@@ -114,8 +117,18 @@ def _run_schema_self_heal_with_engine(target_engine):
         if "custom_roles" in existing_tables:
             try:
                 conn.exec_driver_sql("UPDATE custom_roles SET revoked_defaults = '[]' WHERE revoked_defaults IS NULL")
+                builtin_names_sql = (
+                    "'admin', 'super_admin', 'plant_head', 'maintenance_manager', 'maintenance_engineer', "
+                    "'technician', 'store_manager', 'production_manager', 'purchase_manager', "
+                    "'quality_manager', 'auditor', 'contractor'"
+                )
+                is_global_true = "TRUE" if dialect == "postgresql" else "1"
+                conn.exec_driver_sql(
+                    f"UPDATE custom_roles SET is_global = {is_global_true}, organization_id = NULL "
+                    f"WHERE name IN ({builtin_names_sql})"
+                )
             except Exception as ex:
-                _logger.warning("Failed backfilling custom_roles.revoked_defaults: %s", ex)
+                _logger.warning("Failed backfilling custom_roles defaults: %s", ex)
 
         if "users" in existing_tables:
             from .db import utcnow

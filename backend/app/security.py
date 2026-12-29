@@ -670,14 +670,31 @@ def current_user(
     return user
 
 
+def resolve_custom_role_for_user(db: Session, user: User):
+    """Return (CustomRole | None, is_blocked_for_user) enforcing org ownership on custom roles."""
+    from .models import CustomRole
+    cr = db.query(CustomRole).filter_by(name=user.role).first()
+    if cr is None:
+        return None, False
+    is_global_role = (cr.name in SYSTEM_BUILTIN_ROLES) or bool(getattr(cr, "is_global", False))
+    if not is_global_role:
+        user_org = getattr(user, "organization_id", None)
+        if cr.organization_id is not None and user_org is not None and int(cr.organization_id) != int(user_org):
+            return cr, True
+        if bool(getattr(cr, "review_required", False)):
+            return cr, True
+    return cr, False
+
+
 def require(permission: str):
     def checker(user: User = Depends(current_user), db: Session = Depends(get_db)) -> User:
         if user.role == "super_admin":
             return user
         user_perms = None
-        from .models import CustomRole
-        cr = db.query(CustomRole).filter_by(name=user.role).first()
-        if cr is not None:
+        cr, blocked = resolve_custom_role_for_user(db, user)
+        if blocked:
+            user_perms = set()
+        elif cr is not None:
             user_perms = set(cr.privileges or [])
         if user_perms is None:
             user_perms = PERMISSIONS.get(user.role, set())
@@ -698,9 +715,10 @@ def require_any(*permissions: str):
         if user.role == "super_admin":
             return user
         user_perms = None
-        from .models import CustomRole
-        cr = db.query(CustomRole).filter_by(name=user.role).first()
-        if cr is not None:
+        cr, blocked = resolve_custom_role_for_user(db, user)
+        if blocked:
+            user_perms = set()
+        elif cr is not None:
             user_perms = set(cr.privileges or [])
         if user_perms is None:
             user_perms = PERMISSIONS.get(user.role, set())
