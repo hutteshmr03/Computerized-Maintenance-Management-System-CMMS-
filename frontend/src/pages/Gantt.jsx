@@ -285,8 +285,9 @@ export default function Gantt() {
 
 function RescheduleModal({ job, onClose, onSuccess }) {
   const initialStartInput = toLocalDateTimeInput(job.start)
+  const initialEst = job.estimated_hours != null && Number(job.estimated_hours) > 0 ? String(job.estimated_hours) : ''
   const [scheduledStart, setScheduledStart] = useState(initialStartInput)
-  const [estimatedHours, setEstimatedHours] = useState(job.estimated_hours || 4)
+  const [estimatedHours, setEstimatedHours] = useState(initialEst || '4')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
@@ -295,22 +296,25 @@ function RescheduleModal({ job, onClose, onSuccess }) {
     setSaving(true)
     setErr('')
     try {
-      let startIso
-      if (scheduledStart === initialStartInput && parseUtcIso(job.start)) {
-        startIso = parseUtcIso(job.start).toISOString()
-      } else {
+      const payload = {}
+      const startChanged = scheduledStart !== initialStartInput
+      if (startChanged) {
         const parsed = new Date(scheduledStart)
         if (!scheduledStart || Number.isNaN(parsed.getTime())) {
           setErr('Please enter a valid scheduled start date and time.')
           setSaving(false)
           return
         }
-        startIso = parsed.toISOString()
+        payload.scheduled_start = parsed.toISOString()
       }
-      await api.put(`/api/jobs/${job.id}/reschedule`, {
-        scheduled_start: startIso,
-        estimated_hours: parseFloat(estimatedHours),
-      })
+      const nextEstNum = parseFloat(estimatedHours)
+      const estChanged = initialEst === ''
+        ? (String(estimatedHours).trim() !== '' && String(estimatedHours) !== '4')
+        : (Math.abs(nextEstNum - parseFloat(initialEst)) > 1e-9 || Number.isNaN(nextEstNum))
+      if (estChanged) {
+        payload.estimated_hours = nextEstNum
+      }
+      await api.put(`/api/jobs/${job.id}/reschedule`, payload)
       onSuccess()
     } catch (e) {
       setErr(e.message)

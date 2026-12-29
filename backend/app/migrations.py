@@ -277,6 +277,7 @@ def _run_schema_self_heal_with_engine(target_engine):
         add_missing_columns("transfers", [
             ("from_location_id", "INTEGER"),
             ("from_location_name", "VARCHAR(100)"),
+            ("to_location_name", "VARCHAR(100)"),
         ])
         reconcile_legacy_transfers(conn)
 
@@ -462,10 +463,18 @@ def reconcile_legacy_transfers(conn) -> dict:
     if "from_location_name" not in tr_cols:
         return {"resolved": 0, "unresolved_count": 0, "unresolved_ids": []}
 
+    has_to_snap = "to_location_name" in tr_cols
+    to_select = ", to_location_name" if has_to_snap else ", NULL AS to_location_name"
+    where_clause = (
+        "(from_location_id IS NULL AND from_location_name IS NULL) OR to_location_name IS NULL"
+        if has_to_snap
+        else "from_location_id IS NULL AND from_location_name IS NULL"
+    )
+
     rows = conn.execute(
         text_sql(
-            "SELECT id, organization_id, asset_id, to_location_id, status, created_at "
-            "FROM transfers WHERE from_location_id IS NULL AND from_location_name IS NULL ORDER BY id ASC"
+            f"SELECT id, organization_id, asset_id, from_location_id, from_location_name, to_location_id, status, created_at{to_select} "
+            f"FROM transfers WHERE {where_clause} ORDER BY id ASC"
         )
     ).fetchall()
     if not rows:
@@ -477,47 +486,74 @@ def reconcile_legacy_transfers(conn) -> dict:
     resolved_cnt = 0
     unresolved_ids: list[int] = []
 
-    for tr_id, org_id, asset_id, to_location_id, status, created_at in rows:
+    for tr_id, org_id, asset_id, cur_fid, cur_fname, to_location_id, status, created_at, cur_tname in rows:
         st = (status or "pending").strip().lower()
-        to_name = None
+        live_to_name = None
         if has_loc and to_location_id is not None:
-            to_name = conn.execute(
+            live_to_name = conn.execute(
                 text_sql("SELECT name FROM locations WHERE id = :lid"),
                 {"lid": to_location_id},
             ).scalar()
 
+        need_from = cur_fid is None and cur_fname is None
+        need_to = has_to_snap and cur_tname is None
         matched = False
-        if st == "approved" and has_lh and to_name:
+
+        if st == "approved" and has_lh:
             lh_rows = conn.execute(
                 text_sql(
-                    "SELECT id, from_location FROM location_history "
-                    "WHERE asset_id = :aid AND to_location = :to_loc AND moved_at >= :cat "
+                    "SELECT id, from_location, to_location FROM location_history "
+                    "WHERE asset_id = :aid AND moved_at >= :cat "
                     "ORDER BY moved_at ASC, id ASC"
                 ),
-                {"aid": asset_id, "to_loc": to_name, "cat": created_at},
+                {"aid": asset_id, "cat": created_at},
             ).fetchall()
-            avail_lh = [(int(lid), (floc or "").strip()) for lid, floc in lh_rows if int(lid) not in claimed_lh_ids and (floc or "").strip()]
-            if len(avail_lh) == 1:
-                lh_id, fname = avail_lh[0]
-                from_loc_id = None
-                if has_loc:
+            avail = [
+                (int(lid), (floc or "").strip(), (tloc or "").strip())
+                for lid, floc, tloc in lh_rows
+                if int(lid) not in claimed_lh_ids and (floc or "").strip() and (tloc or "").strip()
+            ]
+            if cur_fname:
+                by_from = [r for r in avail if r[1] == cur_fname.strip()]
+                if by_from:
+                    avail = by_from
+            if live_to_name:
+                by_to = [r for r in avail if r[2] == live_to_name.strip()]
+                if len(by_to) == 1:
+                    avail = by_to
+
+            if len(avail) == 1:
+                lh_id, fname, tname = avail[0]
+                new_fid = cur_fid
+                new_fname = cur_fname or fname
+                new_tname = cur_tname or tname
+                if need_from and has_loc and new_fid is None:
                     loc_matches = conn.execute(
                         text_sql("SELECT id FROM locations WHERE organization_id = :oid AND name = :nm"),
                         {"oid": org_id, "nm": fname},
                     ).fetchall()
                     if len(loc_matches) == 1:
-                        from_loc_id = int(loc_matches[0][0])
-                conn.execute(
-                    text_sql(
-                        "UPDATE transfers SET from_location_id = :fid, from_location_name = :fname WHERE id = :tid"
-                    ),
-                    {"fid": from_loc_id, "fname": fname, "tid": tr_id},
-                )
+                        new_fid = int(loc_matches[0][0])
+
+                set_parts = []
+                params = {"tid": tr_id}
+                if need_from:
+                    set_parts.extend(["from_location_id = :fid", "from_location_name = :fname"])
+                    params["fid"] = new_fid
+                    params["fname"] = new_fname
+                if need_to and has_to_snap:
+                    set_parts.append("to_location_name = :tname")
+                    params["tname"] = new_tname
+                if set_parts:
+                    conn.execute(
+                        text_sql(f"UPDATE transfers SET {', '.join(set_parts)} WHERE id = :tid"),
+                        params,
+                    )
+                    resolved_cnt += 1
                 claimed_lh_ids.add(lh_id)
-                resolved_cnt += 1
                 matched = True
 
-        if not matched:
+        if not matched and (need_from or need_to):
             unresolved_ids.append(int(tr_id))
 
     if unresolved_ids:

@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -4530,19 +4530,29 @@ def reschedule_job(
     has_start = "scheduled_start" in body or "start" in body
     raw_start = body["scheduled_start"] if "scheduled_start" in body else body.get("start")
     new_start = _parse_utc_datetime(raw_start, "Scheduled start") if has_start else job.scheduled_start
+    start_changed = has_start and new_start != job.scheduled_start
 
     has_est = "estimated_hours" in body
     if has_est:
         new_est = _parse_nonneg_float(body["estimated_hours"], "Estimated hours", min_value=0.0, allow_min=False)
+        est_changed = job.estimated_hours is None or abs(float(new_est) - float(job.estimated_hours)) > 1e-9
     else:
         new_est = float(job.estimated_hours or 0.0)
+        est_changed = False
 
     has_end = "scheduled_end" in body or "end" in body
     if has_end:
         raw_end = body["scheduled_end"] if "scheduled_end" in body else body.get("end")
         new_end = _parse_utc_datetime(raw_end, "Scheduled end")
-    elif (has_start or has_est) and new_start is not None and new_est > 0:
+    elif est_changed and new_start is not None and new_est > 0:
         new_end = new_start + timedelta(hours=new_est)
+    elif start_changed and new_start is not None:
+        if job.scheduled_start is not None and job.scheduled_end is not None and job.scheduled_end > job.scheduled_start:
+            new_end = new_start + (job.scheduled_end - job.scheduled_start)
+        elif new_est > 0:
+            new_end = new_start + timedelta(hours=new_est)
+        else:
+            new_end = job.scheduled_end
     else:
         new_end = job.scheduled_end
 
@@ -4867,18 +4877,43 @@ def _apply_job_assignment_update(
                 changed = True
                 newly_assigned_ids.append(next_uid)
                 newly_assigned_names.append(target.name)
-                db.execute(
-                    update(m.WorkOrderAssignment)
-                    .where(
-                        m.WorkOrderAssignment.job_id == job.id,
-                        m.WorkOrderAssignment.user_id != next_uid,
-                        m.WorkOrderAssignment.role_in_job == "lead",
-                    )
-                    .values(role_in_job="helper")
-                )
             elif job.assigned_by_id is None:
                 job.assigned_by_id = actor.id
                 changed = True
+
+            # Keep WorkOrderAssignment lead row consistent with Job.assigned_to (single lead, promote existing helper if needed)
+            db.execute(
+                update(m.WorkOrderAssignment)
+                .where(
+                    m.WorkOrderAssignment.job_id == job.id,
+                    m.WorkOrderAssignment.user_id != next_uid,
+                    m.WorkOrderAssignment.role_in_job == "lead",
+                )
+                .values(role_in_job="helper")
+            )
+            existing_target_row = db.scalar(
+                select(m.WorkOrderAssignment).where(
+                    m.WorkOrderAssignment.job_id == job.id,
+                    m.WorkOrderAssignment.user_id == next_uid,
+                )
+            )
+            if existing_target_row:
+                if existing_target_row.role_in_job != "lead":
+                    existing_target_row.role_in_job = "lead"
+                    existing_target_row.assigned_by = actor.name
+                    existing_target_row.assigned_at = utcnow()
+            else:
+                prof = db.scalar(select(m.TechnicianProfile).where(m.TechnicianProfile.user_id == next_uid))
+                db.add(
+                    m.WorkOrderAssignment(
+                        organization_id=job.organization_id,
+                        job_id=job.id,
+                        user_id=next_uid,
+                        shift_id=prof.shift_id if prof else None,
+                        role_in_job="lead",
+                        assigned_by=actor.name,
+                    )
+                )
         elif job.assigned_to is not None:
             # Unassigning must never clear assigned_by_id so approval restrictions remain intact
             job.assigned_to = None
@@ -10102,21 +10137,44 @@ def gdpr_export_user_data(user_id: int, db: Session = Depends(get_db), user: m.U
 
 
 # ---------------------------------------------------------------- EN 13306 REPORTING & KPIs
-def _repair_event_interval(job: m.Job, win_start: datetime, win_end: datetime) -> tuple[datetime, datetime] | None:
+def _repair_event_interval(
+    job: m.Job,
+    win_start: datetime,
+    win_end: datetime,
+    *,
+    now: datetime | None = None,
+    allow_ongoing: bool = False,
+) -> tuple[datetime, datetime] | None:
     """Return clipped repair downtime interval (start, end) within [win_start, win_end), or None."""
-    s = getattr(job, "breakdown_start_at", None)
-    e = getattr(job, "breakdown_end_at", None)
-    if not (s and e):
-        if job.start_time and job.end_time:
-            s, e = job.start_time, job.end_time
-        else:
-            mins = float(getattr(job, "downtime_minutes", 0.0) or 0.0)
-            if mins > 0:
-                anchor = min(win_end, job.end_time or job.created_at or win_end)
-                s = anchor - timedelta(minutes=mins)
-                e = anchor
-            else:
+    if win_end <= win_start:
+        return None
+    dt_type = (getattr(job, "downtime_type", None) or "unplanned").strip().lower()
+    if dt_type == "none":
+        return None
+
+    if allow_ongoing and job.status in OPEN_STATES:
+        s = getattr(job, "breakdown_start_at", None) or getattr(job, "start_time", None)
+        if not s:
+            return None
+        e = getattr(job, "breakdown_end_at", None) or getattr(job, "end_time", None)
+        if e is None:
+            if now is None:
                 return None
+            e = min(now, win_end)
+    else:
+        s = getattr(job, "breakdown_start_at", None)
+        e = getattr(job, "breakdown_end_at", None)
+        if not (s and e):
+            if job.start_time and job.end_time:
+                s, e = job.start_time, job.end_time
+            else:
+                mins = float(getattr(job, "downtime_minutes", 0.0) or 0.0)
+                if mins > 0:
+                    anchor = min(win_end, job.end_time or job.created_at or win_end)
+                    s = anchor - timedelta(minutes=mins)
+                    e = anchor
+                else:
+                    return None
     sc = max(win_start, s)
     ec = min(win_end, e)
     return (sc, ec) if ec > sc else None
@@ -10150,9 +10208,10 @@ def _compute_en13306_kpis(
     *,
     year: int | None = None,
     organization_id: int | None = None,
+    as_of: datetime | None = None,
 ) -> dict:
     """Compute EN 13306 Maintenance KPIs from actual fleet exposure, crew hours, and PM obligations."""
-    now = utcnow()
+    now = as_of or utcnow()
     target_year = year or now.year
     y_start, y_end = datetime(target_year, 1, 1), datetime(target_year + 1, 1, 1)
     if target_year < now.year:
@@ -10300,6 +10359,7 @@ def _compute_en13306_kpis(
     mttr: float | None = round(total_repair_event_hours / len(measurable_repairs), 1) if measurable_repairs else None
 
     # A & E. Asset-level scheduled operating exposure and merged downtime (no double-counting overlaps)
+    # Include cross-year completed repairs AND ongoing genuine equipment downtime overlapping [y_start, period_end)
     assets = db.scalars(
         _scope(
             select(m.Asset).where(
@@ -10310,9 +10370,44 @@ def _compute_en13306_kpis(
         )
     ).all()
 
+    downtime_repairs: list[m.Job] = []
+    if period_end > y_start:
+        completed_overlap_filter = and_(
+            m.Job.status.in_(["completed", "closed"]),
+            func.coalesce(m.Job.breakdown_start_at, m.Job.start_time, m.Job.created_at) < period_end,
+            or_(
+                m.Job.breakdown_end_at >= y_start,
+                m.Job.end_time >= y_start,
+                event_ts >= y_start,
+            ),
+        )
+        ongoing_overlap_filter = and_(
+            m.Job.status.in_(OPEN_STATES),
+            or_(m.Job.breakdown_start_at.is_not(None), m.Job.start_time.is_not(None)),
+            func.coalesce(m.Job.breakdown_start_at, m.Job.start_time) < period_end,
+            or_(m.Job.breakdown_end_at.is_(None), m.Job.breakdown_end_at >= y_start),
+        )
+        downtime_repairs = db.scalars(
+            _scope(
+                select(m.Job).where(
+                    or_(m.Job.type == "repair", m.Job.din_type == "repair"),
+                    func.coalesce(m.Job.downtime_type, "unplanned") != "none",
+                    or_(completed_overlap_filter, ongoing_overlap_filter),
+                ),
+                m.Job,
+            )
+        ).all()
+
     repairs_by_asset: dict[int, list[m.Job]] = {}
+    seen_dt_job_ids: set[int] = set()
+    for j in downtime_repairs:
+        if j.id not in seen_dt_job_ids:
+            seen_dt_job_ids.add(j.id)
+            repairs_by_asset.setdefault(int(j.asset_id), []).append(j)
     for j in repairs:
-        repairs_by_asset.setdefault(int(j.asset_id), []).append(j)
+        if j.id not in seen_dt_job_ids and (getattr(j, "downtime_type", None) or "unplanned").strip().lower() != "none":
+            seen_dt_job_ids.add(j.id)
+            repairs_by_asset.setdefault(int(j.asset_id), []).append(j)
 
     total_scheduled_exposure = 0.0
     total_merged_downtime = 0.0
@@ -10325,7 +10420,13 @@ def _compute_en13306_kpis(
             else:
                 life_start = a.created_at or y_start
                 for j in repairs_by_asset.get(a.id, []):
-                    iv_raw = _repair_event_interval(j, y_start, period_end)
+                    iv_raw = _repair_event_interval(
+                        j,
+                        y_start,
+                        period_end,
+                        now=now,
+                        allow_ongoing=(j.status in OPEN_STATES),
+                    )
                     if iv_raw and iv_raw[0] < life_start:
                         life_start = iv_raw[0]
                     elif j.created_at and j.created_at < life_start:
@@ -10340,7 +10441,13 @@ def _compute_en13306_kpis(
             asset_sched_h = (asset_end - asset_start).total_seconds() / 3600.0
             intervals = []
             for j in repairs_by_asset.get(a.id, []):
-                iv = _repair_event_interval(j, asset_start, asset_end)
+                iv = _repair_event_interval(
+                    j,
+                    asset_start,
+                    asset_end,
+                    now=now,
+                    allow_ongoing=(j.status in OPEN_STATES),
+                )
                 if iv is not None:
                     intervals.append(iv)
             merged_ivs = _merge_intervals(intervals)
@@ -10353,7 +10460,7 @@ def _compute_en13306_kpis(
     availability: float | None = None
     scheduled_uptime_hours = max(0.0, total_scheduled_exposure - total_merged_downtime)
     if total_scheduled_exposure > 0.0:
-        availability = round((scheduled_uptime_hours / total_scheduled_exposure) * 100.0, 1)
+        availability = max(0.0, min(100.0, round((scheduled_uptime_hours / total_scheduled_exposure) * 100.0, 1)))
 
     # Prefer recorded ConditionReading(metric='running_hours') deltas when available across active assets
     recorded_operating_hours = 0.0
@@ -10374,11 +10481,20 @@ def _compute_en13306_kpis(
         ).all()
         by_aid_rh: dict[int, list[float]] = {}
         for r in rh_readings:
-            by_aid_rh.setdefault(int(r.asset_id), []).append(float(r.value or 0.0))
-        if len(by_aid_rh) == len(eligible_asset_ids) and all(len(vals) >= 2 and vals[-1] >= vals[0] for vals in by_aid_rh.values()):
+            if r.value is not None:
+                v = float(r.value)
+                if math.isfinite(v) and v >= 0.0:
+                    by_aid_rh.setdefault(int(r.asset_id), []).append(v)
+                else:
+                    by_aid_rh.setdefault(int(r.asset_id), []).append(-1.0)
+        if len(by_aid_rh) == len(eligible_asset_ids) and all(
+            len(vals) >= 2
+            and all(v >= 0.0 for v in vals)
+            and all(vals[i] >= vals[i - 1] for i in range(1, len(vals)))
+            for vals in by_aid_rh.values()
+        ):
             recorded_operating_hours = sum(vals[-1] - vals[0] for vals in by_aid_rh.values())
-            if recorded_operating_hours > 0.0:
-                use_recorded_hours = True
+            use_recorded_hours = True
 
     operating_hours_basis: str | None = None
     operating_time: float | None = None
@@ -11137,8 +11253,10 @@ def list_transfers(
         db.scalar(
             tenant_scope(
                 select(func.count(m.Transfer.id)).where(
-                    m.Transfer.from_location_id.is_(None),
-                    m.Transfer.from_location_name.is_(None),
+                    or_(
+                        and_(m.Transfer.from_location_id.is_(None), m.Transfer.from_location_name.is_(None)),
+                        m.Transfer.to_location_name.is_(None),
+                    )
                 ),
                 m.Transfer,
                 user,
@@ -11155,7 +11273,7 @@ def list_transfers(
             or (t.from_location.name if getattr(t, "from_location", None) else None)
             or "Unknown"
         )
-        to_name = t.to_location.name if t.to_location else ""
+        to_name = getattr(t, "to_location_name", None) or "Unknown"
         out.append({
             "id": t.id,
             "asset": {
@@ -11197,6 +11315,7 @@ def request_transfer(asset_id: int, body: dict, db: Session = Depends(get_db), u
         from_location_id=asset.location_id,
         from_location_name=from_loc_name,
         to_location_id=to_loc.id,
+        to_location_name=to_loc.name,
         requested_by=user.id,
         reason=body.get("reason", ""),
     )

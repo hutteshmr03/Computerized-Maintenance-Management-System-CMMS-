@@ -475,7 +475,8 @@ def test_issue10_alembic_0031_single_head_legacy_reconciliation_and_downgrade(mo
     cfg = Config(os.path.join(backend_dir, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0031_transfer_from_location"]
+    assert len(script.get_heads()) == 1
+    assert any(r.revision == "0031_transfer_from_location" for r in script.walk_revisions())
 
     with tempfile.TemporaryDirectory() as tmpdir:
         db_url = normalize_database_url(f"sqlite:///{os.path.join(tmpdir, 'mig0031.db')}")
@@ -494,7 +495,7 @@ def test_issue10_alembic_0031_single_head_legacy_reconciliation_and_downgrade(mo
                 conn.execute(text("INSERT INTO transfers (id, organization_id, asset_id, to_location_id, status, requested_by, reason, created_at) VALUES (11, 1, 1, 3, 'rejected', 1, 'L2', '2026-03-01 10:00:00')"))
 
             command.stamp(cfg, "0030_sop_contributors")
-            command.upgrade(cfg, "head")
+            command.upgrade(cfg, "0031_transfer_from_location")
             cols = {c["name"] for c in sa_inspect(eng).get_columns("transfers")}
             assert {"from_location_id", "from_location_name"}.issubset(cols)
             with eng.connect() as conn:

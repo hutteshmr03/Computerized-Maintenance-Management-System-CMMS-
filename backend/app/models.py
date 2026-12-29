@@ -515,6 +515,7 @@ class Transfer(Base):
     from_location_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     to_location_id: Mapped[int] = mapped_column(ForeignKey("locations.id"))
     to_location: Mapped[Location] = relationship(foreign_keys=[to_location_id])
+    to_location_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending | approved | rejected
     requested_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     decided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
