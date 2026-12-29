@@ -1,14 +1,48 @@
 import os
+import sys
 import tempfile
+from urllib.parse import urlparse
+
+# Ensure `from conftest import ...` and `from tests.conftest import ...` reuse the single loaded module.
+sys.modules.setdefault("conftest", sys.modules[__name__])
+sys.modules.setdefault("tests.conftest", sys.modules[__name__])
+
+
+def _validate_non_cmms_db(url: str) -> None:
+    parsed = urlparse(url)
+    db_path = (parsed.path or "").replace("\\", "/")
+    if os.path.basename(db_path).lower() == "cmms.db":
+        raise RuntimeError(f"Aborting test run: resolved DATABASE_URL must never point to cmms.db ({url!r}).")
+
+
+def resolve_test_database_url(raw_url: str | None, temp_dir: str) -> str:
+    """Resolve an isolated test DATABASE_URL, allowing only test/ci PostgreSQL DBs or a temp SQLite file."""
+    cleaned = (raw_url or "").strip()
+    if cleaned.lower().startswith(("postgres://", "postgresql://", "postgresql+")):
+        db_name = (urlparse(cleaned).path or "").lstrip("/").strip().lower()
+        if not db_name or ("test" not in db_name and "ci" not in db_name):
+            raise RuntimeError(
+                f"Refusing to run tests against non-test PostgreSQL database {db_name!r}; "
+                "database name must contain 'test' or 'ci'."
+            )
+        resolved = cleaned
+    else:
+        resolved = f"sqlite:///{temp_dir}/test.db"
+    _validate_non_cmms_db(resolved)
+    return resolved
+
 
 # Use a throwaway database, upload folder, strong JWT secret, and disable global auth rate limit for tests.
 _tmp = tempfile.mkdtemp()
-os.environ.setdefault("DATABASE_URL", f"sqlite:///{_tmp}/test.db")
-os.environ.setdefault("CMMS_UPLOADS", f"{_tmp}/uploads")
-os.environ.setdefault("CMMS_SECRET", "test-suite-strong-hmac-secret-minimum-32-chars")
-os.environ.setdefault("CMMS_RATE_LIMIT_DISABLED", "1")
-os.environ.setdefault("CMMS_PBKDF2_ITERATIONS", "1000")
-os.environ.setdefault("CMMS_PM_SCHEDULER_DISABLED", "1")
+_resolved_database_url = resolve_test_database_url(os.environ.get("DATABASE_URL"), _tmp)
+_validate_non_cmms_db(_resolved_database_url)
+os.environ["DATABASE_URL"] = _resolved_database_url
+os.environ.pop("DATABASE_URL_MIGRATE", None)
+os.environ["CMMS_UPLOADS"] = f"{_tmp}/uploads"
+os.environ["CMMS_SECRET"] = "test-suite-strong-hmac-secret-minimum-32-chars"
+os.environ["CMMS_RATE_LIMIT_DISABLED"] = "1"
+os.environ["CMMS_PBKDF2_ITERATIONS"] = "1000"
+os.environ["CMMS_PM_SCHEDULER_DISABLED"] = "1"
 
 import logging
 import pytest
