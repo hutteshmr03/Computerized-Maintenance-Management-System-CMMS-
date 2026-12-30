@@ -70,6 +70,14 @@ export default function Requests({
     can('job.approve') ||
     ['admin', 'super_admin', 'maintenance_manager', 'maintenance_engineer'].includes(user?.role)
 
+  const canReviewRequest = (r) => {
+    if (!canTriage || r?.status !== 'submitted') return false
+    if (user?.id != null && r?.requested_by != null && Number(r.requested_by) === Number(user.id)) {
+      return false
+    }
+    return true
+  }
+
   const [requests, setRequests] = useState([])
   const [assets, setAssets] = useState([])
   const [users, setUsers] = useState([])
@@ -374,11 +382,11 @@ export default function Requests({
                       <td style={{ padding: '13px 16px 13px 10px', textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                         <button
                           type="button"
-                          className={`bt ${r.status === 'submitted' && canTriage ? 'p' : ''}`}
+                          className={`bt ${canReviewRequest(r) ? 'p' : ''}`}
                           style={{ fontSize: '12px', padding: '6px 11px' }}
                           onClick={() => setSelectedRequest(r)}
                         >
-                          {r.status === 'submitted' && canTriage ? 'Review & Convert' : 'View Details'}
+                          {canReviewRequest(r) ? 'Review & Convert' : 'View Details'}
                         </button>
                       </td>
                     </tr>
@@ -414,6 +422,7 @@ export default function Requests({
           request={selectedRequest}
           users={users}
           canTriage={canTriage}
+          currentUserId={user?.id}
           onClose={() => setSelectedRequest(null)}
           onConverted={(job) => {
             setSelectedRequest(null)
@@ -691,7 +700,15 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
 /* ----------------------------------------------------
    SCR-015: MAINTENANCE REQUEST DETAILS & TRIAGE MODAL
 ---------------------------------------------------- */
-function RequestDetailModal({ request, users, canTriage, onClose, onConverted, onRejected }) {
+function RequestDetailModal({ request, users, canTriage, currentUserId, onClose, onConverted, onRejected }) {
+  const { user: authUser } = useAuth()
+  const activeUserId = currentUserId ?? authUser?.id
+  const isSelfRequest =
+    activeUserId != null &&
+    request?.requested_by != null &&
+    Number(request.requested_by) === Number(activeUserId)
+  const canTriageRequest = Boolean(canTriage && request?.status === 'submitted' && !isSelfRequest)
+
   const technicians = users.filter((u) => ['technician', 'maintenance_engineer', 'maintenance_manager'].includes(u.role))
   const [priority, setPriority] = useState(request.severity || 'high')
   const [assignedTo, setAssignedTo] = useState(technicians[0]?.id ? String(technicians[0].id) : '')
@@ -856,7 +873,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
         )}
 
         {/* Manager Triage & Conversion Form */}
-        {request.status === 'submitted' && canTriage && (
+        {canTriageRequest && (
           <form onSubmit={handleConvert} className="stack" style={{ gap: '10px', borderTop: '1px solid var(--bd)', paddingTop: '12px' }}>
             <h4 style={{ margin: 0, fontSize: '14px' }}>Manager Review — Convert to Work Order</h4>
 
@@ -979,7 +996,7 @@ function RequestDetailModal({ request, users, canTriage, onClose, onConverted, o
           </form>
         )}
 
-        {!(request.status === 'submitted' && canTriage) && (
+        {!canTriageRequest && (
           <div className="r" style={{ marginTop: '8px' }}>
             <button type="button" className="bt" onClick={onClose}>
               Close

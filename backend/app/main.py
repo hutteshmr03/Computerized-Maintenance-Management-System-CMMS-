@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from . import db as _db
@@ -13108,6 +13108,76 @@ def upload_request_photo(
     return request_dict(db, req)
 
 
+_REQUEST_SELF_REVIEW_MSG = (
+    "You cannot review, convert or reject your own breakdown request. Another authorized reviewer must take action."
+)
+
+
+def _assert_request_triage_allowed(
+    user: m.User,
+    db: Session,
+    req_id: int,
+    perm_error_msg: str,
+) -> m.MaintenanceRequest:
+    perms = get_user_permissions(user, db)
+    if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
+        raise HTTPException(403, perm_error_msg)
+    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
+    if req.requested_by == user.id:
+        raise HTTPException(403, _REQUEST_SELF_REVIEW_MSG)
+    return req
+
+
+def _claim_submitted_request(
+    db: Session,
+    user: m.User,
+    req: m.MaintenanceRequest,
+    values: dict[str, Any],
+    pre_claim_fn=None,
+):
+    """Lock and atomically transition a submitted MaintenanceRequest to prevent concurrent triage races."""
+    req_id = req.id
+    fallback_num = req.req_number
+    fallback_status = req.status
+    for attempt in range(5):
+        try:
+            locked_req = db.scalar(
+                select(m.MaintenanceRequest)
+                .where(m.MaintenanceRequest.id == req_id)
+                .with_for_update()
+            )
+            if not locked_req or locked_req.status != "submitted":
+                st_now = locked_req.status if locked_req else fallback_status
+                num_now = locked_req.req_number if locked_req else fallback_num
+                db.rollback()
+                raise HTTPException(409, f"Request {num_now} is already '{st_now}'.")
+            if locked_req.requested_by == user.id:
+                db.rollback()
+                raise HTTPException(403, _REQUEST_SELF_REVIEW_MSG)
+            extra = pre_claim_fn(locked_req) if pre_claim_fn else None
+            upd = db.execute(
+                update(m.MaintenanceRequest)
+                .where(
+                    m.MaintenanceRequest.id == locked_req.id,
+                    m.MaintenanceRequest.status == "submitted",
+                )
+                .values(**values)
+            )
+            if (upd.rowcount or 0) == 0:
+                db.rollback()
+                latest = db.get(m.MaintenanceRequest, req_id)
+                cur_st = latest.status if latest else "processed"
+                raise HTTPException(409, f"Request {fallback_num} is already '{cur_st}'.")
+            return locked_req, extra
+        except OperationalError as exc:
+            db.rollback()
+            if "locked" in str(exc).lower() and attempt < 4:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+    raise HTTPException(409, f"Request {fallback_num} could not be processed concurrently; please retry.")
+
+
 @app.post("/api/requests/{req_id}/convert")
 def convert_request_to_job(
     req_id: int,
@@ -13115,26 +13185,35 @@ def convert_request_to_job(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    perms = get_user_permissions(user, db)
-    if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
-        raise HTTPException(403, "Only Maintenance Managers or Engineers can triage requests into Work Orders.")
-
+    req = _assert_request_triage_allowed(
+        user,
+        db,
+        req_id,
+        "Only Maintenance Managers or Engineers can triage requests into Work Orders.",
+    )
     est_hours = _parse_nonneg_float(
         body.estimated_hours if body.estimated_hours is not None else 2.0,
         "Estimated hours",
         min_value=0.0,
     )
-    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
-    if req.status != "submitted":
-        raise HTTPException(409, f"Request {req.req_number} is already '{req.status}'.")
 
-    asset = load_in_tenant(db, m.Asset, req.asset_id, user)
-    if body.assigned_to:
-        load_in_tenant(db, m.User, body.assigned_to, user)
+    def _validate_before_convert(locked_req: m.MaintenanceRequest):
+        asset_row = load_in_tenant(db, m.Asset, locked_req.asset_id, user)
+        if body.assigned_to:
+            load_in_tenant(db, m.User, body.assigned_to, user)
+        existing = open_job_for(db, asset_row.id)
+        if existing:
+            db.rollback()
+            raise HTTPException(409, f"Equipment {asset_row.code} already has an open Work Order (#{existing.id}: {existing.title}).")
+        return asset_row
 
-    existing = open_job_for(db, asset.id)
-    if existing:
-        raise HTTPException(409, f"Equipment {asset.code} already has an open Work Order (#{existing.id}: {existing.title}).")
+    req, asset = _claim_submitted_request(
+        db,
+        user,
+        req,
+        {"status": "converted", "reviewed_by": user.id, "reviewed_at": utcnow()},
+        pre_claim_fn=_validate_before_convert,
+    )
 
     loto_req = body.loto_required or asset.criticality == "A" or "press" in asset.name.lower() or req.category in ("electrical", "safety")
     prio = (body.priority or req.severity or "high").strip()
@@ -13202,10 +13281,11 @@ def convert_request_to_job(
     if req.photo_filename:
         db.add(m.JobPhoto(organization_id=req.organization_id, job_id=job.id, filename=req.photo_filename, note=f"Operator photo from {req.req_number}"))
 
-    req.status = "converted"
-    req.reviewed_by = user.id
-    req.reviewed_at = utcnow()
-    req.converted_job_id = job.id
+    db.execute(
+        update(m.MaintenanceRequest)
+        .where(m.MaintenanceRequest.id == req.id)
+        .values(converted_job_id=job.id)
+    )
 
     if body.assigned_to:
         notify(db, [body.assigned_to], f"Work Order {job.wo_number} assigned from {req.req_number}: {job.title}", f"/jobs/{job.id}", organization_id=req.organization_id)
@@ -13225,22 +13305,28 @@ def reject_maintenance_request(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    perms = get_user_permissions(user, db)
-    if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
-        raise HTTPException(403, "Only Maintenance Managers or Engineers can reject maintenance requests.")
-
-    req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
-    if req.status != "submitted":
-        raise HTTPException(409, f"Request {req.req_number} is already '{req.status}'.")
-
+    req = _assert_request_triage_allowed(
+        user,
+        db,
+        req_id,
+        "Only Maintenance Managers or Engineers can reject maintenance requests.",
+    )
     reason = body.reason.strip()
     if not reason:
         raise HTTPException(422, "Please provide a reason for rejecting this request.")
 
-    req.status = "rejected"
-    req.rejection_reason = reason
-    req.reviewed_by = user.id
-    req.reviewed_at = utcnow()
+    req, _ = _claim_submitted_request(
+        db,
+        user,
+        req,
+        {
+            "status": "rejected",
+            "rejection_reason": reason,
+            "reviewed_by": user.id,
+            "reviewed_at": utcnow(),
+        },
+    )
+    db.refresh(req)
 
     if req.requested_by:
         notify(db, [req.requested_by], f"Request {req.req_number} was closed/rejected: {reason}", "/requests", organization_id=req.organization_id)
