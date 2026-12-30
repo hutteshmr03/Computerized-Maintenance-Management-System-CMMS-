@@ -868,8 +868,8 @@ async def lifespan(_app):
                 from .seed import seed
                 seed(db)
             else:
-                # Ensure new roles and demo users exist in DB
-                from .seed import DEMO_USERS
+                # Ensure new roles and demo users exist in DB without overwriting existing user assignments
+                from .seed import DEMO_USERS, get_org_default_site_names
                 default_org = db.scalar(select(m.Organization).where(m.Organization.id == 1))
                 default_site = db.scalar(select(m.Site).where(m.Site.id == 1))
                 org_id = default_org.id if default_org else 1
@@ -878,6 +878,12 @@ async def lifespan(_app):
                 for name, email, pw, role, company, phone in DEMO_USERS:
                     existing = db.scalar(select(m.User).where(func.lower(m.User.email) == email.lower()))
                     if not existing:
+                        if role == "admin":
+                            default_locs = get_org_default_site_names(db, org_id)
+                        elif role in ("plant_head", "quality_manager"):
+                            default_locs = ["Plant A", "Plant B"]
+                        else:
+                            default_locs = ["Plant A"]
                         db.add(m.User(
                             name=name,
                             full_name=name,
@@ -887,7 +893,7 @@ async def lifespan(_app):
                             role=role,
                             organization_id=org_id,
                             site_id=site_id,
-                            locations=["Plant A", "Plant B"] if role in ("admin", "plant_head", "quality_manager") else ["Plant A"],
+                            locations=default_locs,
                             contractor_company=company,
                             phone=phone,
                             status="active",
@@ -1924,9 +1930,9 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
         "username": u.username,
         "email": u.email,
         "role": u.role,
-        "locations": u.locations or [],
-        "units": u.units or [],
-        "departments": u.departments or [],
+        "locations": list(u.locations or []),
+        "units": list(u.units or []),
+        "departments": list(u.departments or []),
         "status": u.status or "active",
         "contractor_company": u.contractor_company,
         "must_reset_password": must_reset,
@@ -10026,9 +10032,9 @@ def admin_list_users(
             "username": u.username,
             "email": u.email,
             "role": u.role,
-            "locations": getattr(u, "locations", []) or [],
-            "units": u.units or [],
-            "departments": u.departments or [],
+            "locations": list(getattr(u, "locations", None) or []),
+            "units": list(u.units or []),
+            "departments": list(u.departments or []),
             "status": u.status or "active",
             "contractor_company": u.contractor_company,
             "phone": u.phone,
@@ -10127,6 +10133,67 @@ def _validate_user_role_assignment(
     return clean_role
 
 
+def _validate_user_locations(
+    db: Session,
+    raw_locations: object,
+    target_org_id: int,
+) -> list[str]:
+    """Validate and deduplicate plant/location names within the user's organization."""
+    if not isinstance(raw_locations, list):
+        raise HTTPException(422, "Assigned locations must be a list of plant/location names.")
+
+    # Org-scoped active sites and legacy location areas belonging to target_org_id
+    org_site_names = db.scalars(
+        select(m.Site.name).where(m.Site.organization_id == target_org_id, m.Site.is_active.is_(True))
+    ).all()
+    org_loc_names = db.scalars(
+        select(m.Location.name).where(m.Location.organization_id == target_org_id)
+    ).all()
+
+    allowed_map: dict[str, str] = {}
+    for nm in org_loc_names:
+        clean_nm = (nm or "").strip()
+        if clean_nm:
+            allowed_map.setdefault(clean_nm.lower(), clean_nm)
+    for nm in org_site_names:
+        clean_nm = (nm or "").strip()
+        if clean_nm:
+            allowed_map[clean_nm.lower()] = clean_nm
+
+    other_site_names = {
+        (nm or "").strip().lower()
+        for nm in db.scalars(select(m.Site.name).where(m.Site.organization_id != target_org_id)).all()
+        if (nm or "").strip()
+    }
+    other_loc_names = {
+        (nm or "").strip().lower()
+        for nm in db.scalars(select(m.Location.name).where(m.Location.organization_id != target_org_id)).all()
+        if (nm or "").strip()
+    }
+    other_org_names = other_site_names | other_loc_names
+
+    result: list[str] = []
+    seen_lower: set[str] = set()
+    for item in raw_locations:
+        if type(item) is not str:
+            raise HTTPException(422, "Each assigned location must be a non-empty string.")
+        clean = item.strip()
+        if not clean:
+            raise HTTPException(422, "Assigned location name cannot be empty.")
+        key = clean.lower()
+        if key in allowed_map:
+            canonical = allowed_map[key]
+            if canonical.lower() not in seen_lower:
+                seen_lower.add(canonical.lower())
+                result.append(canonical)
+            continue
+        if key in other_org_names:
+            raise HTTPException(403, f"Plant/location '{clean}' belongs to another organization and cannot be assigned.")
+        raise HTTPException(422, f"Unknown or inactive plant/location '{clean}' for this organization.")
+
+    return result
+
+
 @app.post("/api/users", status_code=201)
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
@@ -10145,6 +10212,7 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
 
     org_id = resolve_create_org(user, body.organization_id)
     clean_role = _validate_user_role_assignment(db, user, body.role, org_id)
+    clean_locations = _validate_user_locations(db, body.locations or [], org_id)
     if "status" in body.model_fields_set:
         clean_status = _validate_exact_user_status(body.status)
     else:
@@ -10155,7 +10223,14 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
     raw_name = (body.name or "").strip()
     name = raw_full or raw_name or clean_username or clean_email.split("@")[0]
     full_name = raw_full or raw_name or name
-    site_id = body.site_id if (body.site_id and is_admin_user(user)) else getattr(user, "site_id", None)
+    site_id = getattr(user, "site_id", None)
+    if body.site_id and is_admin_user(user):
+        site_obj = db.get(m.Site, body.site_id)
+        if not site_obj:
+            raise HTTPException(404, "Site not found.")
+        if int(site_obj.organization_id) != int(org_id):
+            raise HTTPException(403, "Site belongs to another organization.")
+        site_id = site_obj.id
     now = _db.utcnow()
 
     new_u = m.User(
@@ -10167,7 +10242,7 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         role=clean_role,
         organization_id=org_id,
         site_id=site_id,
-        locations=body.locations or [],
+        locations=clean_locations,
         units=body.units or [],
         departments=body.departments or [],
         status=clean_status,
@@ -10189,9 +10264,9 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         "username": new_u.username,
         "email": new_u.email,
         "role": new_u.role,
-        "locations": new_u.locations,
-        "units": new_u.units,
-        "departments": new_u.departments,
+        "locations": list(new_u.locations or []),
+        "units": list(new_u.units or []),
+        "departments": list(new_u.departments or []),
         "status": new_u.status,
         "must_reset_password": True,
         "message": "User created successfully."
@@ -10209,8 +10284,9 @@ def admin_update_user(
     if not is_admin_user(user) and target.role in PRIVILEGED_ROLES:
         raise HTTPException(403, "Only an administrator may modify a privileged user account.")
 
+    target_org_id = int(target.organization_id or 1)
     if "role" in body.model_fields_set:
-        clean_role = _validate_user_role_assignment(db, user, body.role, int(target.organization_id or 1))
+        clean_role = _validate_user_role_assignment(db, user, body.role, target_org_id)
     else:
         clean_role = None
 
@@ -10220,6 +10296,11 @@ def admin_update_user(
             raise HTTPException(400, "You cannot deactivate your own account.")
     else:
         clean_status = None
+
+    if body.locations is not None:
+        validated_locations = _validate_user_locations(db, body.locations, target_org_id)
+    else:
+        validated_locations = None
 
     if body.email and body.email.strip():
         clean_email = body.email.strip().lower()
@@ -10254,12 +10335,12 @@ def admin_update_user(
         target.locked_until = None
         target.failed_logins = 0
 
-    if body.locations is not None:
-        target.locations = body.locations
+    if validated_locations is not None:
+        target.locations = list(validated_locations)
     if body.units is not None:
-        target.units = body.units
+        target.units = list(body.units)
     if body.departments is not None:
-        target.departments = body.departments
+        target.departments = list(body.departments)
 
     if clean_status is not None:
         target.status = clean_status
@@ -10279,9 +10360,9 @@ def admin_update_user(
         "username": target.username,
         "email": target.email,
         "role": target.role,
-        "locations": target.locations,
-        "units": target.units,
-        "departments": target.departments,
+        "locations": list(target.locations or []),
+        "units": list(target.units or []),
+        "departments": list(target.departments or []),
         "status": target.status,
         "contractor_company": target.contractor_company,
         "phone": target.phone,

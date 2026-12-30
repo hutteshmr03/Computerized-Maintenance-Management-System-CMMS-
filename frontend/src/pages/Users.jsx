@@ -251,7 +251,7 @@ function EditIcon({ size = 14, color = 'currentColor' }) {
 }
 
 export default function Users() {
-  const { user, can } = useAuth()
+  const { user, can, setUser } = useAuth()
   const toast = useToast()
   const isAdmin = user?.role === 'super_admin' || can('user.manage')
 
@@ -342,9 +342,13 @@ export default function Users() {
     const isCurrentlyInactive = targetUser.status === 'inactive'
     const nextStatus = isCurrentlyInactive ? 'active' : 'inactive'
     try {
-      await api.put(`/api/admin/users/${targetUser.id}/status`, { status: nextStatus })
+      const res = await api.put(`/api/admin/users/${targetUser.id}/status`, { status: nextStatus })
+      if (res?._offlineQueued) {
+        toast(res.message || 'Queued offline — database not yet updated until synced.', 'warn')
+        return
+      }
       toast(`User "${targetUser.full_name || targetUser.name}" switched to ${nextStatus}.`, 'ok')
-      loadData()
+      await loadData()
     } catch (err) {
       toast(err.message || 'Failed to update user status', 'bad')
     }
@@ -1083,9 +1087,9 @@ export default function Users() {
           customRoles={customRoles}
           sites={sites}
           onClose={() => setShowAddUserModal(false)}
-          onAdded={() => {
+          onAdded={async () => {
             setShowAddUserModal(false)
-            loadData()
+            await loadData()
             toast('User account created successfully.', 'ok')
           }}
         />
@@ -1094,13 +1098,27 @@ export default function Users() {
       {/* EDIT USER MODAL */}
       {editingUser && (
         <EditUserModal
+          key={editingUser.id}
           user={editingUser}
           customRoles={customRoles}
           sites={sites}
           onClose={() => setEditingUser(null)}
-          onSaved={() => {
+          onSaved={async (updatedUser) => {
+            if (updatedUser?.id) {
+              setUsers((prev) =>
+                prev.map((item) => (item.id === updatedUser.id ? { ...item, ...updatedUser } : item))
+              )
+            }
             setEditingUser(null)
-            loadData()
+            await loadData()
+            if (updatedUser?.id && updatedUser.id === user?.id) {
+              try {
+                const freshMe = await api.get('/api/me')
+                if (freshMe?.id) setUser(freshMe)
+              } catch {
+                setUser({ ...user, ...updatedUser })
+              }
+            }
             toast('User profile updated successfully.', 'ok')
           }}
         />
@@ -1334,7 +1352,7 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
   const [role, setRole] = useState(BUILTIN_ROLES[0].id)
   const [locations, setLocations] = useState([])
   const [siteOptions, setSiteOptions] = useState(() =>
-    (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+    (sites || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
   )
   const [units, setUnits] = useState([])
   const [password, setPassword] = useState('')
@@ -1342,17 +1360,18 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
 
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
+  const toast = useToast()
 
   useEffect(() => {
     if (sites && sites.length > 0) {
-      setSiteOptions(sites.filter((s) => s.status !== 'inactive').map((s) => s.name))
+      setSiteOptions(sites.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
       return
     }
     api
       .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          setSiteOptions(res.filter((s) => s.status !== 'inactive').map((s) => s.name))
+          setSiteOptions(res.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
         }
       })
       .catch(() => {})
@@ -1369,7 +1388,7 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
     setSaving(true)
     setErr('')
     try {
-      await api.post('/api/admin/users', {
+      const created = await api.post('/api/admin/users', {
         username: username.trim(),
         full_name: fullName.trim(),
         name: fullName.trim(),
@@ -1380,6 +1399,12 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
         password,
         status,
       })
+      if (created?._offlineQueued) {
+        const qMsg = 'You are offline. Changes were not saved to the database.'
+        setErr(qMsg)
+        toast(created.message || qMsg, 'warn')
+        return
+      }
       onAdded()
     } catch (e) {
       setErr(e.message)
@@ -1572,9 +1597,10 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
 function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
   const builtinRoleIds = new Set(BUILTIN_ROLES.map((r) => r.id))
   const userDefinedCustomRoles = (customRoles || []).filter((cr) => !builtinRoleIds.has(cr.name || cr.id))
+  const toast = useToast()
 
   const normalizeToSiteNames = (rawList, siteList) => {
-    const names = (siteList || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+    const names = (siteList || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
     if (!Array.isArray(rawList) || names.length === 0) return Array.isArray(rawList) ? rawList : []
     return Array.from(
       new Set(
@@ -1587,13 +1613,14 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
     )
   }
 
+  const locationsTouchedRef = useRef(false)
   const [username, setUsername] = useState(user.username || '')
   const [fullName, setFullName] = useState(user.full_name || user.name || '')
   const [email, setEmail] = useState(user.email || '')
   const [role, setRole] = useState(user.role || BUILTIN_ROLES[0].id)
   const [locations, setLocations] = useState(() => normalizeToSiteNames(user.locations, sites))
   const [siteOptions, setSiteOptions] = useState(() =>
-    (sites || []).filter((s) => s.status !== 'inactive').map((s) => s.name)
+    (sites || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
   )
   const [units, setUnits] = useState(Array.isArray(user.units) ? user.units : [])
   const [phone, setPhone] = useState(user.phone || '')
@@ -1606,16 +1633,20 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
 
   useEffect(() => {
     if (sites && sites.length > 0) {
-      setSiteOptions(sites.filter((s) => s.status !== 'inactive').map((s) => s.name))
-      setLocations((prev) => normalizeToSiteNames(prev, sites))
+      setSiteOptions(sites.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+      if (!locationsTouchedRef.current) {
+        setLocations((prev) => normalizeToSiteNames(prev, sites))
+      }
       return
     }
     api
       .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          setSiteOptions(res.filter((s) => s.status !== 'inactive').map((s) => s.name))
-          setLocations((prev) => normalizeToSiteNames(prev, res))
+          setSiteOptions(res.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+          if (!locationsTouchedRef.current) {
+            setLocations((prev) => normalizeToSiteNames(prev, res))
+          }
         }
       })
       .catch(() => {})
@@ -1647,8 +1678,14 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
       if (password.trim()) {
         payload.password = password.trim()
       }
-      await api.put(`/api/admin/users/${user.id}`, payload)
-      onSaved()
+      const updated = await api.put(`/api/admin/users/${user.id}`, payload)
+      if (updated?._offlineQueued) {
+        const qMsg = 'You are offline. Changes were queued locally and have NOT been saved to the database yet.'
+        setErr(qMsg)
+        toast(updated.message || qMsg, 'warn')
+        return
+      }
+      onSaved(updated)
     } catch (e) {
       setErr(e.message)
     } finally {
@@ -1797,7 +1834,10 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
             label="Assigned Plants / Locations (Select Multiple)"
             options={siteOptions}
             selected={locations}
-            onChange={setLocations}
+            onChange={(next) => {
+              locationsTouchedRef.current = true
+              setLocations(next)
+            }}
             placeholder="Select applicable plants / sites..."
           />
 

@@ -5,6 +5,7 @@ contracts/SLAs, condition readings, purchase requests, and historical work order
 """
 import json
 from datetime import date, datetime, timedelta
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from . import models as m
 from .db import utcnow
@@ -139,6 +140,19 @@ def seed_production_baseline(db: Session) -> tuple[m.Organization, m.Site]:
     return org, site
 
 
+def get_org_default_site_names(db: Session, organization_id: int) -> list[str]:
+    """Return active plant/site names scoped to an organization."""
+    return [
+        name.strip()
+        for name in db.scalars(
+            select(m.Site.name)
+            .where(m.Site.organization_id == organization_id, m.Site.is_active.is_(True))
+            .order_by(m.Site.code, m.Site.id)
+        ).all()
+        if (name or "").strip()
+    ]
+
+
 def seed(db: Session):
     now = utcnow()
     year = now.year
@@ -183,8 +197,16 @@ def seed(db: Session):
         sites_map[scode] = st
 
     # 1. Seed Users
+    default_admin_locations = get_org_default_site_names(db, org.id)
+    default_site_id = sites_map.get("SITE-01", list(sites_map.values())[0]).id if sites_map else None
     users = {}
     for name, email, pw, role, company, phone in DEMO_USERS:
+        if role == "admin":
+            default_locs = list(default_admin_locations)
+        elif role in ("plant_head", "quality_manager"):
+            default_locs = ["Plant A", "Plant B"]
+        else:
+            default_locs = ["Plant A"]
         u = m.User(
             name=name,
             full_name=name,
@@ -193,8 +215,8 @@ def seed(db: Session):
             password_hash=hash_password(pw),
             role=role,
             organization_id=org.id,
-            site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id,
-            locations=["Plant A", "Plant B"] if role in ("admin", "plant_head", "quality_manager") else ["Plant A"],
+            site_id=default_site_id,
+            locations=default_locs,
             contractor_company=company,
             phone=phone,
             status="active",

@@ -9,7 +9,7 @@ from app.db import SessionLocal
 from app.security import SYSTEM_BUILTIN_ROLES, hash_password
 
 
-def _create_user_api(client, headers, *, role="technician", status="active", organization_id=None):
+def _create_user_api(client, headers, *, role="technician", status="active", organization_id=None, locations=None):
     tag = uuid.uuid4().hex[:6]
     payload = {
         "username": f"p5_{tag}",
@@ -18,7 +18,7 @@ def _create_user_api(client, headers, *, role="technician", status="active", org
         "email": f"p5_{tag}@cmms.test",
         "role": role,
         "password": "Phase5Pass@123",
-        "locations": ["Plant A"],
+        "locations": ["Plant A"] if locations is None and organization_id is None else (locations or []),
     }
     if status is not None:
         payload["status"] = status
@@ -353,22 +353,22 @@ def test_cross_org_custom_role_and_privileged_role_assignment_blocked(client):
     u_tech_b = _create_user_api(client, admin, role="technician", organization_id=org_b["id"]).json()
 
     # 1. Org B user-manager can create a regular technician in Org B
-    ok_b = _create_user_api(client, h_mgr_b, role="technician")
+    ok_b = _create_user_api(client, h_mgr_b, role="technician", locations=[])
     assert ok_b.status_code == 201, ok_b.text
 
     # 2. Cross-organization custom role assignment blocked for both non-admin (403) and admin mismatch (422)
-    cross_non_adm = _create_user_api(client, h_mgr_b, role=role_a["name"])
+    cross_non_adm = _create_user_api(client, h_mgr_b, role=role_a["name"], locations=[])
     assert cross_non_adm.status_code == 403, cross_non_adm.text
 
     cross_upd_non_adm = client.put(f"/api/admin/users/{u_tech_b['id']}", headers=h_mgr_b, json={"role": role_a["name"]})
     assert cross_upd_non_adm.status_code == 403
 
-    cross_adm = _create_user_api(client, admin, role=role_a["name"], organization_id=org_b["id"])
+    cross_adm = _create_user_api(client, admin, role=role_a["name"], organization_id=org_b["id"], locations=[])
     assert cross_adm.status_code == 422, cross_adm.text
 
     # 3. Unauthorized privileged role assignment -> 403
     for priv_role in ("admin", "super_admin", role_b_priv["name"]):
-        esc_create = _create_user_api(client, h_mgr_b, role=priv_role)
+        esc_create = _create_user_api(client, h_mgr_b, role=priv_role, locations=[])
         assert esc_create.status_code == 403, f"Expected 403 creating {priv_role}, got {esc_create.status_code}"
 
         esc_upd = client.put(f"/api/admin/users/{u_tech_b['id']}", headers=h_mgr_b, json={"role": priv_role})

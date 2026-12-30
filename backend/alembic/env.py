@@ -10,7 +10,7 @@ from alembic import context
 # Ensure app is in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from app.db import DATABASE_URL, normalize_database_url
+from app.db import get_migration_url, normalize_database_url
 from app.models import Base
 
 # this is the Alembic Config object, which provides
@@ -25,7 +25,10 @@ target_metadata = Base.metadata
 
 
 def get_url():
-    return normalize_database_url(os.getenv("DATABASE_URL", DATABASE_URL))
+    cfg_url = config.get_main_option("sqlalchemy.url")
+    if cfg_url and cfg_url != "sqlite:///cmms.db":
+        return normalize_database_url(cfg_url)
+    return get_migration_url()
 
 
 def run_migrations_offline() -> None:
