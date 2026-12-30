@@ -461,7 +461,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (!assetId) {
-      setErr('Please select a machine.')
+      setErr('Please select an asset.')
       return
     }
     const resolvedCategory = category === 'other' ? customCategory.trim() : category
@@ -523,7 +523,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 1. Target Machine */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="req-asset" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              1. Machine *
+              1. Asset Name *
             </label>
             <select
               id="req-asset"
@@ -531,7 +531,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
               onChange={(e) => setAssetId(e.target.value)}
               required
             >
-              <option value="">-- Select Machine --</option>
+              <option value="">-- Select Asset Name --</option>
               {assets.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.code} — {a.name} ({a.location || 'Plant'})
