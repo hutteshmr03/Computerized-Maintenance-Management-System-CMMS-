@@ -486,6 +486,7 @@ def test_close_work_order_bom_recommended_and_reserved_stock_safety(client):
     eng = login(client, *DEMO_ENG)
     tech = login(client, *DEMO_TECH)
     store = login(client, *DEMO_STORE)
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     wh_list = client.get("/api/warehouses", headers=store).json()
     wh_id = wh_list[0]["id"]
@@ -505,7 +506,7 @@ def test_close_work_order_bom_recommended_and_reserved_stock_safety(client):
     ).json()
 
     asset_a = _new_asset(client, admin, f"CloseA {uuid.uuid4().hex[:4]}")
-    job_a = client.post("/api/jobs", headers=eng, json={"asset_id": asset_a["id"], "type": "repair", "title": "Close Job A", "priority": "high"}).json()
+    job_a = client.post("/api/jobs", headers=eng, json={"asset_id": asset_a["id"], "type": "repair", "title": "Close Job A", "priority": "high", "assigned_to": tech_id}).json()
     assert client.post(
         f"/api/jobs/{job_a['id']}/parts",
         headers=tech,
@@ -514,7 +515,7 @@ def test_close_work_order_bom_recommended_and_reserved_stock_safety(client):
 
     asset_b = _new_asset(client, admin, f"CloseB {uuid.uuid4().hex[:4]}")
     assert client.post(f"/api/assets/{asset_b['id']}/bom", headers=admin, json={"part_id": part["id"], "qty_recommended": 2}).status_code == 201
-    job_b = client.post("/api/jobs", headers=tech, json={"asset_id": asset_b["id"], "type": "repair", "title": "Close Job B Recommended", "priority": "medium"}).json()
+    job_b = client.post("/api/jobs", headers=tech, json={"asset_id": asset_b["id"], "type": "repair", "title": "Close Job B Recommended", "priority": "medium", "assigned_to": tech_id}).json()
 
     # Progress Job B to close (send -> approve by mgr -> start -> complete checklists -> work -> close)
     assert client.post(f"/api/jobs/{job_b['id']}/action/send", headers=tech, json={}).status_code == 200

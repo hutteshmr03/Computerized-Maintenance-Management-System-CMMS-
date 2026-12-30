@@ -154,11 +154,12 @@ def test_tc_005_assign_technician_delivers_assignment_notification(client, admin
 
 def test_tc_006_complete_maintenance_moves_to_verification(client, admin, manager, tech):
     """TC-006: Complete maintenance -> Work order moves to review/verification state."""
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     asset = _create_isolated_asset(client, admin, "UAT Boiler Feed Pump")
     job = client.post(
         "/api/jobs",
         headers=tech,
-        json={"type": "repair", "asset_id": asset["id"], "title": "Seal leak repair", "priority": "medium"},
+        json={"type": "repair", "asset_id": asset["id"], "title": "Seal leak repair", "priority": "medium", "assigned_to": tech_id},
     ).json()
     jid = job["id"]
 
@@ -178,6 +179,7 @@ def test_tc_006_complete_maintenance_moves_to_verification(client, admin, manage
 
 def test_tc_007_issue_spare_parts_updates_inventory_quantity(client, admin, manager, tech):
     """TC-007: Issue spare parts on Work Order -> Inventory quantity deducted on closure."""
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     asset = _create_isolated_asset(client, admin, "UAT Air Blower #9")
     part = next(p for p in client.get("/api/parts", headers=tech).json() if p["sku"] == "BLT-B52")
     stock_before = part["stock"]
@@ -185,7 +187,7 @@ def test_tc_007_issue_spare_parts_updates_inventory_quantity(client, admin, mana
     job = client.post(
         "/api/jobs",
         headers=tech,
-        json={"type": "repair", "asset_id": asset["id"], "title": "Replace drive belt", "priority": "medium"},
+        json={"type": "repair", "asset_id": asset["id"], "title": "Replace drive belt", "priority": "medium", "assigned_to": tech_id},
     ).json()
     jid = job["id"]
     _advance_job_to_in_progress(client, tech, manager, job, worker_password="Tech@123")

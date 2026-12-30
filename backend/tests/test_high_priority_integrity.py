@@ -145,6 +145,7 @@ def _close_wo_flow(client, env, asset_id, *, labour_hours=0.0, labour_rate=0.0, 
             "title": f"WO {uuid.uuid4().hex[:5]}",
             "priority": "high",
             "cost_centre_id": env["cc_id"],
+            "assigned_to": env["tech_id"],
         },
     ).json()
     jid = wo["id"]
@@ -280,7 +281,7 @@ def test_issue1_active_delete_and_issued_delete_block_and_concurrency(client):
     part = client.post("/api/parts", headers=env["mgr"], json={"sku": f"SP-CONC-{uuid.uuid4().hex[:4]}", "name": "Bolt Kit", "stock": 10, "unit_cost": 50.0, "warehouse_id": env["wh_id"]}).json()
 
     # Active WO allows deleting reserved part cleanly
-    j = client.post("/api/jobs", headers=env["tech"], json={"asset_id": asset["id"], "type": "repair", "title": "Active del test"}).json()
+    j = client.post("/api/jobs", headers=env["tech"], json={"asset_id": asset["id"], "type": "repair", "title": "Active del test", "assigned_to": env["tech_id"]}).json()
     jid = j["id"]
     client.post(f"/api/jobs/{jid}/action/send", headers=env["tech"], json={})
     client.post(f"/api/jobs/{jid}/action/approve", headers=env["mgr"], json={})

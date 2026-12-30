@@ -231,7 +231,7 @@ def test_issue7_reschedule_terminal_validation_and_concurrency(client):
     assert client.put(f"/api/jobs/{j_rej['id']}/reschedule", headers=env["adm"], json={"estimated_hours": 2}).status_code == 409
 
     # Concurrency test: close vs reschedule on active job
-    j_conc = client.post("/api/jobs", headers=env["tech"], json={"asset_id": a2["id"], "type": "repair", "title": "Conc Resched"}).json()
+    j_conc = client.post("/api/jobs", headers=env["tech"], json={"asset_id": a2["id"], "type": "repair", "title": "Conc Resched", "assigned_to": env["tech_id"]}).json()
     jcid = j_conc["id"]
     client.post(f"/api/jobs/{jcid}/action/send", headers=env["tech"], json={})
     client.post(f"/api/jobs/{jcid}/action/approve", headers=env["mgr"], json={})

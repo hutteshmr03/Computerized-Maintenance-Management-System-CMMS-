@@ -79,6 +79,7 @@ def test_bug_b_c_work_invoice_and_nonneg_guards(client):
     admin = login(client, *DEMO_ADMIN)
     mgr = login(client, *DEMO_MGR)
     tech = login(client, *DEMO_TECH)
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     # POST /api/jobs & PATCH /api/jobs/{id} reject invalid/negative estimated amounts/hours
     a1 = _new_asset(client, admin, "NumGuard")
@@ -97,7 +98,7 @@ def test_bug_b_c_work_invoice_and_nonneg_guards(client):
     j = client.post(
         "/api/jobs",
         headers=tech,
-        json={"asset_id": a1["id"], "type": "repair", "title": "Valid work", "estimated_cost": 0, "estimated_hours": 2.5},
+        json={"asset_id": a1["id"], "type": "repair", "title": "Valid work", "estimated_cost": 0, "estimated_hours": 2.5, "assigned_to": tech_id},
     ).json()
     jid = j["id"]
 
@@ -308,9 +309,10 @@ def test_vf2_completed_rca_excluded_from_needs_rca(client):
     admin = login(client, *DEMO_ADMIN)
     tech = login(client, *DEMO_TECH)
     mgr = login(client, *DEMO_MGR)
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     a_done = _new_asset(client, admin, "RCADone")
-    j_done = client.post("/api/jobs", headers=tech, json={"asset_id": a_done["id"], "type": "repair", "title": "Reason Action Only"}).json()
+    j_done = client.post("/api/jobs", headers=tech, json={"asset_id": a_done["id"], "type": "repair", "title": "Reason Action Only", "assigned_to": tech_id}).json()
     assert client.post(f"/api/jobs/{j_done['id']}/action/send", headers=tech, json={}).status_code == 200
     assert client.post(f"/api/jobs/{j_done['id']}/action/approve", headers=mgr, json={}).status_code == 200
     assert client.post(f"/api/jobs/{j_done['id']}/action/start", headers=tech, json={}).status_code == 200
@@ -418,3 +420,86 @@ def test_vf7_plans_summary_counts_all_pages(client):
     assert summary["open_wos"] >= 1
     assert summary["trigger_counts"]["calendar"] >= 1
     assert summary["trigger_counts"]["running_hours"] >= 1
+
+
+def test_unassigned_wo_creation_convert_and_start_permissions(client):
+    admin = login(client, *DEMO_ADMIN)
+    mgr = login(client, *DEMO_MGR)
+    eng = login(client, *DEMO_ENG)
+    tech = login(client, *DEMO_TECH)
+    prod = login(client, *DEMO_PROD)
+    ph = login(client, *DEMO_PH)
+    aud = login(client, *DEMO_AUD)
+
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    prod_id = client.get("/api/me", headers=prod).json()["id"]
+
+    # 1. POST /api/jobs without assignee -> assigned_to and assigned_by_id stay NULL; created_by = creator
+    a1 = _new_asset(client, admin, "UnassignedCreate")
+    j1_res = client.post(
+        "/api/jobs",
+        headers=prod,
+        json={"asset_id": a1["id"], "type": "repair", "title": "Unassigned Created WO", "priority": "high"},
+    )
+    assert j1_res.status_code == 201
+    j1 = j1_res.json()
+    assert j1["assigned_to"] is None
+    assert j1["assigned_to_name"] == ""
+    assert j1["assigned_by_id"] is None
+    assert j1["created_by_id"] == prod_id
+
+    # Appears safely across /api/jobs, Kanban, Assigned-to-me (excluded), and dispatch lists without "None"
+    jobs_list = client.get("/api/jobs?status=open", headers=mgr).json()
+    j1_list_row = next(x for x in jobs_list if x["id"] == j1["id"])
+    assert j1_list_row["assigned_to"] is None
+    assert j1_list_row["assigned_to_name"] == ""
+    assert "None" not in str(j1_list_row["assigned_to_name"])
+
+    mine_tech = client.get(f"/api/jobs?status=open&assigned_to={tech_id}", headers=tech).json()
+    assert all(x["id"] != j1["id"] for x in mine_tech)
+    kanban = client.get("/api/jobs/kanban", headers=mgr).json()
+    k_card = next(x for x in kanban["created"] if x["id"] == j1["id"])
+    assert k_card["assigned_to"] is None and k_card["assigned_to_name"] == ""
+
+    # Approve by manager -> still unassigned; arbitrary Technician CANNOT start (403);
+    # roles without start permission (Plant Head, Production, Auditor) still get 403
+    assert client.post(f"/api/jobs/{j1['id']}/action/send", headers=prod, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{j1['id']}/action/approve", headers=mgr, json={}).status_code == 200
+
+    assert "start" not in client.get(f"/api/jobs/{j1['id']}", headers=tech).json()["actions"]
+    assert client.post(f"/api/jobs/{j1['id']}/action/start", headers=tech, json={}).status_code == 403
+    for hdr in (ph, prod, aud):
+        assert "start" not in client.get(f"/api/jobs/{j1['id']}", headers=hdr).json()["actions"]
+        assert client.post(f"/api/jobs/{j1['id']}/action/start", headers=hdr, json={}).status_code == 403
+
+    # Assigning tech via Manager enables start for that Technician cleanly
+    assert client.put(f"/api/jobs/{j1['id']}/assign", headers=mgr, json={"assigned_to": tech_id}).status_code == 200
+    assert "start" in client.get(f"/api/jobs/{j1['id']}", headers=tech).json()["actions"]
+    assert client.post(f"/api/jobs/{j1['id']}/action/start", headers=tech, json={}).status_code == 200
+
+    # 2. Convert operator request without assignee -> assigned_to and assigned_by_id stay NULL; created_by = requester
+    a2 = _new_asset(client, admin, "UnassignedConvert")
+    op_req = client.post(
+        "/api/requests",
+        headers=prod,
+        json={"asset_id": a2["id"], "title": "Unassigned Convert Fault", "severity": "medium"},
+    ).json()
+    conv = client.post(
+        f"/api/requests/{op_req['id']}/convert",
+        headers=mgr,
+        json={"priority": "medium", "loto_required": False},
+    )
+    assert conv.status_code == 200, conv.text
+    cj = conv.json()["job"]
+    assert cj["status"] == "created"
+    assert cj["assigned_to"] is None
+    assert cj["assigned_to_name"] == ""
+    assert cj["assigned_by_id"] is None
+    assert cj["created_by_id"] == prod_id
+
+    # Manager cannot self-approve after assigning? Wait: send and approve by Engineer works;
+    # arbitrary tech still cannot start unassigned converted job, while Manager/Engineer (supervisors) can
+    assert client.post(f"/api/jobs/{cj['id']}/action/send", headers=mgr, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{cj['id']}/action/approve", headers=eng, json={}).status_code == 200
+    assert client.post(f"/api/jobs/{cj['id']}/action/start", headers=tech, json={}).status_code == 403
+    assert client.post(f"/api/jobs/{cj['id']}/action/start", headers=eng, json={}).status_code == 200

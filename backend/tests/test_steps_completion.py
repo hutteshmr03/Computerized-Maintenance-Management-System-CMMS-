@@ -127,6 +127,7 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
     manager = login(client, "manager@cmms.test", "Manager@123")
     engineer = login(client, "engineer@cmms.test", "Engineer@123")
     tech = login(client, "tech@cmms.test", "Tech@123")
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     loc_id = client.get("/api/locations", headers=manager).json()[0]["id"]
     asset = client.post(
@@ -139,7 +140,7 @@ def test_step11_sop_immutable_version_history_and_step12_part11_esig(client, sup
     job = client.post(
         "/api/jobs",
         headers=tech,
-        json={"type": "repair", "asset_id": asset["id"], "title": "Calibrate steam trap", "priority": "high", "loto_required": True},
+        json={"type": "repair", "asset_id": asset["id"], "title": "Calibrate steam trap", "priority": "high", "loto_required": True, "assigned_to": tech_id},
     ).json()
     jid = job["id"]
     client.post(f"/api/jobs/{jid}/action/send", headers=tech, json={})

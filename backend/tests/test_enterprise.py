@@ -65,6 +65,7 @@ def test_multi_trigger_plan_and_auto_wo_generation(client, planner):
 
 def test_loto_safety_permit_blocks_start_until_signed(client, tech, admin):
     # Create fresh asset for LOTO test
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     loc = client.get("/api/locations", headers=admin).json()[0]["id"]
     asset = client.post("/api/assets", headers=admin, json={"name": "High Voltage Switchgear", "location_id": loc, "criticality": "A"}).json()
 
@@ -73,6 +74,7 @@ def test_loto_safety_permit_blocks_start_until_signed(client, tech, admin):
         "asset_id": asset["id"],
         "priority": "critical",
         "loto_required": True,
+        "assigned_to": tech_id,
     })
     assert job_res.status_code == 201
     job = job_res.json()
@@ -934,10 +936,11 @@ def test_multi_warehouse_inventory_transfer_and_reservations(client):
         headers=manager,
         json={"name": "Boiler Feed Pump MWH", "location_id": loc_id, "criticality": "B"},
     ).json()
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     job = client.post(
         "/api/jobs",
         headers=manager,
-        json={"title": "Pump Seal Replacement MWH", "asset_id": asset["id"], "type": "repair", "priority": "high"},
+        json={"title": "Pump Seal Replacement MWH", "asset_id": asset["id"], "type": "repair", "priority": "high", "assigned_to": tech_id},
     ).json()
     assert client.post(f"/api/jobs/{job['id']}/action/send", headers=manager, json={}).status_code == 200
     assert client.post(f"/api/jobs/{job['id']}/action/approve", headers=admin, json={}).status_code == 200

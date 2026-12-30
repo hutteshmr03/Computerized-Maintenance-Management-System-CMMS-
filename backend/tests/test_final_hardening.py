@@ -105,6 +105,7 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
     mgr = login(client, *DEMO_MGR)
     tech = login(client, *DEMO_TECH)
     store = login(client, *DEMO_STORE)
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     locs = client.get("/api/locations", headers=admin).json()
     wh_id = client.get("/api/warehouses", headers=store).json()[0]["id"]
@@ -147,6 +148,7 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
             "title": "Pre-closure Return Test",
             "priority": "medium",
             "cost_centre_id": cc["id"],
+            "assigned_to": tech_id,
         },
     ).json()
     jpre_id = job_pre["id"]
@@ -176,6 +178,7 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
             "title": "Return After Close Credit Test",
             "priority": "medium",
             "cost_centre_id": cc["id"],
+            "assigned_to": tech_id,
         },
     ).json()
     jid = job["id"]
@@ -249,7 +252,7 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
     job_noc = client.post(
         "/api/jobs",
         headers=tech,
-        json={"asset_id": asset_noc["id"], "type": "repair", "title": "No Charge Close Test", "priority": "medium"},
+        json={"asset_id": asset_noc["id"], "type": "repair", "title": "No Charge Close Test", "priority": "medium", "assigned_to": tech_id},
     ).json()
     jnoc_id = job_noc["id"]
     client.post(f"/api/jobs/{jnoc_id}/action/send", headers=tech, json={})
@@ -286,7 +289,7 @@ def test_return_issued_part_after_close_credits_cost_centre_once_and_floors_zero
     job2 = client.post(
         "/api/jobs",
         headers=tech,
-        json={"asset_id": asset2["id"], "type": "repair", "title": "Closed Floor Test", "priority": "medium", "cost_centre_id": cc["id"]},
+        json={"asset_id": asset2["id"], "type": "repair", "title": "Closed Floor Test", "priority": "medium", "cost_centre_id": cc["id"], "assigned_to": tech_id},
     ).json()
     j2id = job2["id"]
     client.post(f"/api/jobs/{j2id}/action/send", headers=tech, json={})
@@ -770,6 +773,7 @@ def test_recommended_parts_excluded_from_cost_reports_kpis_and_budget(client):
     mgr = login(client, *DEMO_MGR)
     tech = login(client, *DEMO_TECH)
     store = login(client, *DEMO_STORE)
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
 
     locs = client.get("/api/locations", headers=admin).json()
     wh_id = client.get("/api/warehouses", headers=store).json()[0]["id"]
@@ -814,6 +818,7 @@ def test_recommended_parts_excluded_from_cost_reports_kpis_and_budget(client):
             "title": "Recommended Only WO",
             "priority": "medium",
             "cost_centre_id": cc["id"],
+            "assigned_to": tech_id,
         },
     ).json()
     jid = job["id"]
@@ -870,7 +875,7 @@ def test_recommended_parts_excluded_from_cost_reports_kpis_and_budget(client):
     job2 = client.post(
         "/api/jobs",
         headers=tech,
-        json={"asset_id": asset["id"], "type": "repair", "title": "Reserved Part WO", "priority": "medium", "cost_centre_id": cc["id"]},
+        json={"asset_id": asset["id"], "type": "repair", "title": "Reserved Part WO", "priority": "medium", "cost_centre_id": cc["id"], "assigned_to": tech_id},
     ).json()
     j2id = job2["id"]
     client.post(f"/api/jobs/{j2id}/action/send", headers=tech, json={})

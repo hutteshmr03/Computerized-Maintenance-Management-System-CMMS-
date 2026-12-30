@@ -624,7 +624,7 @@ def test_p4_issue7_post_closure_return_cost_credit_and_isolation(client):
     aud_hdr = login(client, aud_email, "Pass@12345")
     c2_hdr = login(client, c2_email, "Pass@12345")
 
-    wo = client.post("/api/jobs", headers=env["tech"], json={"asset_id": ast_id, "type": "repair", "title": "Post Closure Return WO", "cost_centre_id": env["cc_id"], "contractor_id": c1_id}).json()
+    wo = client.post("/api/jobs", headers=env["tech"], json={"asset_id": ast_id, "type": "repair", "title": "Post Closure Return WO", "cost_centre_id": env["cc_id"], "contractor_id": c1_id, "assigned_to": env["tech_id"]}).json()
     jid = wo["id"]
     client.post(f"/api/jobs/{jid}/action/send", headers=env["tech"], json={})
     client.post(f"/api/jobs/{jid}/action/approve", headers=env["eng"], json={})

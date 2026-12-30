@@ -65,7 +65,8 @@ def test_one_open_job_per_asset(client, superadmin, tech):
 
 def test_full_lifecycle_and_stock_deduction(client, superadmin, tech, manager):
     a = new_asset(client, superadmin, "Lifecycle Machine")
-    job = new_job(client, tech, a["id"], estimated_cost=1000).json()
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    job = new_job(client, tech, a["id"], estimated_cost=1000, assigned_to=tech_id).json()
     assert job["status"] == "created" and "send" in job["actions"]
     jid = job["id"]
 
@@ -222,8 +223,9 @@ def test_kanban_columns_and_wo_self_approval_blocked(client, admin, manager, eng
     assert client.post(f"/api/jobs/{j1['id']}/action/approve", headers=manager, json={}).status_code == 200
 
     # 2. Completed WO appears under closed (NOT created), and rejected WO is excluded from created
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     a2 = new_asset(client, admin, "Kanban Closed Asset")
-    j2 = new_job(client, tech, a2["id"]).json()
+    j2 = new_job(client, tech, a2["id"], assigned_to=tech_id).json()
     client.post(f"/api/jobs/{j2['id']}/action/send", headers=tech, json={})
     client.post(f"/api/jobs/{j2['id']}/action/approve", headers=manager, json={})
     client.post(f"/api/jobs/{j2['id']}/action/start", headers=tech, json={})
@@ -277,11 +279,12 @@ def test_loto_sign_permission_enabled_for_tech_engineer_manager_and_enforced(cli
 
     # 2. Tech sees job.loto_sign in /api/me and can sign LOTO then start work; role without job.loto_sign gets 403
     assert "job.loto_sign" in client.get("/api/me", headers=tech).json()["permissions"]
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
     a = new_asset(client, admin, "LOTO Perm Machine")
     j = client.post(
         "/api/jobs",
         headers=engineer,
-        json={"type": "repair", "asset_id": a["id"], "title": "LOTO Valve Isolation", "priority": "high", "loto_required": True},
+        json={"type": "repair", "asset_id": a["id"], "title": "LOTO Valve Isolation", "priority": "high", "loto_required": True, "assigned_to": tech_id},
     ).json()
     jid = j["id"]
     client.post(f"/api/jobs/{jid}/action/send", headers=engineer, json={})
@@ -304,7 +307,7 @@ def test_wo_work_assign_patch_and_transfer_integrity(client, admin, manager, eng
 
     # 1. PATCH /api/jobs/{id}: creator or job.approve may edit; others get 403
     a_patch = new_asset(client, admin, f"Patch Integrity {tag}")
-    j_patch = new_job(client, tech, a_patch["id"]).json()
+    j_patch = new_job(client, tech, a_patch["id"], assigned_to=tech_id).json()
     assert client.patch(f"/api/jobs/{j_patch['id']}", headers=production, json={"title": "Prod hijack"}).status_code == 403
 
     # Custom role with only job.create cannot edit someone else's job; custom role with only job.approve CAN edit
@@ -424,7 +427,8 @@ def test_wo_checklist_gate_on_review_and_close(client, admin, manager, tech):
 
     # 1. Job with mandatory + optional steps: review blocked (409) until all mandatory steps ticked;
     #    optional (is_mandatory=False) unticked step does NOT block review or close.
-    j1 = new_job(client, tech, a["id"]).json()
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    j1 = new_job(client, tech, a["id"], assigned_to=tech_id).json()
     j1_id = j1["id"]
     with SessionLocal() as db:
         steps = db.query(m.WorkOrderChecklist).filter_by(job_id=j1_id).order_by(m.WorkOrderChecklist.step_number).all()
@@ -472,7 +476,7 @@ def test_wo_checklist_gate_on_review_and_close(client, admin, manager, tech):
     )
 
     # 2. Untick one mandatory step on a new job -> direct close blocked (409), allowed after ticking
-    j2 = new_job(client, tech, a["id"]).json()
+    j2 = new_job(client, tech, a["id"], assigned_to=tech_id).json()
     j2_id = j2["id"]
     client.post(f"/api/jobs/{j2_id}/action/send", headers=tech, json={})
     client.post(f"/api/jobs/{j2_id}/action/approve", headers=manager, json={})
@@ -499,7 +503,7 @@ def test_wo_checklist_gate_on_review_and_close(client, admin, manager, tech):
     )
 
     # 3. Job with NO checklist steps is unaffected
-    j3 = new_job(client, tech, a["id"]).json()
+    j3 = new_job(client, tech, a["id"], assigned_to=tech_id).json()
     j3_id = j3["id"]
     with SessionLocal() as db:
         db.query(m.WorkOrderChecklist).filter_by(job_id=j3_id).delete()
@@ -534,7 +538,8 @@ def test_checklist_locked_after_terminal_statuses(client, admin, manager, tech):
 
     tag = uuid.uuid4().hex[:6]
     a = new_asset(client, admin, f"Checklist Lock {tag}")
-    j = new_job(client, tech, a["id"]).json()
+    tech_id = client.get("/api/me", headers=tech).json()["id"]
+    j = new_job(client, tech, a["id"], assigned_to=tech_id).json()
     jid = j["id"]
     steps = j["checklists"]
     sid = steps[0]["id"]
@@ -596,6 +601,7 @@ def test_pm_last_performed_duplicate_trigger_guard_and_cancel_workflow(client, a
             "trigger_type": "calendar",
             "frequency_preset": "weekly",
             "next_due_date": yesterday,
+            "assigned_to": tech_id,
         },
     ).json()
     pid = plan["id"]
@@ -849,7 +855,7 @@ def test_returned_parts_excluded_from_all_costs(client, admin):
         db.flush()
         db.add(m.InventoryStock(organization_id=org_id, warehouse_id=wh.id, part_id=part.id, on_hand=20, reserved_qty=0))
         db.commit()
-        aid, pid, wh_id, cc_id = asset.id, part.id, wh.id, cc.id
+        aid, pid, wh_id, cc_id, tech_uid = asset.id, part.id, wh.id, cc.id, tech_u.id
 
     try:
         h_mgr = login(client, f"retmgr_{tag.lower()}@cmms.test", "Pass@12345")
@@ -859,7 +865,7 @@ def test_returned_parts_excluded_from_all_costs(client, admin):
         j1 = client.post(
             "/api/jobs",
             headers=h_tech,
-            json={"type": "repair", "asset_id": aid, "title": "5 parts, 2 returned", "priority": "medium", "cost_centre_id": cc_id},
+            json={"type": "repair", "asset_id": aid, "title": "5 parts, 2 returned", "priority": "medium", "cost_centre_id": cc_id, "assigned_to": tech_uid},
         ).json()
         j1_id = j1["id"]
         client.post(f"/api/jobs/{j1_id}/action/send", headers=h_tech, json={})
@@ -916,7 +922,7 @@ def test_returned_parts_excluded_from_all_costs(client, admin):
         j2 = client.post(
             "/api/jobs",
             headers=h_tech,
-            json={"type": "repair", "asset_id": aid, "title": "Fully returned part", "priority": "medium", "cost_centre_id": cc_id},
+            json={"type": "repair", "asset_id": aid, "title": "Fully returned part", "priority": "medium", "cost_centre_id": cc_id, "assigned_to": tech_uid},
         ).json()
         j2_id = j2["id"]
         client.post(f"/api/jobs/{j2_id}/action/send", headers=h_tech, json={})
@@ -941,7 +947,7 @@ def test_returned_parts_excluded_from_all_costs(client, admin):
         j3 = client.post(
             "/api/jobs",
             headers=h_tech,
-            json={"type": "repair", "asset_id": aid, "title": "Normal used part", "priority": "medium", "cost_centre_id": cc_id},
+            json={"type": "repair", "asset_id": aid, "title": "Normal used part", "priority": "medium", "cost_centre_id": cc_id, "assigned_to": tech_uid},
         ).json()
         j3_id = j3["id"]
         client.post(f"/api/jobs/{j3_id}/action/send", headers=h_tech, json={})

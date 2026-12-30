@@ -1942,6 +1942,28 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
     }
 
 
+def _is_assigned_worker_or_supervisor(db: Session | None, job: m.Job, user: m.User, perms_set: set[str]) -> bool:
+    """True when user may start an approved job: assigned worker, contractor, or supervisor."""
+    if (
+        user.role in ("super_admin", "maintenance_manager", "maintenance_engineer")
+        or "*" in perms_set
+        or "job.approve" in perms_set
+        or "job.decide" in perms_set
+    ):
+        return True
+    if job.assigned_to == user.id or job.contractor_id == user.id:
+        return True
+    if db is not None:
+        return bool(
+            db.scalar(
+                select(m.WorkOrderAssignment.id)
+                .where(m.WorkOrderAssignment.job_id == job.id, m.WorkOrderAssignment.user_id == user.id)
+                .limit(1)
+            )
+        )
+    return False
+
+
 def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str]:
     """State transition actions available to the user based on role and current job status."""
     role = user.role
@@ -1990,7 +2012,8 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
         if job.status == "created":
             acts += ["send", "edit"]
         elif job.status == "approved":
-            acts.append("start")
+            if _is_assigned_worker_or_supervisor(db, job, user, perms_set):
+                acts.append("start")
         elif job.status == "in_progress":
             acts += ["review", "close"]
         elif job.status == "rejected":
@@ -2029,7 +2052,7 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
                 if "job.approve" in perms_set or "job.decide" in perms_set or "*" in perms_set:
                     acts += ["approve", "reject"]
             elif job.status == "approved":
-                if "job.start" in perms_set or "job.work" in perms_set or "*" in perms_set:
+                if ("job.start" in perms_set or "job.work" in perms_set or "*" in perms_set) and _is_assigned_worker_or_supervisor(db, job, user, perms_set):
                     acts.append("start")
                 if "job.plan" in perms_set or "job.approve" in perms_set or "job.decide" in perms_set or "*" in perms_set:
                     acts.append("assign")
@@ -4750,7 +4773,7 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
             due_date=body.due_date,
             cost_centre_id=cc.id if cc else asset.cost_centre_id,
             created_by=user.id,
-            assigned_to=body.assigned_to or user.id,
+            assigned_to=body.assigned_to,
             assigned_by_id=user.id if (body.assigned_to or body.contractor_id) else None,
             contractor_id=body.contractor_id,
             loto_required=loto_req,
@@ -5208,6 +5231,9 @@ def perform_job_action(
 
     if action == "approve" and (job.created_by == user.id or getattr(job, "assigned_by_id", None) == user.id):
         raise HTTPException(403, "Another authorized approver must approve this work order.")
+
+    if action == "start" and not _is_assigned_worker_or_supervisor(db, job, user, user_perms):
+        raise HTTPException(403, "Only the assigned technician or a supervisor can start this work order.")
 
     if action == "cancel":
         has_approve = "job.approve" in user_perms or "job.decide" in user_perms or "*" in user_perms or user.role == "super_admin"
@@ -12960,7 +12986,7 @@ def convert_request_to_job(
             due_date=body.due_date,
             cost_centre_id=asset.cost_centre_id,
             created_by=req.requested_by or user.id,
-            assigned_to=body.assigned_to or user.id,
+            assigned_to=body.assigned_to,
             assigned_by_id=user.id if body.assigned_to else None,
             loto_required=loto_req,
             warranty_at_creation=asset.under_warranty,
