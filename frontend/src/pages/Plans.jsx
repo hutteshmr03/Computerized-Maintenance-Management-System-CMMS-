@@ -896,15 +896,15 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
   }
 
   return (
-    <Modal title={isEdit ? `Edit PM Plan (${plan.code})` : 'Create 4-Trigger PM Plan (SCR-023)'} onClose={onClose} maxWidth="680px">
+    <Modal title={isEdit ? `Edit PM Plan (${plan.code})` : 'Create PM Plan'} onClose={onClose} maxWidth="680px">
       <form onSubmit={handleSubmit} className="stack">
         <ErrorNote error={err} />
 
         <div className="row" style={{ alignItems: 'flex-end' }}>
           <div style={{ flex: '1 1 260px', minWidth: 0 }}>
-            <label>Machine / Equipment *</label>
+            <label>Asset Name *</label>
             <select required disabled={isEdit} value={assetId} onChange={(e) => setAssetId(e.target.value)}>
-              <option value="">Select equipment...</option>
+              <option value="">-- Select Asset Name --</option>
               {assets.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name} ({a.code})
@@ -914,18 +914,18 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
           </div>
 
           <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-            <label>DIN 31051 Activity *</label>
+            <label>Activity *</label>
             <select value={dinType} onChange={(e) => setDinType(e.target.value)}>
-              <option value="inspection">Inspection (Inspektion)</option>
-              <option value="servicing">Servicing (Wartung)</option>
-              <option value="repair">Repair (Instandsetzung)</option>
-              <option value="improvement">Improvement (Verbesserung)</option>
+              <option value="inspection">Inspection</option>
+              <option value="servicing">Servicing</option>
+              <option value="repair">Repair</option>
+              <option value="improvement">Improvement</option>
             </select>
           </div>
         </div>
 
         <div>
-          <label>Plan Title *</label>
+          <label>Title *</label>
           <input
             type="text"
             required
@@ -937,19 +937,19 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
 
         <div className="row" style={{ alignItems: 'flex-end' }}>
           <div style={{ flex: '1.4 1 220px', minWidth: 0 }}>
-            <label>Trigger Type *</label>
+            <label>Trigger *</label>
             <select value={triggerType} onChange={(e) => setTriggerType(e.target.value)}>
-              <option value="calendar">1. Calendar Interval (Daily/Weekly/Monthly)</option>
-              <option value="running_hours">2. Running Hours Counter</option>
-              <option value="condition">3. Condition Sensor Threshold</option>
-              <option value="event">4. Event-Driven Trigger</option>
+              <option value="calendar">Calendar</option>
+              <option value="running_hours">Running Hours</option>
+              <option value="condition">Condition</option>
+              <option value="event">Event</option>
             </select>
           </div>
 
           {triggerType === 'calendar' && (
             <>
               <div style={{ flex: '1.2 1 190px', minWidth: 0 }}>
-                <label>Frequency Preset (URS-016)</label>
+                <label>Frequency</label>
                 <select value={frequencyPreset} onChange={(e) => handlePresetChange(e.target.value)}>
                   {Object.entries(FREQ_PRESETS).map(([k, v]) => (
                     <option key={k} value={k}>{v.label}</option>
@@ -974,7 +974,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
 
           {triggerType === 'running_hours' && (
             <div style={{ flex: '1 1 200px', minWidth: 0 }}>
-              <label>Interval (Running Hours) *</label>
+              <label>Running Hours *</label>
               <input
                 type="number"
                 min="1"
@@ -988,7 +988,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
 
           {triggerType === 'event' && (
             <div style={{ flex: '1 1 220px', minWidth: 0 }}>
-              <label>Trigger Event Rule *</label>
+              <label>Event Rule *</label>
               <select value={eventTrigger} onChange={(e) => setEventTrigger(e.target.value)}>
                 {EVENT_PRESETS.map((ev) => (
                   <option key={ev.value} value={ev.value}>{ev.label}</option>
@@ -1000,7 +1000,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
 
         {triggerType === 'calendar' && (
           <div>
-            <label>Next Due Date (optional — auto-calculated if blank)</label>
+            <label>Next Due Date (Optional)</label>
             <input type="date" value={nextDueDate || ''} onChange={(e) => setNextDueDate(e.target.value)} />
           </div>
         )}
@@ -1056,13 +1056,13 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
             </select>
           </div>
           <div style={{ flex: '0 0 115px', minWidth: 0 }}>
-            <label>Est. Hours</label>
+            <label>Hours</label>
             <input type="number" step="0.5" value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} />
           </div>
           <div style={{ flex: '1.4 1 220px', minWidth: 0 }}>
-            <label>Default Assignee</label>
+            <label>Assignee</label>
             <select value={assignedTo} onChange={(e) => setAssignedTo(e.target.value)}>
-              <option value="">(Unassigned)</option>
+              <option value="">Unassigned</option>
               {users?.map((u) => (
                 <option key={u.id} value={u.id}>
                   {u.name} ({u.role})
@@ -1101,7 +1101,7 @@ function PlanFormModal({ plan, assets, onClose, onSaved }) {
         </div>
 
         <div>
-          <label>PM Checklist Steps Template (SCR-025 — one step per line)</label>
+          <label>Checklist Steps (One per line)</label>
           <textarea rows="4" value={checklistText} onChange={(e) => setChecklistText(e.target.value)} />
         </div>
 
