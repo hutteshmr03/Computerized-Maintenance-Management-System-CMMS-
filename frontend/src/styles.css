@@ -1709,6 +1709,26 @@ textarea {
   width: 100%;
 }
 
+.modal .modal-form-compact {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.modal .modal-form-compact .grid2 {
+  gap: 12px;
+}
+
+.modal .modal-form-compact .field {
+  margin-bottom: 0;
+}
+
+.modal .modal-form-compact label {
+  margin: 0 0 4px;
+}
+
 /* ==========================================================================
    DOMAIN COMPONENTS (Tickets, Steps, Kanban, Gantt, etc.)
    ========================================================================== */

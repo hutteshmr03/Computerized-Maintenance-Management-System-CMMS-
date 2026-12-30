@@ -778,7 +778,7 @@ export default function Parts() {
       {/* ADD SPARE PART MODAL */}
       {addingPart && (
         <Modal title="Add Spare Part" onClose={() => setAddingPart(false)}>
-          <form onSubmit={createPart} className="stack">
+          <form onSubmit={createPart} className="modal-form-compact">
             <ErrorNote error={err} />
             <div className="grid2">
               <div className="field"><label htmlFor="s1">SKU *</label><input id="s1" value={f.sku} onChange={(e) => set('sku', e.target.value)} required autoFocus /></div>
@@ -820,7 +820,7 @@ export default function Parts() {
       {/* ADD WAREHOUSE MODAL */}
       {addingWh && (
         <Modal title="Register Warehouse Storeroom" onClose={() => setAddingWh(false)}>
-          <form onSubmit={createWarehouse} className="stack">
+          <form onSubmit={createWarehouse} className="modal-form-compact">
             <ErrorNote error={err} />
             <div className="grid2">
               <div className="field">

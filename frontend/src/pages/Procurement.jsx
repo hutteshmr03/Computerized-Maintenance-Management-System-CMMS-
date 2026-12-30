@@ -370,7 +370,7 @@ function CreatePRModal({ initialPartId, parts, onClose, onAdded }) {
 
   return (
     <Modal title="Create Purchase Request" onClose={onClose}>
-      <form onSubmit={handleSubmit} className="stack">
+      <form onSubmit={handleSubmit} className="modal-form-compact">
         <ErrorNote error={err} />
 
         <div>
@@ -413,7 +413,7 @@ function CreatePRModal({ initialPartId, parts, onClose, onAdded }) {
           </div>
         )}
 
-        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '4px' }}>
           <button type="button" onClick={onClose}>Cancel</button>
           <button type="submit" className="primary" disabled={saving}>
             {saving ? 'Submitting…' : 'Submit Request'}

@@ -554,7 +554,7 @@ function ContractModal({ assets, vendors, onClose, onSaved }) {
 
   return (
     <Modal title="Register AMC / Warranty Contract (SCR-049)" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
+      <form onSubmit={submit} className="modal-form-compact">
         <ErrorNote error={err} />
         <div className="grid2">
           <div className="field">
@@ -623,7 +623,7 @@ function VendorModal({ onClose, onSaved }) {
   }
   return (
     <Modal title="Register Vendor (SCR-048)" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
+      <form onSubmit={submit} className="modal-form-compact">
         <ErrorNote error={err} />
         <div className="grid2">
           <div className="field"><label>Vendor Code *</label><input required placeholder="e.g. VND-005" value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} /></div>
@@ -661,7 +661,7 @@ function BudgetModal({ onClose, onSaved }) {
   }
   return (
     <Modal title="Create Maintenance Budget Cost Centre (SCR-052)" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
+      <form onSubmit={submit} className="modal-form-compact">
         <ErrorNote error={err} />
         <div className="grid2">
           <div className="field"><label>Cost Centre Code *</label><input required placeholder="e.g. CC-PRESS" value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} /></div>
