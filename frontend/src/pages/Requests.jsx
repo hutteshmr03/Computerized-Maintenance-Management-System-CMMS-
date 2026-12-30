@@ -15,13 +15,13 @@ import {
 const PAGE_SIZE = 100
 
 const CATEGORIES = [
-  { id: 'breakdown', label: 'Breakdown / Failure', icon: '🛑' },
-  { id: 'abnormal_noise', label: 'Abnormal Noise / Vibration', icon: '🔊' },
+  { id: 'breakdown', label: 'Breakdown', icon: '🛑' },
+  { id: 'abnormal_noise', label: 'Noise', icon: '🔊' },
   { id: 'overheating', label: 'Overheating', icon: '🌡️' },
-  { id: 'leakage', label: 'Oil / Air / Coolant Leak', icon: '💧' },
-  { id: 'electrical', label: 'Electrical / Power Fault', icon: '⚡' },
-  { id: 'safety', label: 'Safety / Guard Hazard', icon: '⚠️' },
-  { id: 'other', label: 'Other Issue', icon: '🔧' },
+  { id: 'leakage', label: 'Leakage', icon: '💧' },
+  { id: 'electrical', label: 'Electrical', icon: '⚡' },
+  { id: 'safety', label: 'Safety', icon: '⚠️' },
+  { id: 'other', label: 'Other', icon: '🔧' },
 ]
 
 const SEVERITIES = [
@@ -199,24 +199,24 @@ export default function Requests({
       {/* KPI Strip */}
       <div className="kpi-grid">
         <div className="kp" style={{ borderTopColor: '#d97706', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
-          <span>Pending Review</span>
+          <span>Pending</span>
           <b>{pendingCount}</b>
-          <div className="small muted">Awaiting manager review</div>
+          <div className="small muted">Waiting for review</div>
         </div>
         <div className="kp" style={{ borderTopColor: '#dc2626', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
-          <span>Machines Stopped</span>
+          <span>Stopped</span>
           <b>{stoppedCount}</b>
-          <div className="small muted">Active production halts</div>
+          <div className="small muted">Machines not running</div>
         </div>
         <div className="kp" style={{ borderTopColor: '#059669', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
-          <span>Converted to Work Orders</span>
+          <span>Work Orders</span>
           <b>{convertedCount}</b>
-          <div className="small muted">Dispatched to maintenance</div>
+          <div className="small muted">Sent to maintenance</div>
         </div>
         <div className="kp" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: '6px' }}>
-          <span>Total Requests</span>
+          <span>Total</span>
           <b>{totalAllCount}</b>
-          <div className="small muted">All logged operator reports</div>
+          <div className="small muted">All requests</div>
         </div>
       </div>
 
@@ -461,7 +461,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (!assetId) {
-      setErr('Please select the affected machine or equipment.')
+      setErr('Please select a machine.')
       return
     }
     const resolvedCategory = category === 'other' ? customCategory.trim() : category
@@ -504,7 +504,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
         style={{ maxWidth: '600px' }}
       >
         <div className="modal-header">
-          <h3 style={{ margin: 0, fontSize: '16px' }}>Report Breakdown / Maintenance Request</h3>
+          <h3 style={{ margin: 0, fontSize: '16px' }}>Report Breakdown</h3>
           <button
             type="button"
             onClick={onClose}
@@ -523,7 +523,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 1. Target Machine */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="req-asset" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              1. Affected Machine / Equipment *
+              1. Machine *
             </label>
             <select
               id="req-asset"
@@ -531,7 +531,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
               onChange={(e) => setAssetId(e.target.value)}
               required
             >
-              <option value="">-- Choose Equipment --</option>
+              <option value="">-- Select Machine --</option>
               {assets.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.code} — {a.name} ({a.location || 'Plant'})
@@ -543,7 +543,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 2. Quick Symptom Category */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              2. Failure / Symptom Category *
+              2. Problem *
             </span>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
               {CATEGORIES.map((c) => {
@@ -590,7 +590,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 3. Severity & Machine Stopped */}
           <div className="row" style={{ gap: '12px', display: 'flex', alignItems: 'flex-end', flexWrap: 'wrap' }}>
             <div style={{ flex: 1.5, display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>Severity Level</span>
+              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>Severity</span>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 {SEVERITIES.map((s) => {
                   const active = severity === s.id
@@ -626,7 +626,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
                 style={{ width: 'auto', cursor: 'pointer' }}
               />
               <label htmlFor="req-stopped" style={{ fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', margin: 0 }}>
-                ⚠️ Machine is Stopped
+                ⚠️ Machine Stopped
               </label>
             </div>
           </div>
@@ -634,7 +634,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 4. Issue Summary */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="req-title" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              Issue Summary *
+              Summary *
             </label>
             <input
               id="req-title"
@@ -649,7 +649,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 5. Detailed Description */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="req-desc" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              Observations / Shift Notes (Optional)
+              Notes (Optional)
             </label>
             <textarea
               id="req-desc"
