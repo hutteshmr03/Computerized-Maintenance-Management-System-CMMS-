@@ -1352,7 +1352,7 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
   const [role, setRole] = useState(BUILTIN_ROLES[0].id)
   const [locations, setLocations] = useState([])
   const [siteOptions, setSiteOptions] = useState(() =>
-    (sites || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
+    (sites || []).filter((s) => s.is_active !== false).map((s) => s.name)
   )
   const [units, setUnits] = useState([])
   const [password, setPassword] = useState('')
@@ -1364,14 +1364,14 @@ function CreateUserModal({ customRoles, sites = [], onClose, onAdded }) {
 
   useEffect(() => {
     if (sites && sites.length > 0) {
-      setSiteOptions(sites.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+      setSiteOptions(sites.filter((s) => s.is_active !== false).map((s) => s.name))
       return
     }
     api
       .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          setSiteOptions(res.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+          setSiteOptions(res.filter((s) => s.is_active !== false).map((s) => s.name))
         }
       })
       .catch(() => {})
@@ -1600,7 +1600,7 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
   const toast = useToast()
 
   const normalizeToSiteNames = (rawList, siteList) => {
-    const names = (siteList || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
+    const names = (siteList || []).filter((s) => s.is_active !== false).map((s) => s.name)
     if (!Array.isArray(rawList) || names.length === 0) return Array.isArray(rawList) ? rawList : []
     return Array.from(
       new Set(
@@ -1620,7 +1620,7 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
   const [role, setRole] = useState(user.role || BUILTIN_ROLES[0].id)
   const [locations, setLocations] = useState(() => normalizeToSiteNames(user.locations, sites))
   const [siteOptions, setSiteOptions] = useState(() =>
-    (sites || []).filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name)
+    (sites || []).filter((s) => s.is_active !== false).map((s) => s.name)
   )
   const [units, setUnits] = useState(Array.isArray(user.units) ? user.units : [])
   const [phone, setPhone] = useState(user.phone || '')
@@ -1633,7 +1633,7 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
 
   useEffect(() => {
     if (sites && sites.length > 0) {
-      setSiteOptions(sites.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+      setSiteOptions(sites.filter((s) => s.is_active !== false).map((s) => s.name))
       if (!locationsTouchedRef.current) {
         setLocations((prev) => normalizeToSiteNames(prev, sites))
       }
@@ -1643,7 +1643,7 @@ function EditUserModal({ user, customRoles, sites = [], onClose, onSaved }) {
       .get('/api/sites')
       .then((res) => {
         if (Array.isArray(res) && res.length > 0) {
-          setSiteOptions(res.filter((s) => s.is_active !== false && s.status !== 'inactive').map((s) => s.name))
+          setSiteOptions(res.filter((s) => s.is_active !== false).map((s) => s.name))
           if (!locationsTouchedRef.current) {
             setLocations((prev) => normalizeToSiteNames(prev, res))
           }

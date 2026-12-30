@@ -79,6 +79,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("failed_logins", "INTEGER DEFAULT 0"),
             ("locked_until", ts_type),
             ("must_reset_password", bool_false_def),
+            ("site_access_review_required", bool_false_def),
             ("last_activity_at", ts_type),
             ("password_changed_at", ts_type),
             ("created_at", ts_type),
@@ -279,6 +280,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             "report_schedules",
             "sop_revisions",
             "sop_contributors",
+            "user_access_scopes",
         ):
             add_missing_columns(tbl_with_org_only, [
                 ("organization_id", "INTEGER DEFAULT 1"),
@@ -288,6 +290,11 @@ def _run_schema_self_heal_with_engine(target_engine):
             from . import models as m
             m.SOPContributor.__table__.create(bind=conn, checkfirst=True)
             existing_tables.add("sop_contributors")
+
+        if "user_access_scopes" not in existing_tables and {"organizations", "users", "sites", "locations"}.issubset(existing_tables):
+            from . import models as m
+            m.UserAccessScope.__table__.create(bind=conn, checkfirst=True)
+            existing_tables.add("user_access_scopes")
 
         add_missing_columns("report_schedules", [
             ("last_sent_at", ts_type),

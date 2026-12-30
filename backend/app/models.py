@@ -80,15 +80,55 @@ class User(Base):
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     must_reset_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)
+    site_access_review_required: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_activity_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
     password_changed_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    access_scopes: Mapped[list["UserAccessScope"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
 
     @validates("role")
     def validate_role(self, key, value):
         if not value:
             raise ValueError("Role cannot be empty")
         return value
+
+
+class UserAccessScope(Base):
+    """Organization-scoped ID references for user plant and location assignments."""
+    __tablename__ = "user_access_scopes"
+    __table_args__ = (
+        CheckConstraint(
+            "(site_id IS NOT NULL AND location_id IS NULL) OR (site_id IS NULL AND location_id IS NOT NULL)",
+            name="ck_user_access_scopes_single_target",
+        ),
+        Index(
+            "uq_user_access_scopes_user_site",
+            "user_id",
+            "site_id",
+            unique=True,
+            sqlite_where=text("site_id IS NOT NULL"),
+            postgresql_where=text("site_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_user_access_scopes_user_loc",
+            "user_id",
+            "location_id",
+            unique=True,
+            sqlite_where=text("location_id IS NOT NULL"),
+            postgresql_where=text("location_id IS NOT NULL"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), default=1, index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), nullable=True)
+    location_id: Mapped[int | None] = mapped_column(ForeignKey("locations.id", ondelete="CASCADE"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    user: Mapped["User"] = relationship(back_populates="access_scopes")
 
 
 class CostCentre(Base):

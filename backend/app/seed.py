@@ -196,7 +196,18 @@ def seed(db: Session):
             db.flush()
         sites_map[scode] = st
 
-    # 1. Seed Users
+    # 1. Seed Legacy Locations (created before DEMO_USERS so ID-based scopes resolve cleanly)
+    locs = {
+        "Plant A": m.Location(name="Plant A", organization_id=org.id, site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id),
+        "Plant B": m.Location(name="Plant B", organization_id=org.id, site_id=sites_map.get("SITE-02", list(sites_map.values())[0]).id),
+        "Warehouse": m.Location(name="Warehouse", organization_id=org.id, site_id=sites_map.get("SITE-03", list(sites_map.values())[0]).id),
+        "Workshop": m.Location(name="Workshop", organization_id=org.id, site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id),
+    }
+    db.add_all(locs.values())
+    db.flush()
+
+    # 2. Seed Users & ID-referenced access scopes through shared scope helper
+    from .scopes import resolve_user_scope_targets, set_user_access_scopes
     default_admin_locations = get_org_default_site_names(db, org.id)
     default_site_id = sites_map.get("SITE-01", list(sites_map.values())[0]).id if sites_map else None
     users = {}
@@ -222,10 +233,13 @@ def seed(db: Session):
             status="active",
         )
         db.add(u)
+        db.flush()
+        resolved_targets = resolve_user_scope_targets(db, org.id, raw_locations=default_locs)
+        set_user_access_scopes(db, u, resolved_targets, clear_review_required=True)
         users[email] = u
     db.flush()
 
-    # 1b. Seed Default Shifts & Technician Profiles (SCR-034, SCR-036)
+    # 2b. Seed Default Shifts & Technician Profiles (SCR-034, SCR-036)
     shifts_seed = [
         ("SHIFT-A", "Shift A — Morning (06:00–14:00)", "06:00", "14:00", "Anita Manager"),
         ("SHIFT-B", "Shift B — Afternoon (14:00–22:00)", "14:00", "22:00", "Kiran Engineer"),
@@ -286,17 +300,7 @@ def seed(db: Session):
         ccs[code] = cc
     db.flush()
 
-    # 3. Seed Legacy Locations
-    locs = {
-        "Plant A": m.Location(name="Plant A", site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id),
-        "Plant B": m.Location(name="Plant B", site_id=sites_map.get("SITE-02", list(sites_map.values())[0]).id),
-        "Warehouse": m.Location(name="Warehouse", site_id=sites_map.get("SITE-03", list(sites_map.values())[0]).id),
-        "Workshop": m.Location(name="Workshop", site_id=sites_map.get("SITE-01", list(sites_map.values())[0]).id),
-    }
-    db.add_all(locs.values())
-    db.flush()
-
-    # 4. Seed ISO 14224 Failure Codes
+    # 3. Seed ISO 14224 Failure Codes
     _ensure_failure_codes(db)
 
     # 5. Seed Warehouses & Spare Parts (SCR-029 to SCR-032)

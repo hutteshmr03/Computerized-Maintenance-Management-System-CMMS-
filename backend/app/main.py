@@ -870,6 +870,7 @@ async def lifespan(_app):
             else:
                 # Ensure new roles and demo users exist in DB without overwriting existing user assignments
                 from .seed import DEMO_USERS, get_org_default_site_names
+                from .scopes import resolve_user_scope_targets, set_user_access_scopes
                 default_org = db.scalar(select(m.Organization).where(m.Organization.id == 1))
                 default_site = db.scalar(select(m.Site).where(m.Site.id == 1))
                 org_id = default_org.id if default_org else 1
@@ -884,7 +885,7 @@ async def lifespan(_app):
                             default_locs = ["Plant A", "Plant B"]
                         else:
                             default_locs = ["Plant A"]
-                        db.add(m.User(
+                        new_demo_u = m.User(
                             name=name,
                             full_name=name,
                             username=email.split("@")[0],
@@ -897,7 +898,12 @@ async def lifespan(_app):
                             contractor_company=company,
                             phone=phone,
                             status="active",
-                        ))
+                        )
+                        db.add(new_demo_u)
+                        db.flush()
+                        if default_locs:
+                            resolved_targets = resolve_user_scope_targets(db, org_id, raw_locations=default_locs)
+                            set_user_access_scopes(db, new_demo_u, resolved_targets, clear_review_required=True)
                 # Ensure sample calibrations exist
                 if not db.scalar(select(func.count()).select_from(m.Calibration)):
                     ast = db.scalar(select(m.Asset))
@@ -929,9 +935,10 @@ async def lifespan(_app):
                 ) from None
 
             from .seed import seed_production_baseline
+            from .scopes import set_user_access_scopes
             org, site = seed_production_baseline(db)
             now = utcnow()
-            db.add(m.User(
+            prod_admin = m.User(
                 name="Administrator",
                 full_name="System Administrator",
                 username=(admin_email.split("@")[0] or "admin")[:60],
@@ -947,7 +954,10 @@ async def lifespan(_app):
                 must_reset_password=True,
                 password_changed_at=now,
                 last_activity_at=now,
-            ))
+            )
+            db.add(prod_admin)
+            db.flush()
+            set_user_access_scopes(db, prod_admin, [], clear_review_required=True)
             db.commit()
             logger.info("Bootstrapped initial production administrator email=%s org_id=%s", admin_email, org.id)
 
@@ -1914,6 +1924,7 @@ def _can_manage_roles(user: m.User, db: Session) -> bool:
 
 
 def user_payload(u: m.User, db: Session | None = None) -> dict:
+    from .scopes import get_user_scope_info
     perms = get_user_permissions(u, db)
     menu = get_user_menu(u, db)
     settings = (
@@ -1923,6 +1934,11 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
     )
     pw_state = compute_password_expiry_state(u, settings, now=_db.utcnow())
     must_reset = bool(getattr(u, "must_reset_password", False))
+    scope_info = (
+        get_user_scope_info(db, u.id)
+        if db is not None and getattr(u, "id", None) is not None
+        else {"locations": [], "ordered_site_ids": [], "inactive_plants": []}
+    )
     return {
         "id": u.id,
         "name": u.name,
@@ -1930,7 +1946,10 @@ def user_payload(u: m.User, db: Session | None = None) -> dict:
         "username": u.username,
         "email": u.email,
         "role": u.role,
-        "locations": list(u.locations or []),
+        "locations": list(scope_info["locations"]),
+        "site_ids": list(scope_info["ordered_site_ids"]),
+        "inactive_plants": list(scope_info["inactive_plants"]),
+        "site_access_review_required": bool(getattr(u, "site_access_review_required", False)),
         "units": list(u.units or []),
         "departments": list(u.departments or []),
         "status": u.status or "active",
@@ -2777,6 +2796,8 @@ def list_users(
     user_perms = set(get_user_permissions(user, db))
     can_view_full = user.role == "super_admin" or "*" in user_perms or "user.view" in user_perms
     if can_view_full:
+        from .scopes import load_user_scopes_map
+        scopes_map = load_user_scopes_map(db, [u.id for u in rows])
         return [
             {
                 "id": u.id,
@@ -2784,6 +2805,9 @@ def list_users(
                 "role": u.role,
                 "email": u.email,
                 "contractor_company": u.contractor_company,
+                "locations": list(scopes_map[u.id]["locations"]),
+                "site_ids": list(scopes_map[u.id]["ordered_site_ids"]),
+                "inactive_plants": list(scopes_map[u.id]["inactive_plants"]),
             }
             for u in rows
         ]
@@ -3106,13 +3130,41 @@ def get_site(site_id: int, db: Session = Depends(get_db), user: m.User = Depends
 
 @app.put("/api/sites/{site_id}")
 def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
+    from .scopes import invalidate_scope_cache
     site = load_in_tenant(db, m.Site, site_id, user)
+    old_name = site.name
+    mirror_loc = db.scalar(
+        select(m.Location).where(
+            m.Location.organization_id == site.organization_id,
+            m.Location.site_id == site.id,
+            func.lower(m.Location.name) == (old_name or "").strip().lower(),
+        )
+    )
     if body.name is not None:
-        old_name = site.name
-        site.name = body.name.strip()
-        loc = db.scalar(select(m.Location).where(m.Location.name == old_name))
-        if loc:
-            loc.name = site.name
+        clean_name = body.name.strip()
+        if not clean_name:
+            raise HTTPException(422, "Site name cannot be empty.")
+        if clean_name.casefold() != (old_name or "").strip().casefold():
+            dup_site = db.scalar(
+                select(m.Site).where(
+                    m.Site.organization_id == site.organization_id,
+                    m.Site.id != site.id,
+                    func.lower(m.Site.name) == clean_name.casefold(),
+                )
+            )
+            if dup_site:
+                raise HTTPException(409, "A plant with this name already exists")
+            dup_loc_stmt = select(m.Location).where(
+                m.Location.organization_id == site.organization_id,
+                func.lower(m.Location.name) == clean_name.casefold(),
+            )
+            if mirror_loc is not None:
+                dup_loc_stmt = dup_loc_stmt.where(m.Location.id != mirror_loc.id)
+            if db.scalar(dup_loc_stmt):
+                raise HTTPException(409, "A plant with this name already exists")
+        site.name = clean_name
+        if mirror_loc is not None:
+            mirror_loc.name = clean_name
     if body.code is not None:
         site.code = body.code.strip().upper()
     if body.city is not None:
@@ -3123,34 +3175,60 @@ def update_site(site_id: int, body: SiteUpdateIn, db: Session = Depends(get_db),
         site.address = body.address.strip()
     if body.timezone is not None:
         site.timezone = body.timezone.strip()
+    deactivated = body.is_active is False
     if body.is_active is not None:
         site.is_active = body.is_active
+
+    assigned_user_count = int(
+        db.scalar(
+            select(func.count(func.distinct(m.UserAccessScope.user_id))).where(m.UserAccessScope.site_id == site.id)
+        )
+        or 0
+    )
+    audit_detail = f"Updated manufacturing site {site.name}"
+    if deactivated or not bool(site.is_active):
+        audit_detail += f" (inactive; assigned_user_count={assigned_user_count})"
     try:
-        audit(db, user, "update_site", "site", site.id, f"Updated manufacturing site {site.name}", organization_id=site.organization_id)
+        audit(db, user, "update_site", "site", site.id, audit_detail, organization_id=site.organization_id)
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "A plant with this name already exists")
     except Exception:
         db.rollback()
         raise
-    return {"message": "Site updated successfully."}
+    invalidate_scope_cache(db)
+    resp = {"message": "Site updated successfully."}
+    if body.is_active is not None or not bool(site.is_active):
+        resp["assigned_user_count"] = assigned_user_count
+    return resp
 
 
 # ---------------------------------------------------------------- ASSETS (Flat / Search & Backward Compatibility)
-def _location_allowed_for_user(loc: m.Location, user: m.User, site_name: str | None = None, db: Session | None = None) -> bool:
-    """Return True if user is unrestricted or loc matches user.locations assigned by Admin."""
+def _location_allowed_for_user(
+    loc: m.Location,
+    user: m.User,
+    site_name: str | None = None,
+    db: Session | None = None,
+    user_scopes: dict | None = None,
+) -> bool:
+    """Authorize loc from user_access_scopes (no name-based matching on users.locations)."""
     if is_admin_user(user):
         return True
-    assigned = [str(x).strip().lower() for x in (getattr(user, "locations", None) or []) if str(x).strip()]
-    if not assigned:
+    if user_scopes is None:
+        if db is None:
+            return False
+        from .scopes import get_user_scope_info
+        user_scopes = get_user_scope_info(db, user.id)
+    site_ids = user_scopes["site_ids"]
+    location_ids = user_scopes["location_ids"]
+    if not site_ids and not location_ids:
+        return not bool(getattr(user, "site_access_review_required", False))
+    if loc.id in location_ids:
         return True
-    loc_name = (loc.name or "").strip().lower()
-    if loc_name in assigned:
-        return True
-    if site_name is None and getattr(loc, "site_id", None) and db is not None:
-        st = db.get(m.Site, loc.site_id)
-        site_name = st.name if st else ""
-    clean_site = (site_name or "").strip().lower()
-    if clean_site and clean_site in assigned:
-        return loc_name != "workshop" or "workshop" in assigned
+    if getattr(loc, "site_id", None) in site_ids:
+        loc_name = (loc.name or "").strip().lower()
+        return loc_name != "workshop"
     return False
 
 
@@ -3169,7 +3247,9 @@ def list_locations(
         else {}
     )
     if assigned_only:
-        locs = [l for l in locs if _location_allowed_for_user(l, user, site_name=site_map.get(l.site_id))]
+        from .scopes import get_user_scope_info
+        user_scopes = None if is_admin_user(user) else get_user_scope_info(db, user.id)
+        locs = [l for l in locs if _location_allowed_for_user(l, user, db=db, user_scopes=user_scopes)]
     return [
         {
             "id": l.id,
@@ -10023,7 +10103,9 @@ def admin_list_users(
                 func.lower(m.User.contractor_company).like(like),
             )
         )
+    from .scopes import load_user_scopes_map
     users = paginate(stmt, db, response, limit, offset, endpoint="/api/admin/users")
+    scopes_map = load_user_scopes_map(db, [u.id for u in users])
     return [
         {
             "id": u.id,
@@ -10032,7 +10114,10 @@ def admin_list_users(
             "username": u.username,
             "email": u.email,
             "role": u.role,
-            "locations": list(getattr(u, "locations", None) or []),
+            "locations": list(scopes_map[u.id]["locations"]),
+            "site_ids": list(scopes_map[u.id]["ordered_site_ids"]),
+            "inactive_plants": list(scopes_map[u.id]["inactive_plants"]),
+            "site_access_review_required": bool(getattr(u, "site_access_review_required", False)),
             "units": list(u.units or []),
             "departments": list(u.departments or []),
             "status": u.status or "active",
@@ -10053,7 +10138,8 @@ class UserCreateIn(BaseModel):
     email: str
     password: str
     role: Any
-    locations: list[str] = []
+    locations: Any = None
+    site_ids: Any = None
     units: list[str] = []
     departments: list[str] = []
     status: Any = "active"
@@ -10070,7 +10156,8 @@ class UserUpdateIn(BaseModel):
     email: str | None = None
     role: Any = None
     password: str | None = None
-    locations: list[str] | None = None
+    locations: Any = None
+    site_ids: Any = None
     units: list[str] | None = None
     departments: list[str] | None = None
     status: Any = None
@@ -10133,70 +10220,10 @@ def _validate_user_role_assignment(
     return clean_role
 
 
-def _validate_user_locations(
-    db: Session,
-    raw_locations: object,
-    target_org_id: int,
-) -> list[str]:
-    """Validate and deduplicate plant/location names within the user's organization."""
-    if not isinstance(raw_locations, list):
-        raise HTTPException(422, "Assigned locations must be a list of plant/location names.")
-
-    # Org-scoped active sites and legacy location areas belonging to target_org_id
-    org_site_names = db.scalars(
-        select(m.Site.name).where(m.Site.organization_id == target_org_id, m.Site.is_active.is_(True))
-    ).all()
-    org_loc_names = db.scalars(
-        select(m.Location.name).where(m.Location.organization_id == target_org_id)
-    ).all()
-
-    allowed_map: dict[str, str] = {}
-    for nm in org_loc_names:
-        clean_nm = (nm or "").strip()
-        if clean_nm:
-            allowed_map.setdefault(clean_nm.lower(), clean_nm)
-    for nm in org_site_names:
-        clean_nm = (nm or "").strip()
-        if clean_nm:
-            allowed_map[clean_nm.lower()] = clean_nm
-
-    other_site_names = {
-        (nm or "").strip().lower()
-        for nm in db.scalars(select(m.Site.name).where(m.Site.organization_id != target_org_id)).all()
-        if (nm or "").strip()
-    }
-    other_loc_names = {
-        (nm or "").strip().lower()
-        for nm in db.scalars(select(m.Location.name).where(m.Location.organization_id != target_org_id)).all()
-        if (nm or "").strip()
-    }
-    other_org_names = other_site_names | other_loc_names
-
-    result: list[str] = []
-    seen_lower: set[str] = set()
-    for item in raw_locations:
-        if type(item) is not str:
-            raise HTTPException(422, "Each assigned location must be a non-empty string.")
-        clean = item.strip()
-        if not clean:
-            raise HTTPException(422, "Assigned location name cannot be empty.")
-        key = clean.lower()
-        if key in allowed_map:
-            canonical = allowed_map[key]
-            if canonical.lower() not in seen_lower:
-                seen_lower.add(canonical.lower())
-                result.append(canonical)
-            continue
-        if key in other_org_names:
-            raise HTTPException(403, f"Plant/location '{clean}' belongs to another organization and cannot be assigned.")
-        raise HTTPException(422, f"Unknown or inactive plant/location '{clean}' for this organization.")
-
-    return result
-
-
 @app.post("/api/users", status_code=201)
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m.User = Depends(require("user.manage"))):
+    from .scopes import get_user_scope_info, resolve_user_scope_targets, set_user_access_scopes
     clean_email = body.email.strip().lower()
     if not clean_email:
         raise HTTPException(422, "Email address is required.")
@@ -10212,7 +10239,17 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
 
     org_id = resolve_create_org(user, body.organization_id)
     clean_role = _validate_user_role_assignment(db, user, body.role, org_id)
-    clean_locations = _validate_user_locations(db, body.locations or [], org_id)
+    has_loc_arg = "locations" in body.model_fields_set and body.locations is not None
+    has_sid_arg = "site_ids" in body.model_fields_set and body.site_ids is not None
+    if has_loc_arg or has_sid_arg:
+        resolved_scopes = resolve_user_scope_targets(
+            db,
+            org_id,
+            raw_locations=body.locations if has_loc_arg else None,
+            raw_site_ids=body.site_ids if has_sid_arg else None,
+        )
+    else:
+        resolved_scopes = []
     if "status" in body.model_fields_set:
         clean_status = _validate_exact_user_status(body.status)
     else:
@@ -10229,7 +10266,7 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         if not site_obj:
             raise HTTPException(404, "Site not found.")
         if int(site_obj.organization_id) != int(org_id):
-            raise HTTPException(403, "Site belongs to another organization.")
+            raise HTTPException(422, "Site does not belong to the target organization.")
         site_id = site_obj.id
     now = _db.utcnow()
 
@@ -10242,7 +10279,7 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         role=clean_role,
         organization_id=org_id,
         site_id=site_id,
-        locations=clean_locations,
+        locations=[nm for _, _, nm in resolved_scopes],
         units=body.units or [],
         departments=body.departments or [],
         status=clean_status,
@@ -10254,9 +10291,20 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
     )
     db.add(new_u)
     db.flush()
-    audit(db, user, "create_user", "user", new_u.id, f"Created {new_u.name} ({new_u.role})", organization_id=org_id)
+    set_user_access_scopes(db, new_u, resolved_scopes, clear_review_required=True)
+    scope_names = [nm for _, _, nm in resolved_scopes]
+    audit(
+        db,
+        user,
+        "create_user",
+        "user",
+        new_u.id,
+        f"Created {new_u.name} ({new_u.role}); scopes={'unrestricted' if not scope_names else ', '.join(scope_names)}",
+        organization_id=org_id,
+    )
     db.commit()
     db.refresh(new_u)
+    scope_info = get_user_scope_info(db, new_u.id)
     return {
         "id": new_u.id,
         "name": new_u.name,
@@ -10264,7 +10312,9 @@ def admin_create_user(body: UserCreateIn, db: Session = Depends(get_db), user: m
         "username": new_u.username,
         "email": new_u.email,
         "role": new_u.role,
-        "locations": list(new_u.locations or []),
+        "locations": list(scope_info["locations"]),
+        "site_ids": list(scope_info["ordered_site_ids"]),
+        "inactive_plants": list(scope_info["inactive_plants"]),
         "units": list(new_u.units or []),
         "departments": list(new_u.departments or []),
         "status": new_u.status,
@@ -10280,6 +10330,7 @@ def admin_update_user(
     db: Session = Depends(get_db),
     user: m.User = Depends(require("user.manage")),
 ):
+    from .scopes import get_user_scope_info, resolve_user_scope_targets, set_user_access_scopes
     target = load_in_tenant(db, m.User, user_id, user)
     if not is_admin_user(user) and target.role in PRIVILEGED_ROLES:
         raise HTTPException(403, "Only an administrator may modify a privileged user account.")
@@ -10297,10 +10348,24 @@ def admin_update_user(
     else:
         clean_status = None
 
-    if body.locations is not None:
-        validated_locations = _validate_user_locations(db, body.locations, target_org_id)
-    else:
-        validated_locations = None
+    has_loc_update = "locations" in body.model_fields_set and body.locations is not None
+    has_sid_update = "site_ids" in body.model_fields_set and body.site_ids is not None
+    if ("locations" in body.model_fields_set and body.locations is None and not has_sid_update):
+        has_loc_update = False
+    if ("site_ids" in body.model_fields_set and body.site_ids is None and not has_loc_update):
+        has_sid_update = False
+
+    resolved_targets = None
+    if has_loc_update or has_sid_update:
+        cur_scope = get_user_scope_info(db, target.id)
+        resolved_targets = resolve_user_scope_targets(
+            db,
+            target_org_id,
+            raw_locations=body.locations if has_loc_update else None,
+            raw_site_ids=body.site_ids if has_sid_update else None,
+            existing_site_ids=cur_scope["site_ids"],
+            existing_location_ids=cur_scope["location_ids"],
+        )
 
     if body.email and body.email.strip():
         clean_email = body.email.strip().lower()
@@ -10335,8 +10400,23 @@ def admin_update_user(
         target.locked_until = None
         target.failed_logins = 0
 
-    if validated_locations is not None:
-        target.locations = list(validated_locations)
+    scope_audit_suffix = ""
+    after_state_dict: dict | None = None
+    if resolved_targets is not None:
+        old_names, added_names, removed_names = set_user_access_scopes(
+            db, target, resolved_targets, clear_review_required=True
+        )
+        new_names = [nm for _, _, nm in resolved_targets]
+        if not new_names:
+            scope_audit_suffix = (
+                f"; plant_scopes=unrestricted (added=[]; removed={removed_names})"
+            )
+        else:
+            scope_audit_suffix = (
+                f"; plant_scopes_updated (added={added_names}; removed={removed_names})"
+            )
+        after_state_dict = {"locations": new_names, "unrestricted": len(new_names) == 0}
+
     if body.units is not None:
         target.units = list(body.units)
     if body.departments is not None:
@@ -10350,9 +10430,18 @@ def admin_update_user(
     if body.phone is not None:
         target.phone = body.phone.strip()
 
-    audit(db, user, "update_user", "user", target.id, f"Updated user {target.email} ({target.role})")
+    audit(
+        db,
+        user,
+        "update_user",
+        "user",
+        target.id,
+        f"Updated user {target.email} ({target.role}){scope_audit_suffix}",
+        after_state=after_state_dict,
+    )
     db.commit()
     db.refresh(target)
+    scope_info = get_user_scope_info(db, target.id)
     return {
         "id": target.id,
         "name": target.name,
@@ -10360,7 +10449,10 @@ def admin_update_user(
         "username": target.username,
         "email": target.email,
         "role": target.role,
-        "locations": list(target.locations or []),
+        "locations": list(scope_info["locations"]),
+        "site_ids": list(scope_info["ordered_site_ids"]),
+        "inactive_plants": list(scope_info["inactive_plants"]),
+        "site_access_review_required": bool(getattr(target, "site_access_review_required", False)),
         "units": list(target.units or []),
         "departments": list(target.departments or []),
         "status": target.status,
