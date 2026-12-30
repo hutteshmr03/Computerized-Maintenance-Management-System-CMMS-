@@ -190,7 +190,7 @@ export default function Requests({
               onClick={() => setShowCreateModal(true)}
               style={{ fontWeight: 600 }}
             >
-              + Report Breakdown / Issue
+              + Raise Breakdown Request
             </button>
           </div>
         </div>
@@ -258,7 +258,7 @@ export default function Requests({
         filteredRequests.length === 0 ? (
           <Empty title="No maintenance requests in this view">
             {statusFilter === 'submitted'
-              ? 'All shop-floor breakdown reports have been reviewed. Click "+ Report Breakdown / Issue" to submit a new request.'
+              ? 'All shop-floor breakdown reports have been reviewed. Click "+ Raise Breakdown Request" to submit a new request.'
               : 'Try changing the status filter or search query.'}
           </Empty>
         ) : (

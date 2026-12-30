@@ -186,7 +186,7 @@ export default function Breakdowns({ initialTab = 'requests' }) {
             className="bt p"
             onClick={() => setShowCreateModal(true)}
           >
-            {activeTab === 'requests' ? '+ New Operator Request' : '+ Report Breakdown / Issue'}
+            + Raise Breakdown Request
           </button>
         </div>
       </div>
