@@ -113,12 +113,18 @@ export default function Documents() {
     const rev = ref.revisionId && sop.pending_revision?.id === ref.revisionId ? sop.pending_revision : null
     if (ref.revisionId && !rev) return null
     const activeTarget = rev || sop
+    const hasPinned = ref.contentRev !== undefined || ref.version !== undefined
+    const isStale = hasPinned && (
+      (ref.contentRev !== undefined && activeTarget.content_rev !== ref.contentRev) ||
+      (ref.version !== undefined && activeTarget.version !== ref.version)
+    )
     return {
       sop,
       revision: rev,
       revisionId: rev?.id || null,
-      targetVersion: activeTarget.version,
-      contentRev: activeTarget.content_rev,
+      targetVersion: ref.version !== undefined ? ref.version : activeTarget.version,
+      contentRev: 'contentRev' in ref ? ref.contentRev : undefined,
+      isStale,
     }
   }
 
@@ -127,23 +133,56 @@ export default function Documents() {
   const rejectSopTarget = resolveSopRef(rejectSopRef)
   const editSopTarget = resolveSopRef(editSopRef)
 
+  const reloadAll = () => {
+    reload()
+    reloadSops()
+  }
+
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden' || tab !== 'sops') return
+      reloadSops()
+    }
+    window.addEventListener('focus', onFocusOrVisible)
+    document.addEventListener('visibilitychange', onFocusOrVisible)
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible)
+      document.removeEventListener('visibilitychange', onFocusOrVisible)
+    }
+  }, [reloadSops, tab])
+
   useEffect(() => {
     if (!Array.isArray(sops)) return
     if (viewSopId != null && !sops.some((s) => s.id === viewSopId)) {
       setViewSopId(null)
     }
-    if (approveSopRef) {
-      const sop = sops.find((s) => s.id === approveSopRef.sopId)
-      if (!sop || (approveSopRef.revisionId && sop.pending_revision?.id !== approveSopRef.revisionId)) {
-        setApproveSopRef(null)
+    const checkPinnedModal = (ref, setter) => {
+      if (!ref) return
+      const sop = sops.find((s) => s.id === ref.sopId)
+      if (!sop) {
+        setter(null)
+        return
+      }
+      const rev = ref.revisionId && sop.pending_revision?.id === ref.revisionId ? sop.pending_revision : null
+      if (ref.revisionId && !rev) {
+        setter(null)
+        toast('This SOP was changed since you opened it. Review the latest version and try again.', 'bad')
+        reloadAll()
+        return
+      }
+      const activeTarget = rev || sop
+      const changed = (
+        (ref.contentRev !== undefined && activeTarget.content_rev !== ref.contentRev) ||
+        (ref.version !== undefined && activeTarget.version !== ref.version)
+      )
+      if (changed) {
+        setter(null)
+        toast('This SOP was changed since you opened it. Review the latest version and try again.', 'bad')
+        reloadAll()
       }
     }
-    if (rejectSopRef) {
-      const sop = sops.find((s) => s.id === rejectSopRef.sopId)
-      if (!sop || (rejectSopRef.revisionId && sop.pending_revision?.id !== rejectSopRef.revisionId)) {
-        setRejectSopRef(null)
-      }
-    }
+    checkPinnedModal(approveSopRef, setApproveSopRef)
+    checkPinnedModal(rejectSopRef, setRejectSopRef)
     if (editSopRef) {
       const sop = sops.find((s) => s.id === editSopRef.sopId)
       if (!sop || (editSopRef.revisionId && sop.pending_revision?.id !== editSopRef.revisionId)) {
@@ -160,20 +199,16 @@ export default function Documents() {
     api.get(`/api/sops/${viewSop.id}/versions`).then(setSopVersions).catch(() => setSopVersions([]))
   }, [viewSop?.id, viewSop?.updated_at, viewSop?.content_rev, viewSop?.pending_revision?.updated_at, viewSop?.pending_revision?.content_rev])
 
-  const reloadAll = () => {
-    reload()
-    reloadSops()
-  }
-
   const executeSopAction = async (sopId, action, payload = {}) => {
     try {
       const res = await api.post(`/api/sops/${sopId}/action/${action}`, payload)
       toast(`SOP ${res.sop_code} is now ${res.status} (v${res.version}).`, 'ok')
-      reloadAll()
       setApproveSopRef(null)
+      setRejectSopRef(null)
       if (viewSopId === sopId) {
         setViewSopId(null)
       }
+      reloadAll()
     } catch (e) {
       if (e?.status === 404 || e?.status === 409) {
         toast(
@@ -193,13 +228,17 @@ export default function Documents() {
   }
 
   const handleSopAction = (sopId, action, revision = null, sourceSop = null) => {
-    const parentSop = (sops || []).find((s) => s.id === sopId) || sourceSop || viewSop
+    const parentSop = sourceSop || (sops || []).find((s) => s.id === sopId) || viewSop
     const targetRev = revision || (parentSop?.pending_revision?.status === 'draft' ? parentSop.pending_revision : null)
-    const contentRev = targetRev ? targetRev.content_rev : parentSop?.content_rev
+    const targetObj = targetRev || parentSop
+    const contentRev = targetObj?.content_rev
+    const version = targetObj?.version
     if (action === 'approve' && user?.require_part11_esig !== false) {
       setApproveSopRef({
         sopId,
         revisionId: targetRev?.id || null,
+        contentRev: contentRev ?? null,
+        version: version ?? null,
       })
       return
     }
@@ -513,7 +552,12 @@ export default function Documents() {
                               type="button"
                               className="bt"
                               style={{ fontSize: '11.5px', padding: '4px 10px', marginRight: '6px', background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                              onClick={() => setRejectSopRef({ sopId: s.id, revisionId: activeRevId || null })}
+                              onClick={() => setRejectSopRef({
+                                sopId: s.id,
+                                revisionId: activeRevId || null,
+                                contentRev: activeDraft.content_rev ?? null,
+                                version: activeDraft.version ?? null,
+                              })}
                             >
                               Reject
                             </button>
@@ -684,7 +728,12 @@ export default function Documents() {
                       type="button"
                       className="bt"
                       style={{ background: 'var(--bad, #dc2626)', color: '#fff', borderColor: 'var(--bad, #dc2626)' }}
-                      onClick={() => setRejectSopRef({ sopId: viewSop.id, revisionId: revId || null })}
+                      onClick={() => setRejectSopRef({
+                        sopId: viewSop.id,
+                        revisionId: revId || null,
+                        contentRev: draftObj.content_rev ?? null,
+                        version: draftObj.version ?? null,
+                      })}
                     >
                       {revId ? `Reject Revision v${draftObj.version}` : 'Reject SOP'}
                     </button>
@@ -696,7 +745,7 @@ export default function Documents() {
           </div>
         </Modal>
       )}
-      {approveSopTarget && (
+      {approveSopTarget && !approveSopTarget.isStale && (
         <Part11SignModal
           title={`Approve Controlled SOP — ${approveSopTarget.sop.sop_code}`}
           subtitle={`Sign to approve ${approveSopTarget.sop.sop_code} (v${approveSopTarget.targetVersion || approveSopTarget.sop.version || '1.0'}) for plant use.`}
@@ -704,6 +753,7 @@ export default function Documents() {
           submitLabel="Approve & Sign SOP"
           busy={approvingSop}
           onConfirm={async (sigPayload) => {
+            if (approveSopTarget.isStale) return
             setApprovingSop(true)
             try {
               const payload = { ...sigPayload }
@@ -717,11 +767,12 @@ export default function Documents() {
           onClose={() => setApproveSopRef(null)}
         />
       )}
-      {rejectSopTarget && (
+      {rejectSopTarget && !rejectSopTarget.isStale && (
         <RejectSopModal
           sop={{ ...rejectSopTarget.sop, _targetVersion: rejectSopTarget.targetVersion }}
           onClose={() => setRejectSopRef(null)}
           onConfirm={async (reason) => {
+            if (rejectSopTarget.isStale) return
             const payload = { reason }
             if (rejectSopTarget.revisionId) payload.revision_id = rejectSopTarget.revisionId
             if (rejectSopTarget.contentRev != null) payload.content_rev = rejectSopTarget.contentRev

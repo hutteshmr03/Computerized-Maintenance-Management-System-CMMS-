@@ -222,4 +222,134 @@ test.describe('Final hardening UI checks', () => {
     await request.delete(`/api/reports/schedules/${sMgr.id}`, { headers: adminHeaders })
     await request.delete(`/api/reports/schedules/${sPh.id}`, { headers: adminHeaders })
   })
+
+  test('SOP Approve and Reject pin opened content_rev and close with toast if live list reloads with newer revision', async ({ browser, request }) => {
+    const { token: engToken } = await apiLogin(request, ENGINEER)
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+
+    // 1. Approve modal: live reload from N -> N+1 closes modal with toast and sends no approve request; clean submit carries N
+    const approveCode = `SOP-PIN-APP-${Date.now().toString().slice(-6)}`
+    const appSop = await (
+      await request.post('/api/sops', {
+        headers: engHeaders,
+        data: { sop_code: approveCode, title: 'Pinned Approve Rev 1', version: '1.0', procedure_steps: ['Step 1'] },
+      })
+    ).json()
+    expect(appSop.content_rev).toBe(1)
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    await uiLogin(page, QUALITY)
+    await page.goto('/documents', { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /SOP Management/i }).click()
+
+    const approveSent = []
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes(`/api/sops/${appSop.id}/action/approve`)) {
+        try { approveSent.push(req.postDataJSON()) } catch {}
+      }
+    })
+
+    const appRow = page.locator('tr', { hasText: approveCode })
+    await appRow.getByRole('button', { name: 'Approve' }).click()
+    const signModal = page.locator('.modal, [role="dialog"]', { hasText: `Approve Controlled SOP — ${approveCode}` })
+    await expect(signModal).toBeVisible()
+
+    // Change SOP via API from rev 1 -> rev 2 while Approve modal is open, then trigger list reload
+    const appUpdated = await (
+      await request.put(`/api/sops/${appSop.id}`, {
+        headers: engHeaders,
+        data: { title: 'Pinned Approve Rev 2' },
+      })
+    ).json()
+    expect(appUpdated.content_rev).toBe(2)
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('/api/sops') && res.request().method() === 'GET' && res.status() === 200),
+      page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+    ])
+
+    await expect(signModal).toHaveCount(0)
+    await expect(page.locator('.toast', { hasText: 'This SOP was changed since you opened it. Review the latest version and try again.' }).last()).toBeVisible({ timeout: 10000 })
+    expect(approveSent).toHaveLength(0)
+    await expect(page.locator('tr', { hasText: approveCode })).toContainText('Pinned Approve Rev 2')
+
+    // Re-open Approve on rev 2 with no changes and submit -> payload carries content_rev=2 and succeeds
+    await page.locator('tr', { hasText: approveCode }).getByRole('button', { name: 'Approve' }).click()
+    const signModal2 = page.locator('.modal, [role="dialog"]', { hasText: `Approve Controlled SOP — ${approveCode}` })
+    await signModal2.getByPlaceholder('Re-enter your login password').fill(QUALITY.password)
+    const [appOkRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/api/sops/${appSop.id}/action/approve`) && res.request().method() === 'POST'),
+      signModal2.getByRole('button', { name: 'Approve & Sign SOP' }).click(),
+    ])
+    expect(appOkRes.status()).toBe(200)
+    expect(approveSent).toHaveLength(1)
+    expect(approveSent[0]?.content_rev).toBe(2)
+    await expect(page.locator('tr', { hasText: approveCode })).toContainText('Approved')
+
+    // 2. Reject modal (opened from View Steps): live reload from N -> N+1 closes Reject modal with toast and sends no reject request; clean submit carries N+1
+    const rejectCode = `SOP-PIN-REJ-${Date.now().toString().slice(-6)}`
+    const rejSop = await (
+      await request.post('/api/sops', {
+        headers: engHeaders,
+        data: { sop_code: rejectCode, title: 'Pinned Reject Rev 1', version: '1.0', procedure_steps: ['Step 1'] },
+      })
+    ).json()
+    expect(rejSop.content_rev).toBe(1)
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('/api/sops') && res.request().method() === 'GET' && res.status() === 200),
+      page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+    ])
+
+    const rejectSent = []
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes(`/api/sops/${rejSop.id}/action/reject`)) {
+        try { rejectSent.push(req.postDataJSON()) } catch {}
+      }
+    })
+
+    const rejRow = page.locator('tr', { hasText: rejectCode })
+    await rejRow.getByRole('button', { name: 'View Steps' }).click()
+    const viewModal = page.locator('.modal, [role="dialog"]', { hasText: `${rejectCode} (v1.0)` })
+    await expect(viewModal).toBeVisible()
+    await viewModal.getByRole('button', { name: 'Reject SOP' }).click()
+    const rejModal = page.locator('.modal, [role="dialog"]', { hasText: `Reject SOP — ${rejectCode}` })
+    await expect(rejModal).toBeVisible()
+
+    // Change SOP via API from rev 1 -> rev 2 while Reject modal is open, then trigger list reload
+    const rejUpdated = await (
+      await request.put(`/api/sops/${rejSop.id}`, {
+        headers: engHeaders,
+        data: { title: 'Pinned Reject Rev 2' },
+      })
+    ).json()
+    expect(rejUpdated.content_rev).toBe(2)
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('/api/sops') && res.request().method() === 'GET' && res.status() === 200),
+      page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+    ])
+
+    await expect(rejModal).toHaveCount(0)
+    await expect(page.locator('.toast', { hasText: 'This SOP was changed since you opened it. Review the latest version and try again.' }).last()).toBeVisible({ timeout: 10000 })
+    expect(rejectSent).toHaveLength(0)
+    // View Steps modal stays open and auto-updates to Rev 2
+    await expect(page.locator('.modal, [role="dialog"]', { hasText: 'Pinned Reject Rev 2' })).toBeVisible()
+
+    // Open Reject from the updated View Steps modal (rev 2) and submit with no change -> payload carries content_rev=2 and succeeds
+    await page.locator('.modal, [role="dialog"]', { hasText: 'Pinned Reject Rev 2' }).getByRole('button', { name: 'Reject SOP' }).click()
+    const rejModal2 = page.locator('.modal, [role="dialog"]', { hasText: `Reject SOP — ${rejectCode}` })
+    await rejModal2.locator('textarea').fill('Verified rejection on latest rev 2')
+    const [rejOkRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/api/sops/${rejSop.id}/action/reject`) && res.request().method() === 'POST'),
+      rejModal2.getByRole('button', { name: 'Confirm Reject' }).click(),
+    ])
+    expect(rejOkRes.status()).toBe(200)
+    expect(rejectSent).toHaveLength(1)
+    expect(rejectSent[0]?.content_rev).toBe(2)
+    await expect(page.locator('tr', { hasText: rejectCode })).toContainText('Rejected')
+
+    await ctx.close()
+  })
 })
