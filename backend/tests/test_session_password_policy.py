@@ -543,8 +543,8 @@ const mod = await import('{api_js_path}');
 
 mod.setToken('expired-token');
 mod.setSessionTimeoutMinutes(15);
-const a1 = mod.enqueueOfflineAction({{ method: 'POST', url: '/api/jobs', body: {{ title: 'Pump Fix' }} }});
-const a2 = mod.enqueueOfflineAction({{ method: 'POST', url: '/api/jobs/1/notes', body: {{ note: 'Replaced seal' }} }});
+const a1 = mod.enqueueOfflineAction({{ method: 'PUT', url: '/api/jobs/1/work', body: {{ action_taken: 'Pump Fix' }} }});
+const a2 = mod.enqueueOfflineAction({{ method: 'POST', url: '/api/jobs/1/checklists/1/toggle', body: {{}} }});
 assert.equal(mod.getOfflineQueue().length, 2);
 
 // Step 1: Server returns 401 with X-Auth-Reason: session_expired during flush
