@@ -663,7 +663,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
           {/* 6. Photo Upload */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <label htmlFor="req-photo" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mu)' }}>
-              Attach Photo Evidence (Optional)
+              Attach Photo
             </label>
             <input
               id="req-photo"
