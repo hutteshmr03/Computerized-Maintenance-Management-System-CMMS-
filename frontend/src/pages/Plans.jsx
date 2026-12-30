@@ -73,10 +73,15 @@ export default function Plans() {
     return qs ? `/api/plans?${qs}` : '/api/plans'
   }, [filterTrigger, filterStatus, searchTerm])
 
-  const { data: plansPage, loading, error, reload } = useLoad(
+  const { data: plansPage, loading, error, reload: reloadPlans } = useLoad(
     () => api.getPage(planQuery, { limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
     [planQuery, page],
   )
+  const { data: planSummary, reload: reloadSummary } = useLoad(() => api.get('/api/plans/summary'), [])
+  const reload = () => {
+    reloadPlans()
+    reloadSummary()
+  }
   const plans = plansPage?.items
   const totalPlans = plansPage?.total ?? (plans?.length || 0)
   const { data: assets, reload: reloadAssets } = useLoad(() => api.getAll('/api/assets'))
@@ -171,10 +176,11 @@ export default function Plans() {
   }
 
   const allPlans = plans || []
-  const activeCount = allPlans.filter((p) => p.active).length
-  const overdueCount = allPlans.filter((p) => p.is_overdue).length
-  const openWoCount = allPlans.filter((p) => Boolean(p.open_wo_id)).length
-  const triggerCounts = {
+  const totalRegistered = planSummary?.total ?? totalPlans
+  const activeCount = planSummary?.active ?? allPlans.filter((p) => p.active).length
+  const overdueCount = planSummary?.overdue ?? allPlans.filter((p) => p.is_overdue).length
+  const openWoCount = planSummary?.open_wos ?? allPlans.filter((p) => Boolean(p.open_wo_id)).length
+  const triggerCounts = planSummary?.trigger_counts || {
     calendar: allPlans.filter((p) => p.trigger_type === 'calendar').length,
     running_hours: allPlans.filter((p) => p.trigger_type === 'running_hours').length,
     condition: allPlans.filter((p) => p.trigger_type === 'condition').length,
@@ -249,7 +255,7 @@ export default function Plans() {
         <div className="kp" style={{ borderTopColor: '#2563eb' }}>
           <span>Active PM Plans</span>
           <b>{activeCount}</b>
-          <div className="small muted">{allPlans.length} total registered schedules</div>
+          <div className="small muted">{totalRegistered} total registered schedules</div>
         </div>
         <div className="kp" style={{ borderTopColor: overdueCount > 0 ? '#dc2626' : '#059669' }}>
           <span>Overdue / Escalation Watch</span>

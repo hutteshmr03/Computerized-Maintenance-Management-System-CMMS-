@@ -218,20 +218,34 @@ export default function Kanban() {
                       </div>
                     )}
 
-                    {/* Quick action buttons according to status and role */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: '6px',
-                        marginTop: '6px',
-                        paddingTop: '6px',
-                        borderTop: '1px solid var(--line)',
-                      }}
-                    >
-                      {job.status === 'created' && (
-                        <>
-                          {can('job.plan') && (
+                    {/* Quick action buttons using backend job_actions */}
+                    {(() => {
+                      const acts = new Set(job.actions || [])
+                      const hasVisibleAction =
+                        acts.has('plan') ||
+                        acts.has('send') ||
+                        acts.has('approve') ||
+                        acts.has('reject') ||
+                        acts.has('start') ||
+                        (job.status === 'in_progress' && (can('job.work') || acts.has('review'))) ||
+                        (job.status === 'review' && acts.has('close')) ||
+                        ((job.status === 'planned' || job.status === 'sent_for_approval') &&
+                          can('job.approve') &&
+                          !acts.has('approve') &&
+                          (job.created_by_id === user?.id || job.assigned_by_id === user?.id))
+                      if (!hasVisibleAction) return null
+                      return (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '6px',
+                            marginTop: '6px',
+                            paddingTop: '6px',
+                            borderTop: '1px solid var(--line)',
+                          }}
+                        >
+                          {acts.has('plan') && (
                             <button
                               type="button"
                               className="small"
@@ -241,93 +255,100 @@ export default function Kanban() {
                               Plan
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="small primary"
-                            onClick={() => handleAction(job, 'send')}
-                          >
-                            Submit Approval
-                          </button>
-                        </>
-                      )}
 
-                      {job.status === 'planned' && (
-                        <button
-                          type="button"
-                          className="small primary"
-                          onClick={() => handleAction(job, 'send')}
-                        >
-                          Submit Approval
-                        </button>
-                      )}
-
-                      {job.status === 'sent_for_approval' && can('job.approve') && (
-                        <>
-                          {(job.created_by_id !== user?.id && job.assigned_by_id !== user?.id) ? (
+                          {acts.has('send') && (
                             <button
                               type="button"
-                              className="small ok"
-                              style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
-                              onClick={() => handleAction(job, 'approve')}
+                              className="small primary"
+                              onClick={() => handleAction(job, 'send')}
                             >
-                              ✓ Approve
+                              Submit Approval
                             </button>
-                          ) : (
-                            <span className="small muted" style={{ alignSelf: 'center' }} title="Another authorized approver must approve this work order">
-                              Peer approval req.
-                            </span>
                           )}
-                          <button
-                            type="button"
-                            className="small bad"
-                            onClick={() => {
-                              const reason = window.prompt('Reason for rejection:')
-                              if (reason) handleAction(job, 'reject', { reason })
-                            }}
-                          >
-                            ✕ Reject
-                          </button>
-                        </>
-                      )}
 
-                      {job.status === 'approved' && can('job.start') && (
-                        <button
-                          type="button"
-                          className="small primary"
-                          onClick={() => handleAction(job, 'start')}
-                          title={job.loto_required && !job.loto_signed ? 'LOTO sign-off needed before start' : 'Start execution'}
-                        >
-                          ▶ Start Work
-                        </button>
-                      )}
+                          {(job.status === 'planned' || job.status === 'sent_for_approval') && (
+                            <>
+                              {acts.has('approve') ? (
+                                <button
+                                  type="button"
+                                  className="small ok"
+                                  style={{ backgroundColor: 'var(--ok)', color: '#fff' }}
+                                  onClick={() => handleAction(job, 'approve')}
+                                >
+                                  ✓ Approve
+                                </button>
+                              ) : (
+                                can('job.approve') &&
+                                (job.created_by_id === user?.id || job.assigned_by_id === user?.id) && (
+                                  <span
+                                    className="small muted"
+                                    style={{ alignSelf: 'center' }}
+                                    title="Another authorized approver must approve this work order"
+                                  >
+                                    Peer approval req.
+                                  </span>
+                                )
+                              )}
+                              {acts.has('reject') && (
+                                <button
+                                  type="button"
+                                  className="small bad"
+                                  onClick={() => {
+                                    const reason = window.prompt('Reason for rejection:')
+                                    if (reason) handleAction(job, 'reject', { reason })
+                                  }}
+                                >
+                                  ✕ Reject
+                                </button>
+                              )}
+                            </>
+                          )}
 
-                      {job.status === 'in_progress' && (
-                        <>
-                          <Link to={`/jobs/${job.id}`} className="btn small" style={{ fontSize: '0.8rem' }}>
-                            Log Work
-                          </Link>
-                          {can('job.review') && (
+                          {acts.has('start') && (
                             <button
                               type="button"
-                              className="small"
-                              onClick={() => handleAction(job, 'review')}
+                              className="small primary"
+                              disabled={job.loto_required && !job.loto_signed}
+                              onClick={() => handleAction(job, 'start')}
+                              title={job.loto_required && !job.loto_signed ? 'LOTO sign-off needed before start' : 'Start execution'}
                             >
-                              To Review
+                              ▶ Start Work
                             </button>
                           )}
-                        </>
-                      )}
 
-                      {job.status === 'review' && can('job.close') && (
-                        <Link
-                          to={`/jobs/${job.id}`}
-                          className="btn small ok"
-                          style={{ backgroundColor: 'var(--ok)', color: '#fff', fontSize: '0.8rem' }}
-                        >
-                          Review & Close
-                        </Link>
-                      )}
-                    </div>
+                          {job.status === 'in_progress' && (
+                            <>
+                              {can('job.work') && (
+                                <Link to={`/jobs/${job.id}`} className="btn small" style={{ fontSize: '0.8rem' }}>
+                                  Log Work
+                                </Link>
+                              )}
+                              {acts.has('review') && (
+                                <button
+                                  type="button"
+                                  className="small"
+                                  disabled={job.all_mandatory_checked === false}
+                                  title={job.all_mandatory_checked === false ? 'Complete all mandatory checklist steps first' : undefined}
+                                  onClick={() => handleAction(job, 'review')}
+                                >
+                                  To Review
+                                </button>
+                              )}
+                            </>
+                          )}
+
+                          {job.status === 'review' && acts.has('close') && (
+                            <Link
+                              to={`/jobs/${job.id}`}
+                              className="btn small ok"
+                              style={{ backgroundColor: 'var(--ok)', color: '#fff', fontSize: '0.8rem' }}
+                            >
+                              Review & Close
+                            </Link>
+                          )}
+                        </div>
+                      )
+                    })()}
                   </div>
                 ))
               )}

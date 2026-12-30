@@ -350,6 +350,49 @@ test.describe('Final hardening UI checks', () => {
     expect(rejectSent[0]?.content_rev).toBe(2)
     await expect(page.locator('tr', { hasText: rejectCode })).toContainText('Rejected')
 
+    // 3. Edit Draft modal: pins content_rev on open and shows 409 conflict message if modified concurrently
+    const editCode = `SOP-PIN-EDIT-${Date.now().toString().slice(-6)}`
+    const editSop = await (
+      await request.post('/api/sops', {
+        headers: engHeaders,
+        data: { sop_code: editCode, title: 'Pinned Edit Rev 1', version: '1.0', procedure_steps: ['Step 1'] },
+      })
+    ).json()
+    expect(editSop.content_rev).toBe(1)
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('/api/sops') && res.request().method() === 'GET' && res.status() === 200),
+      page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+    ])
+
+    const editPayloads = []
+    page.on('request', (req) => {
+      if (req.method() === 'PUT' && req.url().includes(`/api/sops/${editSop.id}`)) {
+        try { editPayloads.push(req.postDataJSON()) } catch {}
+      }
+    })
+
+    await page.locator('tr', { hasText: editCode }).getByRole('button', { name: 'Edit Draft' }).click()
+    const editModal = page.locator('.modal, [role="dialog"]', { hasText: `Edit Draft — ${editCode}` })
+    await expect(editModal).toBeVisible()
+
+    // Another user edits via API while Edit Draft modal is open (content_rev advances 1 -> 2)
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    await request.put(`/api/sops/${editSop.id}`, {
+      headers: { Authorization: `Bearer ${mgrToken}` },
+      data: { title: 'Concurrent Server Edit Rev 2' },
+    })
+
+    await editModal.locator('input').first().fill('Stale Client Edit')
+    const [editRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/api/sops/${editSop.id}`) && res.request().method() === 'PUT'),
+      editModal.getByRole('button', { name: 'Save Draft Changes' }).click(),
+    ])
+    expect(editRes.status()).toBe(409)
+    expect(editPayloads[0]?.content_rev).toBe(1)
+    await expect(editModal).toContainText('This SOP was changed by someone else. Reload and try again.')
+    await editModal.getByRole('button', { name: 'Cancel' }).click()
+
     await ctx.close()
   })
 })

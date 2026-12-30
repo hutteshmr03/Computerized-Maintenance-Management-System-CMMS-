@@ -703,6 +703,7 @@ class Job(Base):
     sla_breached: Mapped[bool] = mapped_column(Boolean, default=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    sent_for_approval_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     start_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 

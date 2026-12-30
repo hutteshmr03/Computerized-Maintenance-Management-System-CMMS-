@@ -188,6 +188,7 @@ def _run_schema_self_heal_with_engine(target_engine):
             ("production_confirmed_by", "VARCHAR(100) DEFAULT ''"),
             ("production_confirmed_at", ts_type),
             ("assigned_by_id", "INTEGER"),
+            ("sent_for_approval_at", ts_type),
         ])
 
         add_missing_columns("maintenance_plans", [

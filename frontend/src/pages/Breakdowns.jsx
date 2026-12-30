@@ -40,10 +40,10 @@ function toDatetimeLocal(isoStr) {
 }
 
 export default function Breakdowns({ initialTab = 'requests' }) {
-  const { user } = useAuth()
+  const { can } = useAuth()
   const toast = useToast()
   const [params, setParams] = useSearchParams()
-  const canEditRca = !['auditor', 'store_manager', 'purchase_manager'].includes(user?.role)
+  const canEditRca = can('job.work') || can('job.create') || can('job.decide') || can('job.approve')
 
   const preselectedAssetId = params.get('asset_id') || ''
   const actionParam = params.get('action') || ''

@@ -68,7 +68,7 @@ export default function Parts() {
   const { can } = useAuth()
   const toast = useToast()
   const manage = can('part.manage')
-  const canProcure = can('procurement.manage') || manage
+  const canProcure = can('procurement.manage')
 
   const { data: parts, error, loading, reload } = useLoad(() => api.getAll('/api/parts'), [])
   const { data: warehouses, reload: reloadWarehouses } = useLoad(() => api.get('/api/warehouses'), [])

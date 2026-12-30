@@ -166,8 +166,12 @@ export default function JobDetail() {
       () =>
         api.put(`/api/jobs/${job.id}/work`, {
           ...work,
-          labour_hours: Number(work.labour_hours) || 0,
-          labour_rate: Number(work.labour_rate) || 0,
+          labour_hours: work.labour_hours === '' || work.labour_hours == null ? 0 : Number(work.labour_hours),
+          labour_rate: work.labour_rate === '' || work.labour_rate == null ? 0 : Number(work.labour_rate),
+          contractor_invoice_amount:
+            work.contractor_invoice_amount === '' || work.contractor_invoice_amount == null
+              ? 0
+              : Number(work.contractor_invoice_amount),
         }),
       'Work details saved.'
     )

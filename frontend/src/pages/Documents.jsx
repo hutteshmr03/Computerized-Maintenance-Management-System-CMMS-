@@ -800,7 +800,9 @@ export default function Documents() {
 }
 
 function EditSopDraftModal({ sop, revision, assets, onClose, onSaved }) {
+  const toast = useToast()
   const target = revision || sop
+  const [pinnedContentRev] = useState(() => target?.content_rev ?? null)
   const [f, setF] = useState({
     title: target?.title || '',
     category: target?.category || 'Maintenance',
@@ -827,6 +829,9 @@ function EditSopDraftModal({ sop, revision, assets, onClose, onSaved }) {
         procedure_steps: f.stepsText.split('\n').map((x) => x.trim()).filter(Boolean),
         review_due_date: f.review_due_date || null,
       }
+      if (pinnedContentRev != null) {
+        payload.content_rev = pinnedContentRev
+      }
       if (revision?.id) {
         await api.put(`/api/sops/${sop.id}/revisions/${revision.id}`, payload)
       } else {
@@ -834,7 +839,11 @@ function EditSopDraftModal({ sop, revision, assets, onClose, onSaved }) {
       }
       onSaved()
     } catch (ex) {
-      setErr(ex.message || 'Failed to save draft SOP')
+      const msg = ex?.message || 'Failed to save draft SOP'
+      setErr(msg)
+      if (ex?.status === 409) {
+        toast(msg, 'bad')
+      }
     } finally {
       setSaving(false)
     }

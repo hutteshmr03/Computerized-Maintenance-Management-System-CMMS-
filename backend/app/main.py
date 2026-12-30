@@ -23,11 +23,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from . import db as _db
 from . import models as m
@@ -374,7 +374,7 @@ def _run_approval_escalation_automation(db: Session, org_id: int, now: datetime)
         .where(
             m.Job.organization_id == org_id,
             m.Job.status == "sent_for_approval",
-            m.Job.created_at <= cutoff,
+            func.coalesce(m.Job.sent_for_approval_at, m.Job.created_at) <= cutoff,
         )
         .order_by(m.Job.id.asc())
     ).all()
@@ -1970,8 +1970,10 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
 
     # Maintenance Engineer
     elif role == "maintenance_engineer":
-        if job.status in ("created", "planned"):
+        if job.status == "created":
             acts += ["plan", "send", "edit"]
+        elif job.status == "planned":
+            acts += ["send", "edit"]
         elif job.status == "sent_for_approval":
             acts += ["approve", "reject"]
         elif job.status == "approved":
@@ -2012,7 +2014,7 @@ def job_actions(job: m.Job, user: m.User, db: Session | None = None) -> list[str
         job_perm_keys = ("*", "job.work", "job.create", "job.plan", "job.send", "job.approve", "job.decide", "job.start", "job.review", "job.close")
         if any(p in perms_set for p in job_perm_keys):
             if job.status == "created":
-                if "job.plan" in perms_set or "*" in perms_set:
+                if "job.plan" in perms_set or "job.approve" in perms_set or "job.decide" in perms_set or "*" in perms_set:
                     acts.append("plan")
                 if "job.send" in perms_set or "job.create" in perms_set or "*" in perms_set:
                     acts.append("send")
@@ -3691,6 +3693,7 @@ def _generate_wo_from_plan(
             description=desc,
             priority=plan.priority,
             status=wo_status,
+            sent_for_approval_at=utcnow() if wo_status == "sent_for_approval" else None,
             estimated_hours=plan.estimated_hours,
             due_date=plan.next_due_date or date.today(),
             created_by=user.id,
@@ -3898,6 +3901,47 @@ def evaluate_pm_plans_logic(
                 audit(db, user, "pm_escalated", "job", ojob.id, f"Escalated overdue PM {ojob.wo_number} ({days_late}d late)", organization_id=ojob.organization_id)
 
     return {"checked_plans": len(plans), "generated_wos": generated, "escalated_pms": escalated}
+
+
+@app.get("/api/plans/summary")
+def get_plans_summary(
+    db: Session = Depends(get_db),
+    user: m.User = Depends(current_user),
+):
+    """Tenant-wide PM plan counts across all pages and trigger types."""
+    plans = db.scalars(
+        tenant_scope(select(m.MaintenancePlan), m.MaintenancePlan, user)
+    ).all()
+    today_d = date.today()
+    open_plan_ids = set(
+        db.scalars(
+            _job_scope(
+                select(m.Job.plan_id).where(m.Job.plan_id.is_not(None), m.Job.status.in_(OPEN_STATES)),
+                user,
+            )
+        ).all()
+    )
+    trigger_counts = {"calendar": 0, "running_hours": 0, "condition": 0, "event": 0}
+    active = 0
+    overdue = 0
+    open_wos = 0
+    for p in plans:
+        t = getattr(p, "trigger_type", "calendar") or "calendar"
+        if t in trigger_counts:
+            trigger_counts[t] += 1
+        if p.active:
+            active += 1
+            if t == "calendar" and p.next_due_date and p.next_due_date < today_d:
+                overdue += 1
+        if p.id in open_plan_ids:
+            open_wos += 1
+    return {
+        "total": len(plans),
+        "active": active,
+        "overdue": overdue,
+        "open_wos": open_wos,
+        "trigger_counts": trigger_counts,
+    }
 
 
 @app.get("/api/plans")
@@ -4456,8 +4500,8 @@ class JobIn(BaseModel):
     title: str
     description: str = ""
     priority: str = "medium"
-    estimated_cost: float = 0
-    estimated_hours: float = 2.0
+    estimated_cost: Any = 0
+    estimated_hours: Any = 2.0
     due_date: date | None = None
     assigned_to: int | None = None
     contractor_id: int | None = None
@@ -4669,6 +4713,8 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
         raise HTTPException(422, "Please enter the work order title.")
     if body.type == "scheduled" and not body.due_date:
         raise HTTPException(422, "Please set a due date for scheduled service.")
+    est_cost = _parse_nonneg_float(body.estimated_cost if body.estimated_cost is not None else 0.0, "Estimated cost", min_value=0.0)
+    est_hours = _parse_nonneg_float(body.estimated_hours if body.estimated_hours is not None else 2.0, "Estimated hours", min_value=0.0)
     asset = load_in_tenant(db, m.Asset, body.asset_id, user)
     cc = load_in_tenant(db, m.CostCentre, body.cost_centre_id, user) if body.cost_centre_id else None
     if body.assigned_to:
@@ -4699,8 +4745,8 @@ def create_job(body: JobIn, db: Session = Depends(get_db), user: m.User = Depend
             description=body.description.strip(),
             priority=body.priority,
             status="created",
-            estimated_cost=body.estimated_cost,
-            estimated_hours=body.estimated_hours,
+            estimated_cost=est_cost,
+            estimated_hours=est_hours,
             due_date=body.due_date,
             cost_centre_id=cc.id if cc else asset.cost_centre_id,
             created_by=user.id,
@@ -4797,7 +4843,9 @@ def patch_job(
     if "due_date" in body:
         job.due_date = date.fromisoformat(body["due_date"]) if body["due_date"] else None
     if "estimated_cost" in body:
-        job.estimated_cost = float(body["estimated_cost"] or 0)
+        job.estimated_cost = _parse_nonneg_float(body["estimated_cost"], "Estimated cost", min_value=0.0)
+    if "estimated_hours" in body:
+        job.estimated_hours = _parse_nonneg_float(body["estimated_hours"], "Estimated hours", min_value=0.0)
     db.commit()
     return job_dict(db, job, user)
 
@@ -4881,7 +4929,7 @@ def toggle_checklist_step(
 # ---------------------------------------------------------------- WORK ORDER ACTIONS (State Machine)
 ACTION_PERMS = {
     "send": ("job.send",),
-    "plan": ("job.plan",),
+    "plan": ("job.plan", "job.decide", "job.approve"),
     "approve": ("job.decide", "job.approve"),
     "reject": ("job.decide", "job.approve"),
     "assign": ("job.decide", "job.approve", "job.plan"),
@@ -5176,9 +5224,12 @@ def perform_job_action(
 
     if action == "send":
         job.status = "sent_for_approval"
+        job.sent_for_approval_at = now
         notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=job.organization_id), f"Job #{job.id} awaiting approval: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "plan":
+        if job.status != "created":
+            raise HTTPException(409, f"Cannot 'plan' a job that is in '{job.status}'.")
         job.status = "planned"
         _apply_job_assignment_update(
             db,
@@ -5250,10 +5301,15 @@ def perform_job_action(
                 f"Complete all mandatory checklist steps before submitting for review. Missing step(s): {steps_str}.",
             )
         job.status = "review"
-        if "contractor_invoice_amount" in body:
-            job.contractor_invoice_amount = float(body["contractor_invoice_amount"])
-        if "contractor_invoice_ref" in body:
-            job.contractor_invoice_ref = body["contractor_invoice_ref"]
+        if "contractor_invoice_amount" in body and body["contractor_invoice_amount"] is not None:
+            job.contractor_invoice_amount = _parse_nonneg_float(
+                body["contractor_invoice_amount"], "Contractor invoice amount", min_value=0.0
+            )
+        if "contractor_invoice_ref" in body and body["contractor_invoice_ref"] is not None:
+            raw_ref = body["contractor_invoice_ref"]
+            if not isinstance(raw_ref, str):
+                raise HTTPException(422, "Contractor invoice reference must be text.")
+            job.contractor_invoice_ref = raw_ref.strip()[:80]
         notify(db, users_with_role(db, "maintenance_manager", "maintenance_engineer", "admin", organization_id=job.organization_id), f"Job #{job.id} submitted for review: {job.title}", f"/jobs/{job.id}", organization_id=job.organization_id)
 
     elif action == "close":
@@ -6054,9 +6110,21 @@ def update_work_details(
     if "action_taken" in body:
         job.action_taken = body["action_taken"]
     if "labour_hours" in body:
-        job.labour_hours = float(body["labour_hours"] or 0)
+        job.labour_hours = _parse_nonneg_float(body["labour_hours"], "Labour hours", min_value=0.0)
     if "labour_rate" in body:
-        job.labour_rate = float(body["labour_rate"] or 0)
+        job.labour_rate = _parse_nonneg_float(body["labour_rate"], "Labour rate", min_value=0.0)
+    if "contractor_invoice_amount" in body:
+        job.contractor_invoice_amount = _parse_nonneg_float(
+            body["contractor_invoice_amount"], "Contractor invoice amount", min_value=0.0
+        )
+    if "contractor_invoice_ref" in body:
+        raw_ref = body["contractor_invoice_ref"]
+        if raw_ref is None:
+            job.contractor_invoice_ref = ""
+        elif not isinstance(raw_ref, str):
+            raise HTTPException(422, "Contractor invoice reference must be text.")
+        else:
+            job.contractor_invoice_ref = raw_ref.strip()[:80]
 
     db.commit()
     return job_dict(db, job, user)
@@ -7043,8 +7111,23 @@ def create_purchase_request(body: dict, db: Session = Depends(get_db), user: m.U
         status="requested",
     )
     db.add(pr)
-    db.commit()
-    notify(db, users_with_role(db, "purchase_manager", "admin", organization_id=org_id), f"New Purchase Request {pr.pr_number} raised for {part.name} (qty: {qty})", "/procurement", organization_id=org_id)
+    db.flush()
+    audit(
+        db,
+        user,
+        "create_pr",
+        "purchase_request",
+        pr.id,
+        f"Created {pr.pr_number} for {part.name} (qty {qty})",
+        organization_id=org_id,
+    )
+    notify(
+        db,
+        users_with_role(db, "purchase_manager", "admin", "super_admin", organization_id=org_id),
+        f"New Purchase Request {pr.pr_number} raised for {part.name} (qty: {qty})",
+        "/procurement",
+        organization_id=org_id,
+    )
     db.commit()
     return {"id": pr.id, "pr_number": pr.pr_number, "message": "Purchase request created."}
 
@@ -8514,6 +8597,7 @@ class SOPDraftUpdateIn(BaseModel):
     safety_precautions: str | None = None
     procedure_steps: list[str] | None = None
     review_due_date: date | None = None
+    content_rev: Any = None
 
 
 def _apply_sop_draft_edits(
@@ -8523,6 +8607,12 @@ def _apply_sop_draft_edits(
     body: SOPDraftUpdateIn,
 ) -> None:
     model_cls = type(target)
+    expected_rev: int | None = None
+    if "content_rev" in body.model_fields_set and body.content_rev is not None:
+        expected_rev = _parse_positive_content_rev({"content_rev": body.content_rev})
+        if int(getattr(target, "content_rev", 1) or 1) != expected_rev:
+            raise HTTPException(409, "This SOP was changed by someone else. Reload and try again.")
+
     updates: dict[str, object] = {
         "last_edited_by_id": user.id,
         "updated_at": utcnow(),
@@ -8554,13 +8644,20 @@ def _apply_sop_draft_edits(
     if "review_due_date" in body.model_fields_set:
         updates["review_due_date"] = body.review_due_date
 
+    where_clauses = [model_cls.id == target.id, model_cls.status == "draft"]
+    if expected_rev is not None:
+        where_clauses.append(model_cls.content_rev == expected_rev)
+
     res = db.execute(
         update(model_cls)
-        .where(model_cls.id == target.id, model_cls.status == "draft")
+        .where(*where_clauses)
         .values(**updates)
     )
     if (res.rowcount or 0) == 0:
         db.rollback()
+        fresh = db.get(model_cls, target.id)
+        if expected_rev is not None and fresh and fresh.status == "draft" and int(getattr(fresh, "content_rev", 1) or 1) != expected_rev:
+            raise HTTPException(409, "This SOP was changed by someone else. Reload and try again.")
         raise HTTPException(409, "This SOP is no longer a draft.")
     db.expire(target)
     db.refresh(target)
@@ -12019,9 +12116,16 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(current_user
     ).all()) - bd_asset_ids - pm_asset_ids
 
     total_assets = len(all_assets)
-    breakdown_count = sum(1 for a in all_assets if a.id in bd_asset_ids or a.status == "degraded")
-    pm_count = sum(1 for a in all_assets if a.id in pm_asset_ids)
-    in_maint_count = sum(1 for a in all_assets if a.id in maint_asset_ids or a.status == "in_maintenance")
+    breakdown_count = 0
+    pm_count = 0
+    in_maint_count = 0
+    for a in all_assets:
+        if a.id in bd_asset_ids or a.status == "degraded":
+            breakdown_count += 1
+        elif a.id in pm_asset_ids:
+            pm_count += 1
+        elif a.id in maint_asset_ids or a.status == "in_maintenance":
+            in_maint_count += 1
     active_count = max(0, total_assets - breakdown_count - pm_count - in_maint_count)
 
     equipment_status = {
@@ -12625,7 +12729,7 @@ class MaintenanceRequestConvertIn(BaseModel):
     assigned_to: int | None = None
     loto_required: bool = False
     due_date: date | None = None
-    estimated_hours: float = 2.0
+    estimated_hours: Any = 2.0
     notes: str = ""
 
 
@@ -12682,11 +12786,17 @@ def list_maintenance_requests(
     db: Session = Depends(get_db),
     user: m.User = Depends(current_user),
 ):
-    stmt = tenant_scope(
-        select(m.MaintenanceRequest).options(joinedload(m.MaintenanceRequest.asset).joinedload(m.Asset.location)),
-        m.MaintenanceRequest,
-        user,
-    ).outerjoin(m.MaintenanceRequest.asset).order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
+    requester_alias = aliased(m.User)
+    stmt = (
+        tenant_scope(
+            select(m.MaintenanceRequest).options(joinedload(m.MaintenanceRequest.asset).joinedload(m.Asset.location)),
+            m.MaintenanceRequest,
+            user,
+        )
+        .outerjoin(m.MaintenanceRequest.asset)
+        .outerjoin(requester_alias, m.MaintenanceRequest.requested_by == requester_alias.id)
+        .order_by(m.MaintenanceRequest.created_at.desc(), m.MaintenanceRequest.id.desc())
+    )
     if user.role == "contractor":
         own_job_ids = _contractor_own_job_ids(db, user)
         if own_job_ids:
@@ -12709,6 +12819,8 @@ def list_maintenance_requests(
                 func.lower(m.MaintenanceRequest.title).like(like),
                 func.lower(m.Asset.name).like(like),
                 func.lower(m.Asset.code).like(like),
+                func.lower(requester_alias.name).like(like),
+                func.lower(requester_alias.full_name).like(like),
             )
         )
     rows = paginate(stmt, db, response, limit, offset, endpoint="/api/requests", unique_results=True)
@@ -12808,6 +12920,11 @@ def convert_request_to_job(
     if user.role not in ("super_admin", "maintenance_manager", "maintenance_engineer") and "*" not in perms and "job.approve" not in perms:
         raise HTTPException(403, "Only Maintenance Managers or Engineers can triage requests into Work Orders.")
 
+    est_hours = _parse_nonneg_float(
+        body.estimated_hours if body.estimated_hours is not None else 2.0,
+        "Estimated hours",
+        min_value=0.0,
+    )
     req = load_in_tenant(db, m.MaintenanceRequest, req_id, user)
     if req.status != "submitted":
         raise HTTPException(409, f"Request {req.req_number} is already '{req.status}'.")
@@ -12839,7 +12956,7 @@ def convert_request_to_job(
             description=desc,
             priority=prio,
             status="created",
-            estimated_hours=body.estimated_hours or 2.0,
+            estimated_hours=est_hours,
             due_date=body.due_date,
             cost_centre_id=asset.cost_centre_id,
             created_by=req.requested_by or user.id,
@@ -13055,10 +13172,16 @@ def list_breakdown_register(
     if status == "active":
         filtered_stmt = filtered_stmt.where(m.Job.status.in_(OPEN_STATES))
     elif status == "needs_rca":
-        filtered_stmt = filtered_stmt.where(
-            or_(m.Job.root_cause_analysis == "", m.Job.root_cause_analysis.is_(None)),
-            or_(m.Job.corrective_action == "", m.Job.corrective_action.is_(None)),
+        cause_present = or_(
+            func.coalesce(m.Job.root_cause_analysis, "") != "",
+            func.coalesce(m.Job.breakdown_reason, "") != "",
+            func.coalesce(m.Job.failure_cause, "") != "",
         )
+        action_present = or_(
+            func.coalesce(m.Job.corrective_action, "") != "",
+            func.coalesce(m.Job.action_taken, "") != "",
+        )
+        filtered_stmt = filtered_stmt.where(not_(and_(cause_present, action_present)))
     elif status == "closed":
         filtered_stmt = filtered_stmt.where(m.Job.status.in_(("completed", "closed")))
     ql = q.strip().lower()
@@ -13115,8 +13238,13 @@ def update_breakdown_rca(
     job = load_in_tenant(db, m.Job, job_id, user)
     _assert_job_access(user, job)
 
-    if user.role in ("auditor", "store_manager", "purchase_manager"):
-        raise HTTPException(403, "Read-only role cannot update breakdown Root Cause Analysis.")
+    user_perms = set(get_user_permissions(user, db))
+    if (
+        user.role not in ("admin", "super_admin")
+        and "*" not in user_perms
+        and not any(p in user_perms for p in ("job.work", "job.create", "job.decide", "job.approve"))
+    ):
+        raise HTTPException(403, "Not authorized to update breakdown Root Cause Analysis.")
 
     if body.breakdown_start_at is not None:
         job.breakdown_start_at = body.breakdown_start_at.replace(tzinfo=None)
