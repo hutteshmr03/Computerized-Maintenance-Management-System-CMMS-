@@ -441,10 +441,12 @@ export default function Breakdowns({ initialTab = 'requests' }) {
           failureCodes={failureCodes}
           canEdit={canEditRca}
           onClose={() => setSelectedBreakdown(null)}
-          onSaved={() => {
+          onSaved={(res) => {
             setSelectedBreakdown(null)
-            loadData()
-            toast('Downtime timing & Root Cause Analysis saved.', 'ok')
+            if (!res?._offlineQueued) {
+              loadData()
+              toast('Downtime timing & Root Cause Analysis saved.', 'ok')
+            }
           }}
         />
       )}
@@ -457,12 +459,14 @@ export default function Breakdowns({ initialTab = 'requests' }) {
           assets={assets}
           initialAssetId={preselectedAssetId}
           onClose={closeCreateModal}
-          onCreated={() => {
+          onCreated={(created) => {
             closeCreateModal()
-            setRequestsRefreshKey((k) => k + 1)
-            loadData()
-            handleTabChange('requests')
-            toast('Maintenance request submitted! Maintenance Managers have been notified.', 'ok')
+            if (!created?._offlineQueued) {
+              setRequestsRefreshKey((k) => k + 1)
+              loadData()
+              handleTabChange('requests')
+              toast('Maintenance request submitted! Maintenance Managers have been notified.', 'ok')
+            }
           }}
         />
       )}
@@ -524,7 +528,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
     setSaving(true)
     setErr('')
     try {
-      await api.put(`/api/breakdowns/${breakdown.id}/rca`, {
+      const res = await api.put(`/api/breakdowns/${breakdown.id}/rca`, {
         breakdown_start_at: downStart ? new Date(downStart).toISOString() : null,
         breakdown_end_at: downEnd ? new Date(downEnd).toISOString() : null,
         downtime_type: downtimeType,
@@ -537,7 +541,7 @@ function BreakdownRCAModal({ breakdown, failureCodes, canEdit, onClose, onSaved 
         preventive_action: preventiveAction,
         confirm_production_restart: confirmRestart && !breakdown.production_confirmed_by,
       })
-      onSaved()
+      onSaved(res)
     } catch (e) {
       setErr(e.message || 'Failed to save RCA')
     } finally {

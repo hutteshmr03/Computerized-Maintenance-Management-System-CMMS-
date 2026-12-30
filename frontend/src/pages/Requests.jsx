@@ -398,10 +398,12 @@ export default function Requests({
           assets={assets}
           initialAssetId={preselectedAssetId}
           onClose={closeCreateModal}
-          onCreated={() => {
+          onCreated={(created) => {
             closeCreateModal()
-            loadData()
-            toast('Maintenance request submitted! Maintenance Managers have been notified.', 'ok')
+            if (!created?._offlineQueued) {
+              loadData()
+              toast('Maintenance request submitted! Maintenance Managers have been notified.', 'ok')
+            }
           }}
         />
       )}
@@ -479,7 +481,7 @@ export function CreateRequestModal({ assets, initialAssetId, onClose, onCreated 
         machine_stopped: machineStopped,
       })
 
-      if (photoFile && created?.id) {
+      if (photoFile && created?.id && !created?._offlineQueued) {
         const fd = new FormData()
         fd.append('file', photoFile)
         await api.upload(`/api/requests/${created.id}/photo`, fd)

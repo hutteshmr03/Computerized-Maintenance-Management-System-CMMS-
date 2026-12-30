@@ -32,8 +32,50 @@ export function bumpSessionGeneration() {
 
 export const OFFLINE_PASSWORD_ERROR =
   'This action needs your password and cannot be saved offline. Reconnect and try again.'
+export const OFFLINE_BLOCKED_ERROR =
+  "This change needs a connection and can't be saved offline. Reconnect and try again."
+export const OFFLINE_QUEUED_MSG =
+  "Saved offline. It will sync when you're back online."
 export const DIFFERENT_USER_QUEUE_DISCARDED_MSG =
   'Offline changes from a different user were discarded.'
+
+/*
+ * Explicit allow-list of offline-queueable field mutations (method + normalized URL path).
+ * Default is DENY (online-only): queueing admin/configuration/governance changes (users,
+ * roles, sites, security, settings, procurement/SOP/transfer approvals, contracts, report
+ * schedules) risks false success messages, permission/validation drift, and silent loss on
+ * logout. Only field-execution actions listed here may be queued offline.
+ */
+export const OFFLINE_QUEUE_ALLOWLIST = [
+  { method: 'PUT', pattern: /^\/api\/jobs\/\d+\/work$/ },
+  { method: 'POST', pattern: /^\/api\/jobs\/\d+\/checklists\/\d+\/toggle$/ },
+  { method: 'POST', pattern: /^\/api\/jobs\/\d+\/parts$/ },
+  { method: 'DELETE', pattern: /^\/api\/jobs\/\d+\/parts\/\d+$/ },
+  { method: 'POST', pattern: /^\/api\/jobs\/\d+\/parts\/\d+\/return$/ },
+  { method: 'POST', pattern: /^\/api\/jobs\/\d+\/action\/(?:send|start|review|revise)$/ },
+  { method: 'PUT', pattern: /^\/api\/breakdowns\/\d+\/rca$/ },
+  { method: 'POST', pattern: /^\/api\/requests$/ },
+  { method: 'POST', pattern: /^\/api\/assets\/\d+\/running-hours$/ },
+  { method: 'POST', pattern: /^\/api\/condition\/readings$/ },
+]
+
+export function normalizeOfflineUrlPath(url) {
+  const withoutOrigin = String(url || '').replace(/^https?:\/\/[^/]+/i, '')
+  const withoutQuery = withoutOrigin.split(/[?#]/)[0]
+  if (withoutQuery.length > 1) {
+    return withoutQuery.replace(/\/+$/, '')
+  }
+  return withoutQuery
+}
+
+export function isOfflineQueueAllowed(method, url) {
+  const upperMethod = String(method || '').toUpperCase()
+  const path = normalizeOfflineUrlPath(url)
+  if (!upperMethod || !path) return false
+  return OFFLINE_QUEUE_ALLOWLIST.some(
+    (entry) => entry.method === upperMethod && entry.pattern.test(path),
+  )
+}
 
 const SENSITIVE_BODY_KEYS = new Set([
   'password',
@@ -302,6 +344,12 @@ export const enqueueOfflineAction = (action) => {
     err.offlineBlocked = true
     throw err
   }
+  if (!isOfflineQueueAllowed(action?.method, action?.url)) {
+    emitToast(OFFLINE_BLOCKED_ERROR, 'bad')
+    const blockedErr = new Error(OFFLINE_BLOCKED_ERROR)
+    blockedErr.offlineBlocked = true
+    throw blockedErr
+  }
   const queue = getOfflineQueue()
   const currentUserId = getCurrentUserId()
   const item = {
@@ -312,6 +360,7 @@ export const enqueueOfflineAction = (action) => {
   }
   queue.push(item)
   saveOfflineQueue(queue)
+  emitToast(OFFLINE_QUEUED_MSG, 'warn')
   return item
 }
 
@@ -358,10 +407,16 @@ export const reconcileUserOnLogin = (newUserId) => {
   return { discarded: 0, cacheCleared: false }
 }
 
+let activeFlushCount = 0
+export const isOfflineFlushInProgress = () => activeFlushCount > 0
+
 // Replays queued actions when connection is restored
 export async function flushOfflineQueue(onProgress) {
   const queue = getOfflineQueue()
   if (!queue.length) return { processed: 0, failed: 0, remaining: 0, discardedOtherUser: 0 }
+
+  activeFlushCount += 1
+  try {
 
   const startGen = getSessionGeneration()
   const startToken = getToken()
@@ -488,6 +543,9 @@ export async function flushOfflineQueue(onProgress) {
     saveOfflineQueue(remaining)
   }
   return { processed, failed, remaining: remaining.length, discardedOtherUser }
+  } finally {
+    activeFlushCount = Math.max(0, activeFlushCount - 1)
+  }
 }
 
 async function requestWithMeta(method, url, body, isForm = false, skipQueue = false, extraHeaders = {}, skipAuthRedirect = false, signal = undefined) {
@@ -496,7 +554,7 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
   if (token) headers.Authorization = `Bearer ${token}`
   if (body && !isForm) headers['Content-Type'] = 'application/json'
 
-  // If client is known to be offline and it's a mutation, block sensitive actions or queue safe ones
+  // If client is known to be offline and it's a mutation, block sensitive or non-allowlisted actions
   if (typeof navigator !== 'undefined' && !navigator.onLine && !skipQueue && method !== 'GET') {
     if (isSensitiveRequest(url, body)) {
       emitToast(OFFLINE_PASSWORD_ERROR, 'bad')
@@ -504,10 +562,14 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
       err.offlineBlocked = true
       throw err
     }
-    if (!isForm) {
-      enqueueOfflineAction({ method, url, body })
-      return { data: { _offlineQueued: true, message: 'Saved to offline sync queue.' }, total: null, invalidTotalHeader: false, truncated: false }
+    if (isForm) {
+      emitToast(OFFLINE_BLOCKED_ERROR, 'bad')
+      const formErr = new Error(OFFLINE_BLOCKED_ERROR)
+      formErr.offlineBlocked = true
+      throw formErr
     }
+    enqueueOfflineAction({ method, url, body })
+    return { data: { _offlineQueued: true, message: OFFLINE_QUEUED_MSG }, total: null, invalidTotalHeader: false, truncated: false }
   }
 
   let res
@@ -525,15 +587,21 @@ async function requestWithMeta(method, url, body, isForm = false, skipQueue = fa
       throw fetchErr
     }
     // Network failure while trying to request
-    if (!skipQueue && method !== 'GET' && !isForm) {
+    if (!skipQueue && method !== 'GET') {
       if (isSensitiveRequest(url, body)) {
         emitToast(OFFLINE_PASSWORD_ERROR, 'bad')
         const sensErr = new Error(OFFLINE_PASSWORD_ERROR)
         sensErr.offlineBlocked = true
         throw sensErr
       }
+      if (isForm) {
+        emitToast(OFFLINE_BLOCKED_ERROR, 'bad')
+        const formNetErr = new Error(OFFLINE_BLOCKED_ERROR)
+        formNetErr.offlineBlocked = true
+        throw formNetErr
+      }
       enqueueOfflineAction({ method, url, body })
-      return { data: { _offlineQueued: true, message: 'Connection lost. Saved to offline sync queue.' }, total: null, invalidTotalHeader: false, truncated: false }
+      return { data: { _offlineQueued: true, message: OFFLINE_QUEUED_MSG }, total: null, invalidTotalHeader: false, truncated: false }
     }
     // If GET failed, try returning cached copy
     if (method === 'GET') {

@@ -635,9 +635,11 @@ export default function Plans() {
           onClose={() => setShowRuntimeModal(false)}
           onSaved={(msg) => {
             setShowRuntimeModal(false)
-            reload()
-            reloadAssets()
-            toast(msg, 'ok')
+            if (msg) {
+              reload()
+              reloadAssets()
+              toast(msg, 'ok')
+            }
           }}
         />
       )}
@@ -1258,6 +1260,10 @@ function RuntimeHoursModal({ assets, onClose, onSaved }) {
           ? { delta_hours: parseFloat(hoursVal), notes }
           : { running_hours: parseFloat(hoursVal), notes }
       const res = await api.post(`/api/assets/${assetId}/running-hours`, payload)
+      if (res?._offlineQueued) {
+        onSaved(null)
+        return
+      }
       const woMsg = res.auto_wo_created
         ? ` Auto-triggered ${res.generated_wos.length} Running-Hours PM Work Order!`
         : ''

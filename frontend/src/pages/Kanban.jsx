@@ -32,7 +32,8 @@ export default function Kanban() {
 
   const handleAction = async (job, action, extraBody = {}) => {
     try {
-      await api.post(`/api/jobs/${job.id}/action/${action}`, extraBody)
+      const res = await api.post(`/api/jobs/${job.id}/action/${action}`, extraBody)
+      if (res?._offlineQueued) return
       toast(`Job ${job.wo_number || '#' + job.id} updated.`, 'ok')
       reload()
     } catch (err) {

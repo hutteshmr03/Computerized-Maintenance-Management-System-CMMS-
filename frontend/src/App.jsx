@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, Link } from 'react-router-dom'
-import { api, setSessionExpiredMessage } from './api'
+import { api, flushOfflineQueue, getOfflineQueue, isOfflineFlushInProgress, setSessionExpiredMessage } from './api'
 import { useAuth } from './auth.jsx'
 import { Loading, OfflineBanner, PasswordInput, useToast } from './ui.jsx'
 import Login from './pages/Login.jsx'
@@ -272,6 +272,8 @@ function Shell() {
   const [expiryBannerDismissed, setExpiryBannerDismissed] = useState(false)
   const [idleWarnOpen, setIdleWarnOpen] = useState(false)
   const [idleSecondsLeft, setIdleSecondsLeft] = useState(60)
+  const [logoutConfirmCount, setLogoutConfirmCount] = useState(0)
+  const [logoutChecking, setLogoutChecking] = useState(false)
   const userMenuRef = useRef(null)
   const sidebarRef = useRef(null)
   const lastActivityMsRef = useRef(Date.now())
@@ -389,6 +391,32 @@ function Shell() {
     lastActivityMsRef.current = now
     lastApiSyncMsRef.current = now
     setIdleWarnOpen(false)
+  }
+
+  const handleLogoutRequest = async () => {
+    if (logoutChecking) return
+    const pending = getOfflineQueue()
+    if (!pending.length) {
+      logout()
+      return
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine && !isOfflineFlushInProgress()) {
+      setLogoutChecking(true)
+      try {
+        await flushOfflineQueue()
+      } catch { /* remaining items handled by confirmation below */ }
+      finally {
+        setLogoutChecking(false)
+      }
+      const remaining = getOfflineQueue()
+      if (!remaining.length) {
+        logout()
+        return
+      }
+      setLogoutConfirmCount(remaining.length)
+      return
+    }
+    setLogoutConfirmCount(pending.length)
   }
 
   const handleChangePassword = async (e) => {
@@ -520,7 +548,7 @@ function Shell() {
                   type="button"
                   className="bell-popover-item"
                   style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', borderBottom: 'none', cursor: 'pointer', color: 'var(--red)', fontSize: '13px', fontFamily: 'inherit' }}
-                  onClick={logout}
+                  onClick={handleLogoutRequest}
                 >
                   Log out
                 </button>
@@ -528,7 +556,7 @@ function Shell() {
             )}
           </div>
 
-          <button type="button" className="header-logout-btn" onClick={logout}>
+          <button type="button" className="header-logout-btn" onClick={handleLogoutRequest} disabled={logoutChecking}>
             Log out
           </button>
         </div>
@@ -624,11 +652,56 @@ function Shell() {
                 You will be logged out in {idleSecondsLeft} s due to inactivity
               </p>
               <div className="modal-footer">
-                <button type="button" className="bt" onClick={logout}>
+                <button type="button" className="bt" onClick={handleLogoutRequest}>
                   Log out
                 </button>
                 <button type="button" className="bt p" onClick={handleStayLoggedIn}>
                   Stay logged in
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {logoutConfirmCount > 0 && (
+        <div
+          className="modal-overlay scrim"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="logout-confirm-title"
+          onClick={() => setLogoutConfirmCount(0)}
+        >
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 id="logout-confirm-title" style={{ margin: 0 }}>Confirm Log Out</h3>
+              <button
+                type="button"
+                onClick={() => setLogoutConfirmCount(0)}
+                aria-label="Close"
+                title="Close"
+                style={{ background: 'none', border: 'none', fontSize: '16px', cursor: 'pointer', color: 'var(--mu)', padding: '4px', lineHeight: 1 }}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--tx)' }}>
+                You have {logoutConfirmCount} unsynced changes that will be discarded if you log out. Log out anyway?
+              </p>
+              <div className="modal-footer">
+                <button type="button" className="bt" onClick={() => setLogoutConfirmCount(0)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="bt p"
+                  onClick={() => {
+                    setLogoutConfirmCount(0)
+                    logout()
+                  }}
+                >
+                  Log out
                 </button>
               </div>
             </div>

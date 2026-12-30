@@ -103,7 +103,6 @@ export default function JobDetail() {
     try {
       const j = await fn()
       if (j?._offlineQueued) {
-        toast(j.message || okMsg || 'Saved to offline sync queue.', 'ok')
         return j
       }
       setData(j)
@@ -154,8 +153,8 @@ export default function JobDetail() {
 
   const handleToggleChecklist = async (stepId) => {
     try {
-      await api.post(`/api/jobs/${job.id}/checklists/${stepId}/toggle`, {})
-      reload()
+      const res = await api.post(`/api/jobs/${job.id}/checklists/${stepId}/toggle`, {})
+      if (!res?._offlineQueued) reload()
     } catch (e) {
       toast(e.message, 'bad')
     }

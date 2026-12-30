@@ -130,10 +130,12 @@ export default function ContractorPortal() {
         <SubmitInvoiceModal
           job={activeJobModal}
           onClose={() => setActiveJobModal(null)}
-          onSuccess={() => {
+          onSuccess={(result) => {
             setActiveJobModal(null)
-            reload()
-            toast('Completion & invoice submitted to plant manager for review.', 'ok')
+            if (!result?._offlineQueued) {
+              reload()
+              toast('Completion & invoice submitted to plant manager for review.', 'ok')
+            }
           }}
         />
       )}
@@ -154,17 +156,20 @@ function SubmitInvoiceModal({ job, onClose, onSuccess }) {
     setErr('')
     try {
       // 1. Update work log
+      let anyQueued = false
       if (workNotes) {
-        await api.put(`/api/jobs/${job.id}/work`, {
+        const wRes = await api.put(`/api/jobs/${job.id}/work`, {
           action_taken: workNotes,
         })
+        if (wRes?._offlineQueued) anyQueued = true
       }
       // 2. Transition to review with invoice details
-      await api.post(`/api/jobs/${job.id}/action/review`, {
+      const rRes = await api.post(`/api/jobs/${job.id}/action/review`, {
         contractor_invoice_amount: parseFloat(invoiceAmount),
         contractor_invoice_ref: invoiceRef,
       })
-      onSuccess()
+      if (rRes?._offlineQueued) anyQueued = true
+      onSuccess({ _offlineQueued: anyQueued })
     } catch (e) {
       setErr(e.message)
     } finally {

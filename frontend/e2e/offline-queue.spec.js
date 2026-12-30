@@ -342,8 +342,11 @@ test.describe('Offline queue hardening', () => {
     await page.evaluate(() => window.dispatchEvent(new Event('cmms_queue_change')))
     const heldRoute = await firstRequestStarted
 
-    // Log out while item 1 is still in flight
+    // Log out while item 1 is still in flight -> confirmation appears because flush is in flight -> confirm Log out
     await page.locator('.header-logout-btn').click()
+    const logoutModal = page.locator('[role="dialog"]', { hasText: 'You have 2 unsynced changes that will be discarded if you log out. Log out anyway?' })
+    await expect(logoutModal).toBeVisible({ timeout: 5000 })
+    await logoutModal.getByRole('button', { name: 'Log out', exact: true }).click()
     await page.waitForURL((u) => u.pathname.endsWith('/login'))
 
     const genAfterLogout = await page.evaluate(() => parseInt(localStorage.getItem('cmms_session_gen') || '0', 10))
@@ -357,5 +360,93 @@ test.describe('Offline queue hardening', () => {
     expect(queueAfterSettled).toEqual([])
     expect(sentCount).toBe(1)
     await ctx.close()
+  })
+
+  test('blocks offline admin edits, warns honestly on queued field actions, and confirms logout when offline', async ({ browser, request }) => {
+    const { token: adminToken } = await apiLogin(request, ADMIN)
+    const asset = await createTestAsset(request, adminToken, `Offline Allowlist Asset ${Date.now()}`)
+    const { token: engToken } = await apiLogin(request, ENGINEER)
+    const { token: mgrToken } = await apiLogin(request, MANAGER)
+    const engHeaders = { Authorization: `Bearer ${engToken}` }
+    const mgrHeaders = { Authorization: `Bearer ${mgrToken}` }
+
+    const job = await (await request.post('/api/jobs', {
+      headers: engHeaders,
+      data: { asset_id: asset.id, type: 'repair', title: 'Offline Allowlist Field WO', priority: 'medium', loto_required: false },
+    })).json()
+    await request.post(`/api/jobs/${job.id}/action/send`, { headers: engHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/approve`, { headers: mgrHeaders, data: {} })
+    await request.post(`/api/jobs/${job.id}/action/start`, { headers: engHeaders, data: {} })
+
+    // 1. Non-allowlisted Admin user, role, and site edits are blocked offline and nothing is queued
+    const ctxAdmin = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const pAdmin = await ctxAdmin.newPage()
+    await uiLogin(pAdmin, ADMIN)
+    await pAdmin.goto('/users', { waitUntil: 'networkidle' })
+
+    // Admin user edit offline -> blocked
+    await pAdmin.getByRole('button', { name: 'Edit user Admin', exact: true }).click()
+    await ctxAdmin.setOffline(true)
+    await pAdmin.getByRole('button', { name: 'Save Changes', exact: true }).click()
+    await expect(
+      pAdmin.locator('.toast', { hasText: "This change needs a connection and can't be saved offline. Reconnect and try again." }).last(),
+    ).toBeVisible({ timeout: 5000 })
+    await expect(pAdmin.locator('.toast', { hasText: 'User profile updated successfully.' })).toHaveCount(0)
+    await pAdmin.locator('.modal button[aria-label="Close"]').last().click()
+
+    // Admin role edit offline -> blocked
+    await ctxAdmin.setOffline(false)
+    await pAdmin.getByRole('button', { name: /^Roles \(/i }).click()
+    await pAdmin.locator('tr', { hasText: 'Technician' }).getByRole('button', { name: /Edit/i }).click()
+    await ctxAdmin.setOffline(true)
+    await pAdmin.getByRole('button', { name: /Save/i }).click()
+    await expect(
+      pAdmin.locator('.toast', { hasText: "This change needs a connection and can't be saved offline. Reconnect and try again." }).last(),
+    ).toBeVisible({ timeout: 5000 })
+    await pAdmin.locator('.modal button[aria-label="Close"]').last().click()
+
+    // Admin site edit offline -> blocked
+    await ctxAdmin.setOffline(false)
+    await pAdmin.getByRole('button', { name: /^Plants & Sites \(/i }).click()
+    await pAdmin.locator('tr', { hasText: 'SITE-01' }).getByRole('button', { name: /Edit/i }).click()
+    await ctxAdmin.setOffline(true)
+    await pAdmin.getByRole('button', { name: /Save/i }).click()
+    await expect(
+      pAdmin.locator('.toast', { hasText: "This change needs a connection and can't be saved offline. Reconnect and try again." }).last(),
+    ).toBeVisible({ timeout: 5000 })
+    expect(await pAdmin.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))).toEqual([])
+    await ctxAdmin.close()
+
+    // 2. Allow-listed field action shows honest warning toast, and offline logout prompts & preserves on Cancel
+    const ctxField = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const pField = await ctxField.newPage()
+    await uiLogin(pField, ENGINEER)
+    await pField.goto(`/jobs/${job.id}`, { waitUntil: 'networkidle' })
+    await ctxField.setOffline(true)
+
+    await pField.getByPlaceholder('Detail repairs, alignment measurements, and verification testing performed...').fill('Honest offline field note')
+    await pField.getByRole('button', { name: 'Save Work Details' }).click()
+    await expect(
+      pField.locator('.toast', { hasText: "Saved offline. It will sync when you're back online." }),
+    ).toBeVisible({ timeout: 5000 })
+    await expect(pField.locator('.toast', { hasText: 'Work details saved.' })).toHaveCount(0)
+
+    // Attempt logout while offline -> asks confirmation; Cancel keeps queue
+    await pField.locator('.header-logout-btn').click()
+    const confirmModal = pField.locator('[role="dialog"]', {
+      hasText: 'You have 1 unsynced changes that will be discarded if you log out. Log out anyway?',
+    })
+    await expect(confirmModal).toBeVisible({ timeout: 5000 })
+    await confirmModal.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(confirmModal).toHaveCount(0)
+    expect((await pField.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))).length).toBe(1)
+
+    // Confirm Log out -> redirects to /login and clears queue
+    await pField.locator('.header-logout-btn').click()
+    await expect(confirmModal).toBeVisible({ timeout: 5000 })
+    await confirmModal.getByRole('button', { name: 'Log out', exact: true }).click()
+    await pField.waitForURL((u) => u.pathname.endsWith('/login'))
+    expect(await pField.evaluate(() => JSON.parse(localStorage.getItem('cmms_offline_queue') || '[]'))).toEqual([])
+    await ctxField.close()
   })
 })

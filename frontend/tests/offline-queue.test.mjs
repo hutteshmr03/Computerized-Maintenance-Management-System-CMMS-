@@ -68,7 +68,10 @@ const {
   flushOfflineQueue,
   getCurrentUserId,
   getOfflineQueue,
+  isOfflineQueueAllowed,
+  OFFLINE_BLOCKED_ERROR,
   OFFLINE_PASSWORD_ERROR,
+  OFFLINE_QUEUED_MSG,
   reconcileUserOnLogin,
   setCurrentUserId,
   setToken,
@@ -243,6 +246,72 @@ describe('offline queue hardening (api.js)', () => {
       mocks.events.filter((e) => e.type === 'cmms_toast' && e.detail.message === DIFFERENT_USER_QUEUE_DISCARDED_MSG).length,
       1,
     )
+    clearOfflineQueue()
+  })
+
+  it('blocks non-allowlisted admin/governance mutations offline and on network errors without queueing', async () => {
+    setToken('tok-a')
+    setCurrentUserId(101)
+    globalThis.navigator.onLine = false
+
+    const blockedCalls = [
+      () => api.put('/api/admin/users/5', { phone: '+49 123' }),
+      () => api.post('/api/roles', { name: 'r1', display_name: 'R1', privileges: [] }),
+      () => api.put('/api/sites/1', { name: 'Renamed Site' }),
+      () => api.put('/api/security-settings', { lockout_minutes: 15 }),
+      () => api.post('/api/procurement/requests/2/action/approve', {}),
+      () => api.post('/api/sops/3/action/reject', { reason: 'No', content_rev: 1 }),
+      () => api.post('/api/reports/schedule-email', { email: 'a@b.c' }),
+      () => api.post('/api/transfers/4/approve', {}),
+      () => api.post('/api/contracts', { name: 'AMC' }),
+      () => api.post('/api/jobs/5/action/approve', {}),
+    ]
+
+    for (const call of blockedCalls) {
+      await assert.rejects(call, (err) => {
+        assert.equal(err.offlineBlocked, true)
+        assert.equal(err.message, OFFLINE_BLOCKED_ERROR)
+        return true
+      })
+    }
+    assert.equal(getOfflineQueue().length, 0)
+
+    // Network failure on non-allowlisted route while navigator.onLine is true must also block without queueing
+    globalThis.navigator.onLine = true
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await assert.rejects(
+      () => api.put('/api/sites/1', { name: 'Offline Rename' }),
+      (err) => err.offlineBlocked === true && err.message === OFFLINE_BLOCKED_ERROR,
+    )
+    assert.equal(getOfflineQueue().length, 0)
+  })
+
+  it('queues allow-listed field operations and emits honest offline warning toast centrally', async () => {
+    setToken('tok-a')
+    setCurrentUserId(101)
+    globalThis.navigator.onLine = false
+
+    const res1 = await api.put('/api/jobs/12/work', { action_taken: 'Replaced gasket' })
+    const res2 = await api.post('/api/jobs/12/checklists/4/toggle', {})
+    const res3 = await api.post('/api/jobs/12/parts', { part_id: 2, qty: 1 })
+    const res4 = await api.put('/api/breakdowns/9/rca', { failure_cause: 'Wear' })
+    const res5 = await api.post('/api/requests', { asset_id: 1, title: 'Leak' })
+    const res6 = await api.post('/api/assets/1/running-hours', { delta_hours: 5 })
+    const res7 = await api.post('/api/condition/readings', { asset_id: 1, value: 12 })
+
+    for (const res of [res1, res2, res3, res4, res5, res6, res7]) {
+      assert.equal(res._offlineQueued, true)
+      assert.equal(res.message, OFFLINE_QUEUED_MSG)
+    }
+    assert.equal(getOfflineQueue().length, 7)
+
+    const warnToasts = mocks.events.filter((e) => e.type === 'cmms_toast' && e.detail.tone === 'warn')
+    assert.equal(warnToasts.length, 7)
+    assert.ok(warnToasts.every((e) => e.detail.message === OFFLINE_QUEUED_MSG))
+    assert.equal(isOfflineQueueAllowed('PUT', '/api/jobs/12/work?x=1'), true)
+    assert.equal(isOfflineQueueAllowed('PUT', '/api/admin/users/1'), false)
     clearOfflineQueue()
   })
 })
